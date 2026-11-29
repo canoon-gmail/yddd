@@ -882,7 +882,7 @@ export class SketchTool implements Tool {
     // gold, the one under the cursor grey / white (viewport.ts: COLORS, edgeSelected / edgeHover, SilhouetteGlow).
     sel: new THREE.LineBasicMaterial({ color: 0x1e88ff, depthTest: false, transparent: true }),
     hover: new THREE.LineBasicMaterial({ color: 0xe2e5e8, depthTest: false, transparent: true }),
-    selFill: new THREE.MeshBasicMaterial({ color: 0xf0d78c, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
+    selFill: new THREE.MeshBasicMaterial({ color: 0xf0d78c, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
     hoverFill: new THREE.MeshBasicMaterial({ color: 0xc0c4c8, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
     selPath: new THREE.LineBasicMaterial({ color: 0xffe08a, depthTest: false, transparent: true }),
     hoverPath: new THREE.LineBasicMaterial({ color: 0xe2e5e8, depthTest: false, transparent: true }),
