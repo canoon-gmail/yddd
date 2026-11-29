@@ -30,6 +30,7 @@ import {
   offsetEdges,
   serializeShape,
   shellSolid,
+  shellSteps,
   pushPullMany,
   scaleShape,
   translateShape,
@@ -107,7 +108,7 @@ export type KernelJobResult =
   | { op: "mesh"; mesh: Tessellation }
   | { op: "spin" }
   | ({ op: "round"; skipped: number[]; asked: number; largest: number | null } & JobSolid)
-  | ({ op: "shell" } & JobSolid)
+  | ({ op: "shell"; steps: string[] } & JobSolid)
   | { op: "offsetFaces"; faces: JobSolid[] }
   | { op: "offsetEdges"; faces: JobSolid[] }
   | ({ op: "boolean" } & JobSolid)
@@ -157,7 +158,8 @@ async function run(job: KernelJob): Promise<KernelJobResult> {
     }
     case "shell": {
       const shape = solidOf(job.brep);
-      return { op: "shell", ...made(shellSolid(shape, new Set(job.faces.map((i, k) => placeOf(shape.faces, i, job.prints?.[k], "face").hashCode)), job.thickness)) };
+      const r = shellSolid(shape, new Set(job.faces.map((i, k) => placeOf(shape.faces, i, job.prints?.[k], "face").hashCode)), job.thickness);
+      return { op: "shell", ...made(r), steps: shellSteps };
     }
     case "offsetEdges": {
       // (the solid kept from the last job while it is the same: dragging sends one per value — the loop's face, made

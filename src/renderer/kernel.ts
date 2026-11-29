@@ -4428,30 +4428,34 @@ export function guideSpans(shape: Solid, a: V3, b: V3): [V3, V3, V3][] {
   return spans;
 }
 
+/** The last shellSolid's tries, each with its time (shown with YDDD_TIMING). */
+export let shellSteps: string[] = [];
+
 /** Hollow the solid inward, removing the given (open) faces, walls of `thickness`. */
 export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number): Solid {
   // OpenCascade's shell offsets every wall surface. It fails on some walls (e.g. a stretched cylinder's
   // B-splines) — and on others (a cylinder cut by a plane) it "succeeds" giving the solid back
   // unchanged. A straight extrusion can be hollowed without it; otherwise its intersection mode, slower
   // but it copes with more.
+  shellSteps = [];
+  const tries: [string, () => Solid | null][] = [
+    ["cone", () => coneShell(shape, faceIds, thickness)],
+    ["shell", () => thickSolid(shape, faceIds, thickness, false)],
+    ["extrusion", () => prismShell(shape, faceIds, thickness)],
+    ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
+    ["slabs", () => slabShell(shape, faceIds, thickness)],
+  ];
   let first: unknown = null;
-  try {
-    const r = thickSolid(shape, faceIds, thickness, false);
+  for (const [name, t] of tries) {
+    const t0 = performance.now();
+    let r: Solid | null = null;
+    try {
+      r = t();
+    } catch (e) {
+      first ??= e;
+    }
+    shellSteps.push(`${name} ${Math.round(performance.now() - t0)} ms${r ? "" : " ✗"}`);
     if (r) return r;
-  } catch (e) {
-    first = e;
-  }
-  try {
-    const r = prismShell(shape, faceIds, thickness) ?? thickSolid(shape, faceIds, thickness, true);
-    if (r) return r;
-  } catch (e) {
-    first ??= e;
-  }
-  try {
-    const r = slabShell(shape, faceIds, thickness);
-    if (r) return r;
-  } catch (e) {
-    first ??= e;
   }
   throw first ?? new Error("Shell: the geometry kernel could not hollow this solid (try a smaller thickness)");
 }
@@ -4551,7 +4555,7 @@ function thickSolid(shape: Solid, faceIds: Set<number>, thickness: number, inter
     const solids = [...iterTopo(builder.Shape(), "solid")];
     if (solids.length !== 1) return null;
     const r = cast(solids[0]) as Solid;
-    if (!isValidShape(r) || r.faces.length <= shape.faces.length) return null;
+    if (!isValidShape(r) || r.faces.length <= shape.faces.length || hasOpenEdges(r)) return null;
     const v = solidVolume(r);
     return v > 1e-9 && v < solidVolume(shape) - 1e-9 ? r : null;
   } finally {
@@ -4569,12 +4573,105 @@ function thickSolid(shape: Solid, faceIds: Set<number>, thickness: number, inter
  * valley the slabs leave a groove inside the wall, under the valley: thinner there, never open.
  */
 function slabShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid | null {
+  let t0 = performance.now();
+  const lap = (what: string) => {
+    shellSteps.push(`  ${what} ${Math.round(performance.now() - t0)} ms`);
+    t0 = performance.now();
+  };
   const slabs = shape.faces.filter((f) => !faceIds.has(f.hashCode)).map((f) => thickenFace(f, thickness, 1));
+  lap(`thicken ${slabs.length}`);
   if (!slabs.length) return null;
+  booleanTrace = [];
   const walls = slabs.length === 1 ? slabs[0] : booleanOp("union", slabs[0], slabs.slice(1));
-  const r = booleanOp("intersect", walls, [shape]);
+  lap(`union [${booleanTrace.join(", ")}]`);
+  booleanTrace = [];
+  const r = trimAtOpenPlanes(walls, shape, faceIds) ?? booleanOp("intersect", walls, [shape]);
+  lap(`trim [${booleanTrace.join(", ")}]`);
+  booleanTrace = null;
   const v = solidVolume(r), sum = slabs.reduce((a, x) => a + solidVolume(x), 0);
-  return isValidShape(r) && solidPieces(r).length === 1 && v > 0.5 * sum && v < solidVolume(shape) - 1e-9 ? r : null;
+  return isValidShape(r) && !hasOpenEdges(r) && solidPieces(r).length === 1 && v > 0.5 * sum && v < solidVolume(shape) - 1e-9 ? r : null;
+}
+
+/**
+ * Shell of a pointed cone open at its flat base: the cone less itself moved down its axis by thickness / sin(its
+ * half-angle) — the inside, every way `thickness` from the side, its tip that far below the tip (exact; OpenCascade's
+ * shell ran the inside cone on through its tip, flaring out of the top). Null if the solid isn't such a cone.
+ */
+function coneShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid | null {
+  const fs = shape.faces;
+  if (fs.length !== 2 || !(thickness > 0)) return null;
+  const base = fs.find((f) => f.geomType === "PLANE"), side = fs.find((f) => f.geomType === "CONE");
+  if (!base || !side || faceIds.size !== 1 || !faceIds.has(base.hashCode)) return null;
+  const n = norm3(base.normalAt().toTuple() as V3), c = base.center.toTuple() as V3;
+  // The tip: the side's point farthest from the base; on the axis through the base's middle
+  const pts = side.edges.flatMap((e) => [e.startPoint.toTuple() as V3, e.endPoint.toTuple() as V3]);
+  const tip = pts.reduce((a, b) => (dot3(sub3(b, c), n) < dot3(sub3(a, c), n) ? b : a));
+  const H = -dot3(sub3(tip, c), n), off = sub3(tip, [c[0] - H * n[0], c[1] - H * n[1], c[2] - H * n[2]]);
+  if (!(H > 1e-6) || Math.hypot(...off) > 1e-6 * Math.max(1, H)) return null;
+  const R = Math.max(...base.edges.flatMap((e) => [0, 0.5].map((t) => Math.hypot(...sub3(e.pointAt(t).toTuple() as V3, c)))));
+  const d = (thickness * Math.hypot(R, H)) / R;
+  if (!(d < H)) return null;
+  const inner = translateShape(shape, [n[0] * d, n[1] * d, n[2] * d]) as Solid;
+  const r = booleanOp("subtract", shape, [inner]);
+  return isValidShape(r) && !hasOpenEdges(r) && solidPieces(r).length === 1 && solidVolume(r) < solidVolume(shape) - 1e-9 ? r : null;
+}
+
+/**
+ * Whether a shape has an edge on only one face (not a seam or a cone's tip): not closed, though OpenCascade's check
+ * passes it. A cone (tip up) shelled 15 mm through its base: OpenCascade's shell made the inside cone run on through
+ * its tip and flare open again, out through the outside, its top rim on no other face — "valid".
+ */
+function hasOpenEdges(shape: Shape): boolean {
+  const count = new Map<number, number>();
+  const fx = new oc.TopExp_Explorer(shape.wrapped, oc.TopAbs_ShapeEnum.TopAbs_FACE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+  try {
+    for (; fx.More(); fx.Next()) {
+      const face = oc.TopoDS.Face(fx.Current());
+      const ex = new oc.TopExp_Explorer(face, oc.TopAbs_ShapeEnum.TopAbs_EDGE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+      try {
+        for (; ex.More(); ex.Next()) {
+          const e = oc.TopoDS.Edge(ex.Current());
+          if (oc.BRep_Tool.Degenerated(e)) continue;
+          // (a seam: twice in its own face)
+          const h = new Edge(e).hashCode;
+          count.set(h, (count.get(h) ?? 0) + 1);
+        }
+      } finally {
+        ex.delete();
+      }
+    }
+  } finally {
+    fx.delete();
+  }
+  return [...count.values()].some((n) => n < 2);
+}
+
+/**
+ * Slab walls (see slabShell) trimmed to the solid by cutting them at the open faces' planes, when every open face is
+ * flat and the whole solid lies inside each plane — slabs thickened inward only poke out of the solid there, so it's the
+ * same as the intersect with the solid, without intersecting all its curved faces again (a loft with a rounded cap
+ * shelled through its base: the intersect 4.8 s). Null if it doesn't apply or a cut fails.
+ */
+function trimAtOpenPlanes(walls: Solid, shape: Solid, faceIds: Set<number>): Solid | null {
+  const open = shape.faces.filter((f) => faceIds.has(f.hashCode));
+  if (!open.length || open.some((f) => f.geomType !== "PLANE")) return null;
+  const [lo, hi] = shape.boundingBox.bounds, tol = 1e-6 * Math.max(1, Math.hypot(...sub3(hi as V3, lo as V3)));
+  const pts = [
+    ...shape.edges.flatMap((e) => [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1].map((t) => e.pointAt(t).toTuple() as V3)),
+    ...shape.faces.flatMap((f) => [0.1, 0.3, 0.5, 0.7, 0.9].flatMap((u) => [0.1, 0.3, 0.5, 0.7, 0.9].map((v) => f.pointOnSurface(u, v).toTuple() as V3))),
+  ];
+  let r: Solid | null = walls;
+  for (const f of open) {
+    const n = norm3(f.normalAt().toTuple() as V3), p = f.center.toTuple() as V3;
+    if (pts.some((q) => dot3(sub3(q, p), n) > tol)) return null;
+    // (the side away from the face's outward normal kept)
+    const t0 = performance.now();
+    const cut = splitByPlaneOnce(r, p, n);
+    booleanTrace?.push(`cut at plane ${Math.round(performance.now() - t0)} ms${cut?.below ? "" : " ✗"}`);
+    r = cut?.below ?? null;
+    if (!r) return null;
+  }
+  return r;
 }
 
 /**
@@ -7236,7 +7333,23 @@ function tidied(r: Shape3D): Solid {
   return isValidShape(r) ? (r as Solid) : merged;
 }
 
+/** (timing, while set: each booleanOpOnce's op and time — see slabShell) */
+let booleanTrace: string[] | null = null;
+
 function booleanOpOnce(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
+  if (!booleanTrace) return booleanOpOnceUntimed(op, target, tools);
+  const t0 = performance.now(), trace = booleanTrace;
+  let ok = false;
+  try {
+    const r = booleanOpOnceUntimed(op, target, tools);
+    ok = true;
+    return r;
+  } finally {
+    trace.push(`${op} ${tools.length + 1} ${Math.round(performance.now() - t0)} ms${ok ? "" : " ✗"}`);
+  }
+}
+
+function booleanOpOnceUntimed(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
   if (op === "union") {
     const sliced = slicedUnion(target, tools);
     if (sliced) return tidied(sliced);
@@ -9185,9 +9298,10 @@ function upRightOn(n: V3): { up: V3; right: V3 } {
  * its plane — lying flat: the world Y) to the up along the clicked face (the same rule). Throws for an extrusion's face.
  * `sink`: how far the solids reach into the face (their backs that far inside it), so a Union with the solid is a clean
  * overlap: backs lying exactly on a cup's side (the same surface) made the union fail — a logo of 86 curved sides on a
- * tapered cup, every way; sunk 0.2 mm it joined.
+ * tapered cup, every way; sunk 0.2 mm it joined. `rotate`: the logo turned that many degrees on the face, about its
+ * normal at the click (counter-clockwise, looking at the face).
  */
-export function curveFacesOnto(faces: Face[], target: Shape, targetFaceId: number, at: V3, length: number, sink = 0): Solid[] {
+export function curveFacesOnto(faces: Face[], target: Shape, targetFaceId: number, at: V3, length: number, sink = 0, rotate = 0): Solid[] {
   if (!(length > 0)) throw new Error("Curve face: the length must be more than 0");
   if (!(sink >= 0)) throw new Error("Curve face: into the surface can't be less than 0");
   const tf = findFace(target, targetFaceId);
@@ -9204,7 +9318,10 @@ export function curveFacesOnto(faces: Face[], target: Shape, targetFaceId: numbe
   const c = add3(add3(p0, rightL.map((x) => x * ((Math.min(...sr) + Math.max(...sr)) / 2 - dot3(p0, rightL))) as V3), upL.map((x) => x * ((Math.min(...su) + Math.max(...su)) / 2 - dot3(p0, upL))) as V3);
   const st = (p: V3): [number, number] => [dot3(sub3(p, c), rightL), dot3(sub3(p, c), upL)];
   // Where it goes: the clicked point on the face, facing out of it
-  const hit = onFace(tf, at), nT = hit.n, { up: upT, right: rightT } = upRightOn(nT);
+  const hit = onFace(tf, at), nT = hit.n, frameT = upRightOn(nT);
+  const ca = Math.cos((rotate * Math.PI) / 180), sa = Math.sin((rotate * Math.PI) / 180);
+  const rightT = add3(frameT.right.map((x) => x * ca) as V3, frameT.up.map((x) => x * sa) as V3);
+  const upT = add3(frameT.up.map((x) => x * ca) as V3, frameT.right.map((x) => -x * sa) as V3);
   if (tf.geomType === "PLANE") {
     // Flat: turned and moved so its plane lies on the face, its middle on the click — then pushed out
     const M = [rightT, upT, nT].map((col) => col) as [V3, V3, V3], L = [rightL, upL, n0];

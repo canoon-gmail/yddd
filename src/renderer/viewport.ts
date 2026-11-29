@@ -2945,6 +2945,113 @@ export class Viewport {
   }
 
   /**
+   * Instant rough Shell (while the exact one is worked out): the solid's display mesh without the open faces, a copy
+   * moved in by `t` along the surface (each point along the mean of its faces' normals there — thinner at sharp
+   * corners, crossing itself where the surface curves tighter than `t`), and walls joining the two round the opening.
+   * False if the solid isn't on screen or nothing is left open.
+   */
+  showGhostShell(id: number, open: ReadonlySet<number>, t: number): boolean {
+    const v = this.views.get(id);
+    if (!v || !open.size) return false;
+    const g0 = v.mesh.geometry;
+    const P = g0.attributes.position.array as ArrayLike<number>, N = g0.attributes.normal.array as ArrayLike<number>;
+    const T = g0.index!.array as ArrayLike<number>;
+    const kept = g0.groups.filter((_, gi) => !open.has(v.faceIds[gi]));
+    if (kept.length === g0.groups.length) return false;
+    // One point per place (faces meeting at an edge each have their own copy): its normal the mean of theirs
+    const key = (k: number) => `${Math.round(P[k * 3] * 1e4)},${Math.round(P[k * 3 + 1] * 1e4)},${Math.round(P[k * 3 + 2] * 1e4)}`;
+    const place = new Map<string, number>(), pos: number[] = [], nrm: number[] = [];
+    const placeOf = new Map<number, number>();
+    const at = (k: number) => {
+      let i = placeOf.get(k);
+      if (i !== undefined) return i;
+      const kk = key(k);
+      i = place.get(kk);
+      if (i === undefined) {
+        place.set(kk, (i = pos.length / 3));
+        pos.push(P[k * 3], P[k * 3 + 1], P[k * 3 + 2]);
+        nrm.push(0, 0, 0);
+      }
+      placeOf.set(k, i);
+      return i;
+    };
+    const tris: number[] = [];
+    const seen = new Set<string>(); // (each face's normal counted once a point, however many of its corners meet there)
+    for (const g of kept) {
+      for (let k = g.start; k + 2 < g.start + g.count; k += 3) {
+        const tri = [at(T[k]), at(T[k + 1]), at(T[k + 2])];
+        tris.push(...tri);
+        for (let j = 0; j < 3; j++) {
+          const s = T[k + j], f = `${g.start}:${tri[j]}`;
+          if (seen.has(f)) continue;
+          seen.add(f);
+          for (let c = 0; c < 3; c++) nrm[tri[j] * 3 + c] += N[s * 3 + c];
+        }
+      }
+    }
+    const n = pos.length / 3;
+    for (let i = 0; i < n; i++) {
+      const l = Math.hypot(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) || 1;
+      for (let c = 0; c < 3; c++) pos.push(pos[i * 3 + c] - (t * nrm[i * 3 + c]) / l);
+    }
+    // Outside as drawn (its own points and normals), inside turned over, walls round the opening (border: triangle
+    // sides used once) flat
+    const out: number[] = [], on: number[] = [], idx: number[] = [], sides = new Map<string, [number, number]>();
+    const add = (x: number, y: number, z: number, nx: number, ny: number, nz: number) => (out.push(x, y, z), on.push(nx, ny, nz), out.length / 3 - 1);
+    const own = new Map<number, number>();
+    for (const g of kept)
+      for (let k = g.start; k < g.start + g.count; k++) {
+        let i = own.get(T[k]);
+        if (i === undefined) own.set(T[k], (i = add(P[T[k] * 3], P[T[k] * 3 + 1], P[T[k] * 3 + 2], N[T[k] * 3], N[T[k] * 3 + 1], N[T[k] * 3 + 2])));
+        idx.push(i);
+      }
+    const inner = out.length / 3;
+    for (let i = 0; i < n; i++) {
+      const l = Math.hypot(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) || 1;
+      add(pos[(n + i) * 3], pos[(n + i) * 3 + 1], pos[(n + i) * 3 + 2], -nrm[i * 3] / l, -nrm[i * 3 + 1] / l, -nrm[i * 3 + 2] / l);
+    }
+    for (let k = 0; k + 2 < tris.length; k += 3) {
+      const [a, b, c] = [tris[k], tris[k + 1], tris[k + 2]];
+      idx.push(inner + a, inner + c, inner + b);
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) {
+        const kk = p < q ? `${p},${q}` : `${q},${p}`;
+        if (sides.has(kk)) sides.delete(kk);
+        else sides.set(kk, [p, q]);
+      }
+    }
+    const lines: number[] = [];
+    const pt = (k: number) => new THREE.Vector3(pos[k * 3], pos[k * 3 + 1], pos[k * 3 + 2]);
+    for (const [a, b] of sides.values()) {
+      // (the quad b, a, a', b' — facing out of the opening)
+      const [A, B, A2, B2] = [pt(a), pt(b), pt(a + n), pt(b + n)];
+      const f = new THREE.Vector3().subVectors(A, B).cross(new THREE.Vector3().subVectors(A2, B)).normalize();
+      const q = [B, A, A2, B2].map((p) => add(p.x, p.y, p.z, f.x, f.y, f.z));
+      idx.push(q[0], q[1], q[2], q[0], q[2], q[3]);
+      lines.push(A.x, A.y, A.z, B.x, B.y, B.z, A2.x, A2.y, A2.z, B2.x, B2.y, B2.z);
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", new THREE.BufferAttribute(Float32Array.from(out), 3));
+    geom.setAttribute("normal", new THREE.BufferAttribute(Float32Array.from(on), 3));
+    geom.setIndex(idx);
+    this.clearGhost();
+    const mat = Array.isArray(v.mesh.material) ? v.mesh.material[0] : v.mesh.material;
+    const group = new THREE.Group();
+    group.add(new THREE.Mesh(geom, mat));
+    if (lines.length) {
+      const eg = new LineSegmentsGeometry();
+      eg.setPositions(lines);
+      const l = new LineSegments2(eg, this.mats.edge);
+      l.raycast = () => {};
+      group.add(l);
+    }
+    this.ghostRoot.add(group);
+    v.group.visible = false;
+    this.markDirty(id);
+    this.requestRender();
+    return true;
+  }
+
+  /**
    * Instant push/pull drag preview where the faces round the moved ones aren't walls (see pushPullMoves): the solids
    * as they are, each moved face's prism drawn from its own triangles — the face, a copy moved by its offset, walls
    * along its border between them. Pulled out (`cut` false): looks like the solid; pushed in: what goes, seen through it.

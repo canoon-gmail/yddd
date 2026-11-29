@@ -411,7 +411,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, pushpullNew: false, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, loftWall: 0, thicken: 2, thickenSide: 0 };
+  private defaults = { fillet: 1, chamfer: 1, pushpullNew: false, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -3217,23 +3217,34 @@ export class App implements ToolHost {
       return;
     }
     const ids = new Set(faces.map((f) => f.id));
-    let brep: string | undefined;
+    // The preview a quick draft (Viewport.showGhostShell); the exact shell, slow on curved solids (seconds), made only on
+    // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes)
     this.startOp({
       title: "Shell",
       label: "Shell",
+      note: "Preview: a quick draft — the exact shell is made on Apply",
       fields: [{ key: "t", label: "Thickness (mm)", value: this.defaults.shell, step: 0.5, min: 0 }],
       compute: ({ t }) => {
         if (t <= 0) throw new Error("thickness must be greater than 0");
-        return this.replaceOutcome(new Map([[bodyId, shellSolid(this.solidOf(bodyId, "Shell"), ids, t)]]), "Shell");
-      },
-      // In the background kernel: the solid as BREP text (once), the open faces by place in its face list
-      computeAsync: async ({ t }) => {
-        if (t <= 0) throw new Error("thickness must be greater than 0");
-        const shape = this.solidOf(bodyId, "Shell");
-        brep ??= serializeShape(shape);
-        const { places, prints } = this.placesFor(shape.faces, ids);
-        const res = await this.bgKernel.run({ op: "shell", brep, faces: places, prints, thickness: t });
-        return this.replaceOutcome(new Map([[bodyId, solidFrom(res)]]), "Shell");
+        const exact = () => shellSolid(this.solidOf(bodyId, "Shell"), ids, t);
+        // (not on screen: the exact one as the preview)
+        if (!this.viewport.showGhostShell(bodyId, ids, t)) return this.replaceOutcome(new Map([[bodyId, exact()]]), "Shell");
+        const put = (s: Solid) => {
+          this.doc.replaceShapes(new Map([[bodyId, s]]), "Shell");
+          return { select: [bodyId] };
+        };
+        return {
+          ghost: new Map(),
+          drawn: true,
+          commit: () => put(exact()),
+          commitAsync: async () => {
+            const before = this.doc.get(bodyId), shape = this.solidOf(bodyId, "Shell");
+            const { places, prints } = this.placesFor(shape.faces, ids);
+            const res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t });
+            if (this.timing && res.op === "shell") console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
+            return this.doc.get(bodyId) === before ? put(solidFrom(res)) : null;
+          },
+        };
       },
       remember: ({ t }) => (this.defaults.shell = t),
     });
@@ -3279,12 +3290,13 @@ export class App implements ToolHost {
         // (sunk a little into the face: a Union with it then overlaps cleanly — lying exactly on a cup's side it could fail;
         // 0: exactly on it, e.g. for a print in two colours)
         { key: "sink", label: "Into the surface (mm)", value: this.defaults.curveFaceSink, step: 0.1, min: 0 },
+        { key: "rotate", label: "Rotate face (°)", value: this.defaults.curveFaceRotate, step: 15 },
       ],
-      compute: ({ length, sink }) => {
+      compute: ({ length, sink, rotate }) => {
         if (!target) throw new OpWaiting(todo);
         const t = target, host = this.doc.get(t.bodyId);
         if (!host || !isBrep(host)) throw new OpWaiting(todo);
-        const pieces = curveFacesOnto(faces, host.shape as Shape, t.faceId, t.at, length, sink);
+        const pieces = curveFacesOnto(faces, host.shape as Shape, t.faceId, t.at, length, sink, rotate);
         return {
           ghost: new Map(pieces.map((p, i) => [-(i + 1), p as Shape])),
           hide: [...logoIds],
@@ -3301,9 +3313,10 @@ export class App implements ToolHost {
           },
         };
       },
-      remember: ({ length, sink }) => {
+      remember: ({ length, sink, rotate }) => {
         this.defaults.curveFaceLength = length;
         this.defaults.curveFaceSink = sink;
+        this.defaults.curveFaceRotate = rotate;
       },
       pick: (e) => {
         const t = targetAt(e);
