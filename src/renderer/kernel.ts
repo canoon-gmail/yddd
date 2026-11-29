@@ -6535,17 +6535,48 @@ function loftThrough(outlines: (Wire | Face)[], smooth: boolean, solid: boolean)
   if (outlines.length < 2) throw new Error("Loft: pick two or more closed outlines (paths or flat faces)");
   const wires = outlines.map((o) => (o instanceof Face ? o.clone().outerWire() : o));
   if (wires.some((w) => !w.isClosed)) throw new Error("Loft: every outline must be closed (a path that ends where it starts, or a flat face)");
-  const builder = new oc.BRepOffsetAPI_ThruSections(solid, !smooth, 1e-6);
-  let shape: Shape3D;
+  const make = (ws: Wire[]): Shape3D => {
+    const builder = new oc.BRepOffsetAPI_ThruSections(solid, !smooth, 1e-6);
+    try {
+      builder.CheckCompatibility(true); // (on matching edges, see alignedOutlines: off, a circle to a slot came out wrong)
+      for (const w of ws) builder.AddWire(w.wrapped);
+      builder.Build(new oc.Message_ProgressRange());
+      return cast(builder.Shape()) as Shape3D;
+    } finally {
+      builder.delete();
+    }
+  };
+  const good = (s: Shape3D) => !solid || ([...iterTopo(s.wrapped, "solid")].length === 1 && isValidShape(s));
+  const aligned = alignedOutlines(wires);
+  // (what the first try gave — a broken shape or the error — if no other does better)
+  let broken: Shape3D | null = null, error: unknown = null;
   try {
-    builder.CheckCompatibility(true); // (on matching edges, see alignedOutlines: off, a circle to a slot came out wrong)
-    for (const w of alignedOutlines(wires)) builder.AddWire(w.wrapped);
-    builder.Build(new oc.Message_ProgressRange());
-    shape = cast(builder.Shape()) as Shape3D;
-  } finally {
-    builder.delete();
+    const s = make(aligned);
+    if (good(s)) return s;
+    broken = s;
+  } catch (e) {
+    error = e;
   }
-  return shape;
+  // Refused (or broken) at the corners alignedOutlines picked: each outline of several edges started at its other
+  // corners in turn, the nearest first — a cone's section (5 edges) turned 10° to a rounded pentagon (10): it picked a
+  // corner OpenCascade's loft refused ("command not done"), started 2 edges on it lofted as before the turn
+  for (const [i, w] of aligned.entries()) {
+    const chain = w.edges.length > 1 ? chainEdges(w.edges) : [];
+    const n = chain.length;
+    for (let j = 1; j < n; j++) {
+      const k = j % 2 ? (j + 1) / 2 : n - j / 2;
+      try {
+        const ws = [...aligned];
+        ws[i] = assembleWire([...chain.slice(k), ...chain.slice(0, k)]);
+        const s = make(ws);
+        if (good(s)) return s;
+      } catch {
+        // (not from this corner either)
+      }
+    }
+  }
+  if (broken) return broken; // (loftOutlines says it's broken)
+  throw error;
 }
 
 /**

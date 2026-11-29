@@ -2001,6 +2001,7 @@ export class App implements ToolHost {
         input.type = "number";
         input.step = String(f.step ?? 1);
         if (f.min !== undefined) input.min = String(f.min);
+        if (f.max !== undefined) input.max = String(f.max);
         // (a field that can't go below 0 — a thickness, a wall: no minus sign typed; the other way is a checkbox)
         if (f.min !== undefined && f.min >= 0) input.addEventListener("keydown", (e) => e.key === "-" && e.preventDefault());
         // (NaN: empty, "—" shown until it gets a value — e.g. Mirror's plane before a side or guide is picked)
@@ -2060,7 +2061,11 @@ export class App implements ToolHost {
       if (input instanceof HTMLInputElement && (input.type === "number" || input.dataset.mm)) input.addEventListener("wheel", (e) => {
         e.preventDefault();
         const step = Number(input.step || input.dataset.step) * (e.shiftKey ? 10 : 1);
-        input.value = fmt((this.opNum(input) || 0) + (e.deltaY < 0 ? step : -step));
+        // (kept within the field's min / max)
+        let v = (this.opNum(input) || 0) + (e.deltaY < 0 ? step : -step);
+        if (input.min !== "") v = Math.max(Number(input.min), v);
+        if (input.max !== "") v = Math.min(Number(input.max), v);
+        input.value = fmt(v);
         input.dispatchEvent(new Event("input", { bubbles: true })); // (as if typed: previews, and ops listening see it)
       });
     }

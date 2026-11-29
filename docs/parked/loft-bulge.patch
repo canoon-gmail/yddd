@@ -1,0 +1,126 @@
+--- a/src/renderer/kernel.ts
++++ b/src/renderer/kernel.ts
+@@ -6555,8 +6555,59 @@
+  * loft's sides instead — OpenCascade's simple offset — makes garbage at a corner's crease: a circle to a rectangle.)
+  * `smooth`: one smooth surface through them all (see loftOutlines), the inside too.
+  */
+-export function loftPipe(outlines: (Wire | Face)[], wall: number, smooth = false): Solid {
+-  if (!(wall > 0)) return loftOutlines(outlines, smooth);
++/**
++ * Bulge of a loft between two outlines: a third outline in the middle — the straight loft's own section halfway along,
++ * scaled by 1 + `bulge` / 100 about its middle (−: pinched in) — for a smooth loft through the three. Else as given.
++ */
++function bulgedOutlines(outlines: (Wire | Face)[], bulge: number): (Wire | Face)[] {
++  if (outlines.length !== 2 || !bulge) return outlines;
++  if (!(Math.abs(bulge) <= 50)) throw new Error("Loft: the bulge goes from −50 to 50 %");
++  const wire = (o: Wire | Face) => (o instanceof Face ? o.clone().outerWire() : o);
++  const a = outlineSamples(wire(outlines[0])).centre, b = outlineSamples(wire(outlines[1])).centre;
++  const mid: V3 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], n = norm3(sub3(b, a));
++  const failed = "Loft: couldn't bulge these outlines (the middle between them couldn't be found) — try Bulge 0";
++  try {
++    const { above } = splitByPlane(loftOutlines(outlines), mid, n);
++    // (the cut's cap: the flat face on the plane)
++    const cap = above?.faces.find((f) => f.geomType === "PLANE" && Math.abs(dot3(sub3(f.center.toTuple() as V3, mid), n)) < 1e-6 && Math.abs(dot3(norm3(f.normalAt().toTuple() as V3), n)) > 1 - 1e-6);
++    if (!cap) throw new Error(failed);
++    const c = outlineSamples(cap.clone().outerWire()).centre, k = 1 + bulge / 100;
++    return [outlines[0], scaleShape(cap, [k, k, k], c), outlines[1]];
++  } catch (e) {
++    // (OpenCascade's own exception — "BRep_API: command not done" — says nothing useful; a Loft error of its own stands)
++    throw e instanceof Error && e.message.startsWith("Loft:") ? e : new Error(failed);
++  }
++}
++
++export function loftPipe(outlines: (Wire | Face)[], wall: number, smooth = false, bulge = 0): Solid {
++  if (!bulge || outlines.length !== 2) return loftPipeOnce(outlines, wall, smooth, 0);
++  // (bulged: the same solid either way round — OpenCascade's smooth loft through the middle outline failed one way only
++  // (~/loft.yddd: Face 1 picked first), so the other way too)
++  try {
++    return loftPipeOnce(outlines, wall, true, bulge);
++  } catch (e) {
++    try {
++      return loftPipeOnce([outlines[1], outlines[0]], wall, true, bulge);
++    } catch {
++      throw e;
++    }
++  }
++}
++
++function loftPipeOnce(outlines: (Wire | Face)[], wall: number, smooth: boolean, bulge: number): Solid {
++  // (bulged: smooth through the middle outline too — inside, the ends shrunk by the wall and bulged the same way: the
++  // middle section's B-spline edges won't offset, so the wall there is about wall × (1 + bulge / 100))
++  const bulged = !!bulge && outlines.length === 2;
++  if (bulged) smooth = true;
++  if (!(wall > 0)) {
++    if (!bulged) return loftOutlines(outlines, smooth);
++    const three = bulgedOutlines(outlines, bulge);
++    try {
++      return loftOutlines(three, true);
++    } catch (e) {
++      throw e instanceof Error ? e : new Error("Loft: OpenCascade couldn't loft smoothly through the bulge — try less bulge, or 0");
++    }
++  }
+   // (outerWire uses up its face: copies' — see loftThrough)
+   const inner = outlines.map((o) => {
+     // (its edges made again where they are: an outline moved carries a placement, which the offset applied a second time —
+@@ -6588,10 +6639,21 @@
+     const out: V3 = dot3(sub3(S.centre, O.centre), S.normal) > 0 ? S.normal : [-S.normal[0], -S.normal[1], -S.normal[2]];
+     return translateShape(f, [out[0] * ext, out[1] * ext, out[2] * ext]) as Face;
+   };
++  if (bulged) {
++    outlines = bulgedOutlines(outlines, bulge);
++    inner.splice(0, 2, ...(bulgedOutlines(inner, bulge) as Face[]));
++  }
+   const n = inner.length;
+-  const outer = loftOutlines(outlines, smooth), core = loftOutlines([past(inner[0], inner[1]), ...inner, past(inner[n - 1], inner[n - 2])], smooth);
+-  const pieces = solidPieces(booleanOp("subtract", outer, [core]));
+-  if (pieces.length !== 1 || !isValidShape(pieces[0]) || !(solidVolume(pieces[0]) < solidVolume(outer))) throw new Error("Loft: the wall came out broken (try a thinner wall)");
++  const broken = `Loft: the wall came out broken (try a thinner wall${bulged ? " or less bulge" : ""})`;
++  let pieces: Solid[];
++  try {
++    const outer = loftOutlines(outlines, smooth), core = loftOutlines([past(inner[0], inner[1]), ...inner, past(inner[n - 1], inner[n - 2])], smooth);
++    pieces = solidPieces(booleanOp("subtract", outer, [core]));
++    if (pieces.length !== 1 || !isValidShape(pieces[0]) || !(solidVolume(pieces[0]) < solidVolume(outer))) throw new Error(broken);
++  } catch (e) {
++    // (OpenCascade's own exception — a big bulge through a thin wall — says nothing useful)
++    throw e instanceof Error ? e : new Error(broken);
++  }
+   return pieces[0];
+ }
+ 
+--- a/src/renderer/kernel.worker.ts
++++ b/src/renderer/kernel.worker.ts
+@@ -89,7 +89,7 @@
+   | { op: "boxFromFace"; brep: string; face: number; print?: ShapePrint; o: BoxFromFace }
+   | { op: "boxLid"; brep: string; o: BoxLid }
+   /** Loft through closed outlines (paths / flat faces as BREP text), in order; `wall` > 0: a pipe that thick (see loftPipe). */
+-  | { op: "loft"; outlines: string[]; wall: number; smooth?: boolean }
++  | { op: "loft"; outlines: string[]; wall: number; smooth?: boolean; bulge?: number }
+   | { op: "boxDividers"; brep: string; o: BoxDividers }
+   /**
+    * The Text tool's letters (one face per outline): flat in `frame` at `anchor`, or (`wrap`) round a curved face. `fontData`:
+@@ -202,7 +202,7 @@
+       return { op: "boxFromFace", ...made(boxFromFace(shape, faceAt(shape, job.face, job.print), job.o)) };
+     }
+     case "loft":
+-      return { op: "loft", ...made(loftPipe(job.outlines.map((b) => deserialize(b) as unknown as Parameters<typeof loftPipe>[0][number]), job.wall, job.smooth)) };
++      return { op: "loft", ...made(loftPipe(job.outlines.map((b) => deserialize(b) as unknown as Parameters<typeof loftPipe>[0][number]), job.wall, job.smooth, job.bulge)) };
+     case "boxLid":
+       return { op: "boxLid", ...made(boxLid(solidOf(job.brep), job.o)) };
+     case "boxDividers":
+--- a/src/renderer/main.ts
++++ b/src/renderer/main.ts
+@@ -4004,10 +4004,12 @@
+       fields: [
+         { key: "wall", label: "Wall thickness (mm, 0 = solid)", value: this.defaults.loftWall, step: 0.5, min: 0 },
+         ...(many ? [{ key: "smooth", label: "Smooth (one surface through all the outlines)", value: curvy ? 1 : 0, type: "checkbox" as const }] : []),
++        // (two outlines: the sides curved out (+) or in (−) between them instead of straight — 0 straight)
++        ...(many ? [] : [{ key: "bulge", label: "Bulge (%, − pinches in)", value: 0, step: 5, min: -50, max: 50 }]),
+       ],
+-      compute: ({ wall, smooth }) => outcome(loftPipe(outlines, wall, many && !!smooth)),
++      compute: ({ wall, smooth, bulge }) => outcome(loftPipe(outlines, wall, many && !!smooth, many ? 0 : bulge)),
+       // (in the background kernel: a loft through detailed outlines can take a while)
+-      computeAsync: async ({ wall, smooth }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth }))),
++      computeAsync: async ({ wall, smooth, bulge }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth, bulge: many ? 0 : bulge }))),
+       remember: ({ wall }) => (this.defaults.loftWall = wall),
+     });
+   }

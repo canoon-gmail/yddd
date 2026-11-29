@@ -10,6 +10,8 @@ export interface OpField {
   value: number;
   step?: number;
   min?: number;
+  /** (the input's max: arrows / wheel stop there; a typed value past it is the op's to refuse) */
+  max?: number;
   /** "select": `value` is the index into `options`. */
   type?: "number" | "checkbox" | "select" | "hidden";
   /** Greyed out (can't be changed) while this is true of the panel's values — e.g. a field another one overrides. */
