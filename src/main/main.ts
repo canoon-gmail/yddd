@@ -542,6 +542,8 @@ async function createWindow(): Promise<void> {
   if (process.env.YDDD_THREADS) params.set("threads", process.env.YDDD_THREADS);
   // YDDD_TIMING=1: each Apply's time, step by step, in a toast (development)
   if (process.env.YDDD_TIMING) params.set("timing", "1");
+  // YDDD_MESH_FALLBACK=1: a failed exact Shell made as a mesh (off until the solid ops are trusted)
+  if (process.env.YDDD_MESH_FALLBACK) params.set("meshFallback", "1");
   const q = params.size ? `?${params}` : "";
   if (DEV_URL) await win.loadURL(DEV_URL + q);
   // The page stays at app://y3d (the app's old name): its origin keys the saved settings (localStorage).

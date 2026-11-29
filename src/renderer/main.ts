@@ -3234,14 +3234,37 @@ export class App implements ToolHost {
           this.doc.replaceShapes(new Map([[bodyId, s]]), "Shell");
           return { select: [bodyId] };
         };
+        // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
+        // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
+        // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
+        const asMesh = (e: unknown) => {
+          const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
+          const b = this.doc.get(bodyId);
+          if (!mesh || !b) throw e;
+          const m = { ...this.doc.makeBody(mesh, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) };
+          this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), "Shell (mesh)");
+          this.toast("Shell: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)");
+          return { select: [m.id] };
+        };
         return {
           ghost: new Map(),
           drawn: true,
-          commit: () => put(exact()),
+          commit: () => {
+            try {
+              return put(exact());
+            } catch (e) {
+              return asMesh(e);
+            }
+          },
           commitAsync: async () => {
             const before = this.doc.get(bodyId), shape = this.solidOf(bodyId, "Shell");
             const { places, prints } = this.placesFor(shape.faces, ids);
-            const res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t });
+            let res;
+            try {
+              res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t });
+            } catch (e) {
+              return this.doc.get(bodyId) === before ? asMesh(e) : null;
+            }
             if (this.timing && res.op === "shell") console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
             return this.doc.get(bodyId) === before ? put(solidFrom(res)) : null;
           },
@@ -6762,13 +6785,14 @@ export class App implements ToolHost {
   /**
    * Ctrl+C: the selection noted for Ctrl+V here; whole objects also written for every YDDD window (a file of YDDD's
    * own, not the system clipboard: other apps never see it) — their shapes, groups, colours, text records, pictures.
-   * Faces / edges: only here (the file then says so, for the other windows).
+   * Faces / edges: written as what Duplicate makes of them (flat faces, paths — see partCopies); mixed with whole
+   * objects: only here (the file then says so, for the other windows).
    */
   private copySelection(): void {
     if (!this.selection.length) return this.toast("Copy: select something first", "error");
     this.clipboard = [...this.selection];
     const whole = this.selection.every((x) => x.kind === "body");
-    const bodies = whole ? this.selectedBodyIds().flatMap((id) => this.doc.get(id) ?? []) : [];
+    const bodies = whole ? this.selectedBodyIds().flatMap((id) => this.doc.get(id) ?? []) : this.partCopies();
     const groups = new Set(bodies.flatMap((b) => (b.group ? [b.group] : [])));
     const looks = Object.fromEntries(Object.entries(this.doc.groupLooks).filter(([g]) => groups.has(g)));
     const pictures = new Set(bodies.flatMap((b) => (b.picture ? [b.picture.img] : [])));
@@ -6781,7 +6805,34 @@ export class App implements ToolHost {
       ...(pictures.size ? { images: imagesOf(pictures) } : {}),
     };
     void window.yddd.clipWrite(JSON.stringify(copy)).catch(() => {});
-    this.toast(whole ? "Copied — Ctrl+V to paste a copy (here or in another YDDD window)" : "Copied — Ctrl+V to paste a copy (faces / edges: in this window)");
+    this.toast(whole || bodies.length ? "Copied — Ctrl+V to paste a copy (here or in another YDDD window)" : "Copied — Ctrl+V to paste a copy (faces / edges with whole objects: in this window)");
+  }
+
+  /**
+   * The selected faces / edges as Duplicate copies them, for another YDDD window (not added here): a closed loop of
+   * edges as a flat face, other edges as paths, faces as face objects. Anything else (or mixed): none.
+   */
+  private partCopies(): Body[] {
+    const sel = this.selection, part = (shape: Geom, name: string, kind: "face" | "path"): Body => ({ id: 0, name, kind, shape }) as Body;
+    try {
+      if (sel.every((x) => x.kind === "face")) {
+        return sel.flatMap((x) => {
+          const b = this.doc.get(x.body);
+          const f = b && isBrep(b) && findFace(b.shape, x.id);
+          return f ? [part(cloneShape(f), "Face", "face")] : [];
+        });
+      }
+      if (!sel.every((x) => x.kind === "edge")) return [];
+      const one = new Set(sel.map((x) => x.body)).size === 1 ? this.doc.get(sel[0].body) : undefined;
+      if (one && isBrep(one) && isEdgeLoop(one.shape, sel.map((x) => x.id))) return [part(edgeLoopFace(one.shape, sel.map((x) => x.id)), "Face", "face")];
+      return [...new Set(sel.map((x) => x.body))].flatMap((id) => {
+        const b = this.doc.get(id);
+        if (!b || (!isBrep(b) && b.kind !== "path")) return [];
+        return edgePaths(b.shape as Shape | Wire, sel.filter((x) => x.body === id).map((x) => x.id)).map((w) => part(w, "Path", "path"));
+      });
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -6797,7 +6848,7 @@ export class App implements ToolHost {
       copy = null;
     }
     if (copy?.format === "yddd-copy" && copy.from !== this.windowTag && Array.isArray(copy.bodies)) {
-      if (!copy.bodies.length) return this.toast("Paste: faces / edges copied in another YDDD window paste only there — copy whole objects (Solid mode, key 1) to paste them here", "error");
+      if (!copy.bodies.length) return this.toast("Paste: faces / edges copied with whole objects in another YDDD window paste only there — copy them apart to paste them here", "error");
       return await this.pasteCopied(copy);
     }
     const items = this.clipboard.filter((x) => this.doc.get(x.body));
@@ -7996,6 +8047,8 @@ export class App implements ToolHost {
 
   /** YDDD_TIMING=1 (development): each Apply's steps timed, shown in a toast — see applyOpWhenReady. */
   private readonly timing = new URLSearchParams(location.search).get("timing") === "1";
+  /** YDDD_MESH_FALLBACK=1: a failed exact Shell made as a mesh — the draft (see opShell); off by default for now. */
+  private readonly meshFallback = new URLSearchParams(location.search).get("meshFallback") === "1";
   /** The time the last model change took to show (onDocChange: the view's meshes, panels, dimensions), ms. */
   private docChangeMs = 0;
 

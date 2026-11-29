@@ -4486,7 +4486,8 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
   }
   const r3 = run(shape, faceIds, true);
   if (r3) return r3;
-  throw first ?? new Error("Shell: the geometry kernel could not hollow this solid (try a smaller thickness)");
+  // (OpenCascade's own exception — "NCollection_DataMap::Find" on a ruled loft joined to a cone — says nothing useful)
+  throw first instanceof Error ? first : new Error("Shell: the geometry kernel could not hollow this solid — try a smaller thickness; for a print, the slicer's 0% infill gives the same hollow walls");
 }
 
 /** A whole sphere (one spherical face): its centre and radius, else null. */

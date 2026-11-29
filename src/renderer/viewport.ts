@@ -15,7 +15,7 @@ import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import type { Body, Dimension, Look } from "./document";
 import { deg, num } from "./format";
 import { ICONS } from "./icons";
-import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, standInTessellation, type Geom, type Shape, type Tessellation, type TriMesh, type V3 } from "./kernel";
+import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
 
 /** A dimension on screen: a panel's measurement may say more than its length ("2 squares · 83.5"). */
@@ -135,7 +135,8 @@ interface Chunk {
 const CHUNK_SIZE = 256;
 /** The most triangles kept from views no longer on screen (see Viewport.kept): ~3 million, ~70 MB. */
 const KEEP_TRIANGLES = 3_000_000;
-const COLORS = { solid: 0x9aa5b1, region: 0x6f9bd1, hover: 0xc0c4c8, selected: 0xf0d78c };
+// (mesh: light purple — a mesh object, an STL or a Shell made as a mesh, told apart from the solids: it isn't editable)
+const COLORS = { solid: 0x9aa5b1, region: 0x6f9bd1, mesh: 0xb39ddb, hover: 0xc0c4c8, selected: 0xf0d78c };
 /** How far a selected face's colour is drawn as it is, not shaded (the right side / underside stayed a dull brown-yellow). */
 const SELECTED_UNSHADED = 0.75;
 
@@ -1185,7 +1186,7 @@ export class Viewport {
 
   /** A body's colour when not hovered / selected. */
   private baseColor(b: Body): number {
-    return this.looks.get(b.id)?.color ?? (b.kind === "face" ? COLORS.region : COLORS.solid);
+    return this.looks.get(b.id)?.color ?? (b.kind === "face" ? COLORS.region : b.kind === "mesh" ? COLORS.mesh : COLORS.solid);
   }
 
   private seeThroughMats = new WeakMap<THREE.Material, THREE.Material>();
@@ -1207,7 +1208,8 @@ export class Viewport {
   private viewMats(b: Body): THREE.Material[] {
     const [base, hover, sel] = b.kind === "face" ? this.mats.regionFaces : this.mats.faces;
     const look = this.looks.get(b.id);
-    return look ? [this.lookMat(b.kind === "face" ? "face" : "solid", look.color, look.op, false), hover, sel] : [base, hover, sel];
+    if (look) return [this.lookMat(b.kind === "face" ? "face" : "solid", look.color ?? (b.kind === "mesh" ? COLORS.mesh : null), look.op, false), hover, sel];
+    return [b.kind === "mesh" ? this.lookMat("solid", COLORS.mesh, 1, false) : base, hover, sel];
   }
 
   /** A material for a look: batched ones take their colours from the vertices (`color` null). */
@@ -2951,49 +2953,12 @@ export class Viewport {
    * False if the solid isn't on screen or nothing is left open.
    */
   showGhostShell(id: number, open: ReadonlySet<number>, t: number): boolean {
-    const v = this.views.get(id);
-    if (!v || !open.size) return false;
+    const d = this.draftShell(id, open, t);
+    if (!d) return false;
+    const { v, kept, pos, nrm, tris, n } = d;
     const g0 = v.mesh.geometry;
     const P = g0.attributes.position.array as ArrayLike<number>, N = g0.attributes.normal.array as ArrayLike<number>;
     const T = g0.index!.array as ArrayLike<number>;
-    const kept = g0.groups.filter((_, gi) => !open.has(v.faceIds[gi]));
-    if (kept.length === g0.groups.length) return false;
-    // One point per place (faces meeting at an edge each have their own copy): its normal the mean of theirs
-    const key = (k: number) => `${Math.round(P[k * 3] * 1e4)},${Math.round(P[k * 3 + 1] * 1e4)},${Math.round(P[k * 3 + 2] * 1e4)}`;
-    const place = new Map<string, number>(), pos: number[] = [], nrm: number[] = [];
-    const placeOf = new Map<number, number>();
-    const at = (k: number) => {
-      let i = placeOf.get(k);
-      if (i !== undefined) return i;
-      const kk = key(k);
-      i = place.get(kk);
-      if (i === undefined) {
-        place.set(kk, (i = pos.length / 3));
-        pos.push(P[k * 3], P[k * 3 + 1], P[k * 3 + 2]);
-        nrm.push(0, 0, 0);
-      }
-      placeOf.set(k, i);
-      return i;
-    };
-    const tris: number[] = [];
-    const seen = new Set<string>(); // (each face's normal counted once a point, however many of its corners meet there)
-    for (const g of kept) {
-      for (let k = g.start; k + 2 < g.start + g.count; k += 3) {
-        const tri = [at(T[k]), at(T[k + 1]), at(T[k + 2])];
-        tris.push(...tri);
-        for (let j = 0; j < 3; j++) {
-          const s = T[k + j], f = `${g.start}:${tri[j]}`;
-          if (seen.has(f)) continue;
-          seen.add(f);
-          for (let c = 0; c < 3; c++) nrm[tri[j] * 3 + c] += N[s * 3 + c];
-        }
-      }
-    }
-    const n = pos.length / 3;
-    for (let i = 0; i < n; i++) {
-      const l = Math.hypot(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) || 1;
-      for (let c = 0; c < 3; c++) pos.push(pos[i * 3 + c] - (t * nrm[i * 3 + c]) / l);
-    }
     // Outside as drawn (its own points and normals), inside turned over, walls round the opening (border: triangle
     // sides used once) flat
     const out: number[] = [], on: number[] = [], idx: number[] = [], sides = new Map<string, [number, number]>();
@@ -3050,6 +3015,122 @@ export class Viewport {
     this.requestRender();
     return true;
   }
+  /**
+   * The draft shell's points (see showGhostShell): the outside's points welded (one per place) — `pos` holds them, then
+   * their copies moved in by `t` (point i's at n + i) — `nrm` their mean normals, `tris` the kept faces' triangles.
+   */
+  private draftShell(id: number, open: ReadonlySet<number>, t: number) {
+    const v = this.views.get(id);
+    if (!v || !open.size) return null;
+    const g0 = v.mesh.geometry;
+    const P = g0.attributes.position.array as ArrayLike<number>, N = g0.attributes.normal.array as ArrayLike<number>;
+    const T = g0.index!.array as ArrayLike<number>;
+    const kept = g0.groups.filter((_, gi) => !open.has(v.faceIds[gi]));
+    if (kept.length === g0.groups.length) return null;
+    // One point per place (faces meeting at an edge each have their own copy): its normal the mean of theirs
+    const key = (k: number) => `${Math.round(P[k * 3] * 1e4)},${Math.round(P[k * 3 + 1] * 1e4)},${Math.round(P[k * 3 + 2] * 1e4)}`;
+    const place = new Map<string, number>(), pos: number[] = [], nrm: number[] = [];
+    const placeOf = new Map<number, number>();
+    const at = (k: number) => {
+      let i = placeOf.get(k);
+      if (i !== undefined) return i;
+      const kk = key(k);
+      i = place.get(kk);
+      if (i === undefined) {
+        place.set(kk, (i = pos.length / 3));
+        pos.push(P[k * 3], P[k * 3 + 1], P[k * 3 + 2]);
+        nrm.push(0, 0, 0);
+      }
+      placeOf.set(k, i);
+      return i;
+    };
+    const tris: number[] = [];
+    const seen = new Set<string>(); // (each face's normal counted once a point, however many of its corners meet there)
+    for (const g of kept) {
+      for (let k = g.start; k + 2 < g.start + g.count; k += 3) {
+        const tri = [at(T[k]), at(T[k + 1]), at(T[k + 2])];
+        tris.push(...tri);
+        for (let j = 0; j < 3; j++) {
+          const s = T[k + j], f = `${g.start}:${tri[j]}`;
+          if (seen.has(f)) continue;
+          seen.add(f);
+          for (let c = 0; c < 3; c++) nrm[tri[j] * 3 + c] += N[s * 3 + c];
+        }
+      }
+    }
+    const n = pos.length / 3;
+    // Points round the opening (on an open face too): its normal there — they move in its plane only, so the rim stays
+    // flat in the opening (sloping walls moved straight in would pull it down out of the opening: a slanted rim)
+    const rim = new Map<number, [number, number, number]>();
+    // (a flat opening: its plane — nothing inside goes past it, where a wall bends out next to the rim)
+    const planes: { o: number[]; m: number[] }[] = [];
+    for (const [gi, g] of g0.groups.entries()) {
+      if (!open.has(v.faceIds[gi])) continue;
+      const k0 = T[g.start], m = [N[k0 * 3], N[k0 * 3 + 1], N[k0 * 3 + 2]];
+      let flat = true;
+      for (let k = g.start; k < g.start + g.count && flat; k++) flat = N[T[k] * 3] * m[0] + N[T[k] * 3 + 1] * m[1] + N[T[k] * 3 + 2] * m[2] > 0.9999;
+      // (only when the whole solid is on the inside of it — an opening on a step: no)
+      const o = [P[k0 * 3], P[k0 * 3 + 1], P[k0 * 3 + 2]];
+      for (let i = 0; i < P.length && flat; i += 3) flat = (P[i] - o[0]) * m[0] + (P[i + 1] - o[1]) * m[1] + (P[i + 2] - o[2]) * m[2] < 1e-3;
+      if (flat) planes.push({ o, m });
+      for (let k = g.start; k < g.start + g.count; k++) {
+        const i = place.get(key(T[k]));
+        if (i === undefined) continue;
+        const m = rim.get(i) ?? [0, 0, 0];
+        for (let c = 0; c < 3; c++) m[c] += N[T[k] * 3 + c];
+        rim.set(i, m);
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const l = Math.hypot(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) || 1;
+      const d = [nrm[i * 3] / l, nrm[i * 3 + 1] / l, nrm[i * 3 + 2] / l], m = rim.get(i);
+      let s = t;
+      if (m) {
+        // (the wall's normal less its part along the opening's: in the plane; that far, the wall t thick there)
+        const ml = Math.hypot(...m) || 1, dm = (d[0] * m[0] + d[1] * m[1] + d[2] * m[2]) / ml;
+        const u = [0, 1, 2].map((c) => d[c] - (dm * m[c]) / ml), ul = Math.hypot(...u);
+        if (ul > 0.2) {
+          for (let c = 0; c < 3; c++) d[c] = u[c] / ul;
+          s = t / ul;
+        }
+      }
+      const q = [0, 1, 2].map((c) => pos[i * 3 + c] - s * d[c]);
+      for (const { o, m } of planes) {
+        const out = (q[0] - o[0]) * m[0] + (q[1] - o[1]) * m[1] + (q[2] - o[2]) * m[2];
+        if (out > 0) for (let c = 0; c < 3; c++) q[c] -= out * m[c];
+      }
+      pos.push(...q);
+    }
+    return { v, kept, pos, nrm, tris, n };
+  }
+
+  /**
+   * The draft shell (see showGhostShell) as a closed triangle mesh — for when the exact shell fails: outside, inside
+   * turned over, walls round the opening, on the welded points. Null if the solid isn't on screen or nothing is open.
+   */
+  shellMesh(id: number, open: ReadonlySet<number>, t: number): TriMesh | null {
+    const d = this.draftShell(id, open, t);
+    if (!d) return null;
+    const { pos, tris, n } = d, out: number[] = [], sides = new Map<string, [number, number]>();
+    const tri = (...k: number[]) => { for (const i of k) out.push(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]); };
+    for (let k = 0; k + 2 < tris.length; k += 3) {
+      const [a, b, c] = [tris[k], tris[k + 1], tris[k + 2]];
+      tri(a, b, c);
+      tri(n + a, n + c, n + b);
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) {
+        const kk = p < q ? `${p},${q}` : `${q},${p}`;
+        if (sides.has(kk)) sides.delete(kk);
+        else sides.set(kk, [p, q]);
+      }
+    }
+    // (an outside triangle goes a → b along the opening: its wall b → a, a', b')
+    for (const [a, b] of sides.values()) {
+      tri(b, a, n + a);
+      tri(b, n + a, n + b);
+    }
+    return new TriMesh(Float32Array.from(out));
+  }
+
 
   /**
    * Instant push/pull drag preview where the faces round the moved ones aren't walls (see pushPullMoves): the solids
