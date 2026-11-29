@@ -4438,25 +4438,54 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
   // unchanged. A straight extrusion can be hollowed without it; otherwise its intersection mode, slower
   // but it copes with more.
   shellSteps = [];
-  const tries: [string, () => Solid | null][] = [
-    ["cone", () => coneShell(shape, faceIds, thickness)],
-    ["shell", () => thickSolid(shape, faceIds, thickness, false)],
-    ["extrusion", () => prismShell(shape, faceIds, thickness)],
-    ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
-    ["slabs", () => slabShell(shape, faceIds, thickness)],
-  ];
   let first: unknown = null;
-  for (const [name, t] of tries) {
-    const t0 = performance.now();
-    let r: Solid | null = null;
-    try {
-      r = t();
-    } catch (e) {
-      first ??= e;
+  // (the quick ways; the slabs, slow — seconds on curved solids — only after the spheres were made again below)
+  const run = (shape: Solid, faceIds: Set<number>, slabs: boolean): Solid | null => {
+    const tries: [string, () => Solid | null][] = slabs ? [["slabs", () => slabShell(shape, faceIds, thickness)]] : [
+      ["cone", () => coneShell(shape, faceIds, thickness)],
+      ["shell", () => thickSolid(shape, faceIds, thickness, false)],
+      ["extrusion", () => prismShell(shape, faceIds, thickness)],
+      ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
+      ["shell (sharp joins)", () => thickSolid(shape, faceIds, thickness, false, true)],
+    ];
+    for (const [name, t] of tries) {
+      const t0 = performance.now();
+      let r: Solid | null = null;
+      try {
+        r = t();
+      } catch (e) {
+        first ??= e;
+      }
+      shellSteps.push(`${name} ${Math.round(performance.now() - t0)} ms${r ? "" : " ✗"}`);
+      if (r) return r;
     }
-    shellSteps.push(`${name} ${Math.round(performance.now() - t0)} ms${r ? "" : " ✗"}`);
-    if (r) return r;
+    return null;
+  };
+  const r = run(shape, faceIds, false);
+  if (r) return r;
+  // Part of a sphere with its pole off at an odd place (a sphere turned — as booleanOp turns them — then cut; a dome
+  // with a spout: every way failed, OpenCascade's shell gave it back unchanged): its spheres made again, upright to the
+  // opening, and the quick ways again — made so, the shell took 12 ms.
+  // (the open faces found again by their middles: the faces are new)
+  // (upright to the opening: a dome cut flat — its pole on top, its seam down to the rim — as the Sphere tool makes them)
+  const open = shape.faces.find((f) => faceIds.has(f.hashCode) && f.geomType === "PLANE");
+  const remade = (open && spheresRemade(shape, open.normalAt().toTuple() as V3)) || spheresRemade(shape);
+  if (remade) {
+    shellSteps.push("spheres made again:");
+    const [lo, hi] = shape.boundingBox.bounds, tol = 1e-6 * Math.max(1, Math.hypot(...sub3(hi as V3, lo as V3)));
+    const ids = new Set<number>();
+    for (const f of shape.faces) {
+      if (!faceIds.has(f.hashCode)) continue;
+      const c = f.center.toTuple() as V3, g = remade.faces.find((g) => g.geomType === f.geomType && Math.hypot(...sub3(g.center.toTuple() as V3, c)) < tol);
+      if (g) ids.add(g.hashCode);
+    }
+    if (ids.size === faceIds.size) {
+      const r2 = run(remade, ids, false);
+      if (r2) return r2;
+    }
   }
+  const r3 = run(shape, faceIds, true);
+  if (r3) return r3;
   throw first ?? new Error("Shell: the geometry kernel could not hollow this solid (try a smaller thickness)");
 }
 
@@ -4545,19 +4574,23 @@ export function thickenFace(face: Face, thickness: number, side: 0 | 1 | 2 = 0):
  * OpenCascade's shell (walls offset inward by `thickness`, the given faces removed), or null when it
  * doesn't hollow anything: not done, not a valid solid, or no new faces / no volume taken away.
  */
-function thickSolid(shape: Solid, faceIds: Set<number>, thickness: number, intersection: boolean): Solid | null {
+function thickSolid(shape: Solid, faceIds: Set<number>, thickness: number, intersection: boolean, sharp = false): Solid | null {
   const faces = new oc.NCollection_List_TopoDS_Shape();
   const builder = new oc.BRepOffsetAPI_MakeThickSolid();
   try {
     for (const f of shape.faces) if (faceIds.has(f.hashCode)) faces.Append(f.wrapped);
-    builder.MakeThickSolidByJoin(shape.wrapped, faces, -thickness, 1e-3, oc.BRepOffset_Mode.BRepOffset_Skin, intersection, false, oc.GeomAbs_JoinType.GeomAbs_Arc, false, new oc.Message_ProgressRange());
-    if (!builder.IsDone()) return null;
+    builder.MakeThickSolidByJoin(shape.wrapped, faces, -thickness, 1e-3, oc.BRepOffset_Mode.BRepOffset_Skin, intersection, false, sharp ? oc.GeomAbs_JoinType.GeomAbs_Intersection : oc.GeomAbs_JoinType.GeomAbs_Arc, false, new oc.Message_ProgressRange());
+    // (why not, in shellSteps — see YDDD_TIMING)
+    const no = (why: string) => (shellSteps.push(`  ${why}`), null);
+    if (!builder.IsDone()) return no(`not done (error ${builder.GetError?.() ?? "?"})`);
     const solids = [...iterTopo(builder.Shape(), "solid")];
-    if (solids.length !== 1) return null;
+    if (solids.length !== 1) return no(`${solids.length} solids`);
     const r = cast(solids[0]) as Solid;
-    if (!isValidShape(r) || r.faces.length <= shape.faces.length || hasOpenEdges(r)) return null;
+    if (!isValidShape(r)) return no("not valid");
+    if (r.faces.length <= shape.faces.length) return no("no new faces");
+    if (hasOpenEdges(r)) return no("open edges");
     const v = solidVolume(r);
-    return v > 1e-9 && v < solidVolume(shape) - 1e-9 ? r : null;
+    return v > 1e-9 && v < solidVolume(shape) - 1e-9 ? r : no(`volume ${v.toFixed(1)} of ${solidVolume(shape).toFixed(1)}`);
   } finally {
     faces.delete();
     builder.delete();
@@ -6728,12 +6761,30 @@ export function splitFacesByPlane(shape: Solid, faceIds: number[], point: V3, no
   }
 }
 
+/** The whole sphere `shape` (centre `c`) made again with its axis along `axis` — its poles there, its seam at their side. */
+function sphereAlong(shape: Solid, c: V3, axis: V3): Solid {
+  const ad = new oc.BRepAdaptor_Surface(shape.faces[0].wrapped, true);
+  let r: number;
+  try {
+    const sph = ad.Sphere();
+    r = sph.Radius();
+    sph.delete();
+  } finally {
+    ad.delete();
+  }
+  const n = norm3(axis), turn = cross3([0, 0, 1], n), s = Math.hypot(...turn);
+  const ball = makeSphereAt(c, r);
+  return s < 1e-12 ? ball : rotateShape(ball, (Math.atan2(s, n[2]) * 180) / Math.PI, c, turn);
+}
+
 export function splitByPlane(shape: Solid, point: V3, normal: V3): { above: Solid | null; below: Solid | null } {
-  // A whole sphere: cut turned about its centre (the same sphere, its poles off at an odd angle) — through its poles (an
+  // A whole sphere: cut made again with its axis along the plane's normal (the same sphere) — through its poles (an
   // upright plane through its centre: a guide off the side of a box the sphere was snapped to) it came back as one
-  // broken piece, nothing on the other side (as booleanOp turns spheres)
+  // broken piece, nothing on the other side. Made so, the plane is square to its axis, never through a pole, and each
+  // piece is a dome as the Sphere tool's cut flat: its pole on top, its seam down to the rim. (Turned 41° about a
+  // slanted axis before, the pieces' poles and seams lay at odd places: a dome with a spout joined on couldn't be shelled.)
   const sc = sphereCenter(shape);
-  if (sc) shape = rotateShape(shape, 41, sc, [0.3, 0.7, 0.2]) as Solid;
+  if (sc) shape = sphereAlong(shape, sc, normal);
   // One split by the plane, its pieces sorted by side (half the work of the two booleans below:
   // 17 sweeps cut at once took ~2 s); the booleans if the split fails.
   const fast = splitByPlaneOnce(shape, point, normal);
@@ -7259,11 +7310,11 @@ function sphereCenter(x: Solid): V3 | null {
 
 /**
  * A solid with part of a sphere (a cap: a sphere cut flat) with each spherical face made again on the same sphere, its
- * pole in the middle of the face — the same edges. Null if it has none or the remade solid isn't the same. A cap whose
+ * pole in the middle of the face (or its axis along `axis`) — the same edges. Null if it has none or the remade solid isn't the same. A cap whose
  * pole lay on its rim (a sphere turned, then cut) failed every union with a cylinder it sat on; turning it about its
  * axis kept the pole on the rim.
  */
-function spheresRemade(x: Solid): Solid | null {
+function spheresRemade(x: Solid, axis?: V3): Solid | null {
   const faces = x.faces.filter((f) => f.geomType === "SPHERE");
   if (!faces.length || sphereCenter(x) || [...iterTopo(x.wrapped, "shell")].length !== 1) return null;
   const tmp: { delete(): void }[] = [];
@@ -7276,7 +7327,7 @@ function spheresRemade(x: Solid): Solid | null {
       const s = keep(keep(new oc.BRepAdaptor_Surface(f.wrapped, true)).Sphere()), loc = keep(s.Location());
       const c: V3 = [loc.X(), loc.Y(), loc.Z()], mid = sub3(f.center.toTuple() as V3, c);
       if (Math.hypot(...mid) < 1e-6 * s.Radius()) return null;
-      const n = norm3(mid), sph = keep(new oc.gp_Sphere(keep(new oc.gp_Ax3(keep(new oc.gp_Pnt(...c)), keep(new oc.gp_Dir(...n)))), s.Radius()));
+      const n = axis ? norm3(axis) : norm3(mid), sph = keep(new oc.gp_Sphere(keep(new oc.gp_Ax3(keep(new oc.gp_Pnt(...c)), keep(new oc.gp_Dir(...n)))), s.Radius()));
       const fwd = oc.TopoDS.Face((f.wrapped as unknown as { Oriented(o: unknown): unknown }).Oriented(oc.TopAbs_Orientation.TopAbs_FORWARD) as never);
       const outer = oc.BRepTools.OuterWire(fwd);
       const holes: unknown[] = [];
@@ -7306,7 +7357,9 @@ function spheresRemade(x: Solid): Solid | null {
     if (shells.length !== 1) return null;
     const made = keep(new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(shells[0] as never))).Solid();
     oc.BRepLib.OrientClosedSolid(made);
-    const r = mended(cast(made) as Solid);
+    // (mended, a dome with a spout came back as just its shell: then as sewn)
+    const sewn = cast(made) as Solid, m = mended(sewn);
+    const r = m.wrapped.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID ? m : sewn;
     const v0 = solidVolume(x);
     return r.wrapped.ShapeType() === oc.TopAbs_ShapeEnum.TopAbs_SOLID && isValidShape(r) && Math.abs(solidVolume(r) - v0) <= 1e-4 * Math.abs(v0) ? r : null;
   } catch {
