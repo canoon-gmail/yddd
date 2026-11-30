@@ -4641,6 +4641,219 @@ const SECTION_SHELL_LEAN = (60 * Math.PI) / 180;
 type Runs = { runs: V3[][]; closed: boolean; faces?: Face[] };
 
 /**
+ * What walkSection needs of a solid, made once: each face's surface (an evaluator, a point finder, its normal — oriented),
+ * each edge's curve with its height sampled (for where a plane crosses it) and the faces it bounds, oriented as in each.
+ */
+interface WalkCache {
+  faces: Face[];
+  surf: { ad: any; sas: any; prop: any }[];
+  edges: { ad: any; u0: number; u1: number; hs: number[]; on: { face: number; reversed: boolean }[] }[];
+  /** Per face: its boundary's heights (min, max) and its inside's (sampled) — a loop inside the face can't be walked to. */
+  range: { lo: number; hi: number; inLo: number; inHi: number }[];
+  /** Points along an edge for its heights. */
+  m: number;
+  free(): void;
+}
+
+function walkCache(shape: Solid, n: V3, c: V3): WalkCache | null {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(x: T): T => (tmp.push(x as unknown as { delete(): void }), x);
+  const free = () => {
+    for (const x of tmp) {
+      try {
+        x.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  };
+  try {
+    const h = (x: number, y: number, z: number) => (x - c[0]) * n[0] + (y - c[1]) * n[1] + (z - c[2]) * n[2];
+    const faces = shape.faces, m = 64;
+    const surf = faces.map((f) => ({
+      ad: keep(new oc.BRepAdaptor_Surface(f.wrapped, true)),
+      sas: keep(new oc.ShapeAnalysis_Surface(keep(oc.BRep_Tool.Surface(f.wrapped)) as never)),
+      prop: keep(new oc.BRepGProp_Face(f.wrapped, false)),
+    }));
+    const edges: WalkCache["edges"] = [];
+    const range = faces.map(() => ({ lo: Infinity, hi: -Infinity, inLo: Infinity, inHi: -Infinity }));
+    faces.forEach((f, fi) => {
+      const ex = keep(new oc.TopExp_Explorer(f.wrapped, oc.TopAbs_ShapeEnum.TopAbs_EDGE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE));
+      for (; ex.More(); ex.Next()) {
+        const e = oc.TopoDS.Edge(ex.Current());
+        if (oc.BRep_Tool.Degenerated(e)) continue;
+        const reversed = e.Orientation() === oc.TopAbs_Orientation.TopAbs_REVERSED;
+        let k = edges.findIndex((x) => x.ad.Edge().IsSame(e));
+        if (k < 0) {
+          const ad = keep(new oc.BRepAdaptor_Curve(e)), u0 = ad.FirstParameter(), u1 = ad.LastParameter();
+          const hs: number[] = [];
+          for (let i = 0; i <= m; i++) {
+            const p = ad.Value(u0 + ((u1 - u0) * i) / m);
+            hs.push(h(p.X(), p.Y(), p.Z()));
+            p.delete();
+          }
+          edges.push({ ad, u0, u1, hs, on: [] });
+          k = edges.length - 1;
+        }
+        edges[k].on.push({ face: fi, reversed });
+        for (const v of edges[k].hs) {
+          range[fi].lo = Math.min(range[fi].lo, v);
+          range[fi].hi = Math.max(range[fi].hi, v);
+        }
+      }
+      const ad = surf[fi].ad, u0 = ad.FirstUParameter(), u1 = ad.LastUParameter(), v0 = ad.FirstVParameter(), v1 = ad.LastVParameter();
+      for (let i = 1; i < 10; i++)
+        for (let j = 1; j < 10; j++) {
+          const p = ad.Value(u0 + ((u1 - u0) * i) / 10, v0 + ((v1 - v0) * j) / 10);
+          const v = h(p.X(), p.Y(), p.Z());
+          p.delete();
+          range[fi].inLo = Math.min(range[fi].inLo, v);
+          range[fi].inHi = Math.max(range[fi].inHi, v);
+        }
+    });
+    return { faces, surf, edges, range, m, free };
+  } catch {
+    free();
+    return null;
+  }
+}
+
+/**
+ * The plane at height `d` (along `n`, from `c`) across a solid, as one run of points per face crossing — walked: where the
+ * plane crosses each edge (exactly, on its curve), then from each crossing across its face, step by step (each step put
+ * back on the face's surface and the plane: a few surface evaluations), to the face's next crossing. OpenCascade's
+ * section of the faces took 0.4–0.9 s a slice on a twisted loft's B-splines (whole solid or face by face) — this a few
+ * ms. Null where it can't be sure (an edge in the plane, a face's crossings not in pairs, a loop inside a face (the
+ * plane above its edges, below its middle), a walk not arriving): then OpenCascade's section is used.
+ */
+function walkSection(w: WalkCache, n: V3, c: V3, d: number, step: number): { runs: V3[][]; owners: Face[] } | null {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(x: T): T => (tmp.push(x as unknown as { delete(): void }), x);
+  try {
+    const H = (p: { X(): number; Y(): number; Z(): number }) => (p.X() - c[0]) * n[0] + (p.Y() - c[1]) * n[1] + (p.Z() - c[2]) * n[2];
+    // Loops inside a face (its inside reaching past its edges at this height): not walkable
+    for (const r of w.range) if ((d > r.hi || d < r.lo) && d >= r.inLo && d <= r.inHi) return null;
+    // Where the plane crosses each edge: { point, for each face it bounds: the edge's direction there in that face }
+    const cross: { p: V3; face: number; t: V3 }[] = [];
+    const P = keep(new oc.gp_Pnt()), V1 = keep(new oc.gp_Vec());
+    for (const e of w.edges) {
+      if (e.hs.every((v) => Math.abs(v - d) < 1e-9)) return null; // (lying in the plane)
+      for (let i = 0; i < w.m; i++) {
+        const a = e.hs[i] - d, b = e.hs[i + 1] - d;
+        if (a === 0 && i > 0) continue; // (counted at the end of the one before)
+        if (a * b > 0 || (a !== 0 && b === 0 && i + 1 < w.m)) continue;
+        let lo = e.u0 + ((e.u1 - e.u0) * i) / w.m, hi = e.u0 + ((e.u1 - e.u0) * (i + 1)) / w.m, flo = a;
+        for (let k = 0; k < 60; k++) {
+          const mid = (lo + hi) / 2;
+          e.ad.D0(mid, P);
+          const fm = H(P) - d;
+          if ((fm < 0) === (flo < 0) && fm !== 0) [lo, flo] = [mid, fm];
+          else hi = mid;
+        }
+        const u = (lo + hi) / 2;
+        e.ad.D1(u, P, V1);
+        const p: V3 = [P.X(), P.Y(), P.Z()], t: V3 = norm3([V1.X(), V1.Y(), V1.Z()]);
+        for (const on of e.on) cross.push({ p, face: on.face, t: on.reversed ? [-t[0], -t[1], -t[2]] : t });
+      }
+    }
+    if (!cross.length) return null;
+    const runs: V3[][] = [], owners: Face[] = [];
+    const used = new Set<number>();
+    const N = keep(new oc.gp_Vec()), Q = keep(new oc.gp_Pnt()), DU = keep(new oc.gp_Vec()), DV = keep(new oc.gp_Vec());
+    for (let fi = 0; fi < w.faces.length; fi++) {
+      const mine = cross.map((x, k) => ({ ...x, k })).filter((x) => x.face === fi);
+      if (mine.length % 2) return null;
+      const { ad, sas, prop } = w.surf[fi];
+      // (the face's oriented normal at uv)
+      const normal = (u: number, v: number): V3 => {
+        prop.Normal(u, v, Q, N);
+        return norm3([N.X(), N.Y(), N.Z()]);
+      };
+      for (const start of mine) {
+        if (used.has(start.k)) continue;
+        used.add(start.k);
+        const q0 = keep(new oc.gp_Pnt(...start.p));
+        let uv = sas.ValueOfUV(q0, 1e-7);
+        if (!(sas.Gap() < 1e-4)) return null;
+        // Into the face: the face lies left of its edge (seen from its normal) — along the plane, that way
+        let Nv = normal(uv.X(), uv.Y());
+        let T = norm3(cross3(n, Nv));
+        const inward = cross3(Nv, start.t);
+        if (Math.abs(dot3(T, inward)) < 1e-6) return null;
+        if (dot3(T, inward) < 0) T = [-T[0], -T[1], -T[2]];
+        const pts: V3[] = [start.p];
+        let p = start.p, walked = 0, end: (typeof mine)[number] | null = null;
+        const most = 20000;
+        for (let s = 0; s < most; s++) {
+          // Arrived: another crossing of this face just ahead (not straight back at the start — a seam's other side)
+          for (const x of mine) {
+            if (used.has(x.k) && x.k !== start.k) continue;
+            // (one at the start — the start, a seam's other side: only coming round again)
+            if (walked < 3 * step && Math.hypot(...sub3(x.p, start.p)) < 1e-9) continue;
+            const to = sub3(x.p, p), dist = Math.hypot(...to);
+            if (dist < 1.5 * step && (dist < 1e-9 || dot3(to, T) > 0)) {
+              end = x;
+              break;
+            }
+          }
+          if (end) break;
+          // A step along the plane on the face, then back onto both: the point finder from the last uv, then along the
+          // height's gradient on the surface until at height d
+          const guess = keep(new oc.gp_Pnt(p[0] + T[0] * step, p[1] + T[1] * step, p[2] + T[2] * step));
+          const next = sas.NextValueOfUV(uv, guess, 1e-7, step);
+          uv.delete();
+          uv = next;
+          let u = uv.X(), v = uv.Y();
+          for (let it = 0; it < 6; it++) {
+            ad.D1(u, v, Q, DU, DV);
+            const r = H(Q) - d, gu = DU.X() * n[0] + DU.Y() * n[1] + DU.Z() * n[2], gv = DV.X() * n[0] + DV.Y() * n[1] + DV.Z() * n[2];
+            const g2 = gu * gu + gv * gv;
+            if (!(g2 > 1e-18)) return null;
+            if (Math.abs(r) < 1e-9) break;
+            u -= (r * gu) / g2;
+            v -= (r * gv) / g2;
+          }
+          ad.D0(u, v, Q);
+          if (Math.abs(H(Q) - d) > 1e-6) return null;
+          const q: V3 = [Q.X(), Q.Y(), Q.Z()];
+          walked += Math.hypot(...sub3(q, p));
+          p = q;
+          pts.push(q);
+          uv.delete();
+          uv = keep(new oc.gp_Pnt2d(u, v));
+          Nv = normal(u, v);
+          const T2 = norm3(cross3(n, Nv));
+          T = dot3(T2, T) >= 0 ? T2 : [-T2[0], -T2[1], -T2[2]];
+        }
+        uv.delete();
+        if (!end) return null;
+        // (every crossing where it started and ended: a seam's two sides, one point — walked round once)
+        for (const x of mine) if (Math.hypot(...sub3(x.p, end.p)) < 1e-9 || Math.hypot(...sub3(x.p, start.p)) < 1e-9) used.add(x.k);
+        // (the last step onto the crossing itself; a step that went past it dropped)
+        while (pts.length > 2 && dot3(sub3(end.p, pts[pts.length - 1]), sub3(pts[pts.length - 1], pts[pts.length - 2])) < 0) pts.pop();
+        pts.push(end.p);
+        runs.push(pts);
+        owners.push(w.faces[fi]);
+      }
+    }
+    return { runs, owners };
+  } catch {
+    return null;
+  } finally {
+    for (const x of tmp) {
+      try {
+        x.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
+}
+
+/** Why the last sectionRuns gave null (shown in shellSteps). */
+let sectionWhy = "";
+
+/**
  * The flat section of a solid at the plane through `p` square to `n`, as points: one run for each face the plane
  * crosses, put end to end and running counter-clockwise seen from `n` — the plane's section of the whole solid comes in
  * pieces split anywhere (6, 8, 12, 14 edges at heights up a loft of 4 faces: no loft through those), so each face is
@@ -4648,41 +4861,89 @@ type Runs = { runs: V3[][]; closed: boolean; faces?: Face[] };
  * crossed all the way round (a cylinder's circle, in pieces at its seam): one closed run. Null if the plane misses the
  * solid, or cuts it in more than one outline (two branches, a hole through it), or a face twice.
  */
-function sectionRuns(shape: Solid, p: V3, n: V3, R: number, step: number): Runs | null {
+function sectionRuns(shape: Solid, p: V3, n: V3, R: number, step: number, walk?: { cache: WalkCache; c: V3; d: number }): Runs | null {
   const tmp: { delete(): void }[] = [];
   const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
   try {
     const pln = keep(new oc.gp_Pln(keep(new oc.gp_Pnt(...p)), keep(new oc.gp_Dir(...n))));
-    const sheet = keep(new oc.BRepBuilderAPI_MakeFace(pln, -R, R, -R, R)).Face();
-    const tol = 1e-6 * Math.max(1, R);
-    const near = (a: V3, b: V3) => Math.hypot(...sub3(a, b)) < 1e3 * tol;
+    // (the same point: within ~0.005 mm — neighbouring faces' crossings meet to their edge's tolerance; 0.6 mm (1e-3 of
+    // the plane's size) took a face's tiny crossing just above where it starts from a point for a closed loop)
+    const tiny = Math.max(2e-3, 1e-5 * R);
+    const near = (a: V3, b: V3) => Math.hypot(...sub3(a, b)) < tiny;
     const runs: V3[][] = [], owners: Face[] = [];
     let closed: V3[] | null = null, closedOn: Face | null = null;
-    for (const f of shape.faces) {
-      const sec = keep(new oc.BRepAlgoAPI_Section(f.wrapped, sheet, false));
-      sec.Approximation(true);
-      sec.Build(keep(new oc.Message_ProgressRange()));
-      if (!sec.IsDone()) return null;
-      const es = [...iterTopo(sec.Shape(), "edge")].map((e) => cast(e) as Edge);
-      if (!es.length) continue;
-      const chain = chainEdges(es);
-      const pts: V3[] = [];
-      for (const e of chain) {
-        const a = e.startPoint.toTuple() as V3, b = e.endPoint.toTuple() as V3;
-        // (the way that runs on into the next piece; the first: towards the second)
-        const touches = (q: V3, e2: Edge) => near(q, e2.startPoint.toTuple() as V3) || near(q, e2.endPoint.toTuple() as V3);
-        const fwd = pts.length ? near(a, pts[pts.length - 1]) : chain.length === 1 || touches(b, chain[1]);
-        const k = Math.max(16, Math.ceil(measureLength(e) / step));
-        const along = Array.from({ length: k + 1 }, (_, t) => e.pointAt(fwd ? t / k : 1 - t / k).toTuple() as V3);
-        pts.push(...(pts.length ? along.slice(1) : along));
+    // Each face's crossing(s): walked (walkSection, a few ms), else from OpenCascade's section
+    const raw: { pts: V3[]; f: Face }[] = [];
+    const walked = walk && walkSection(walk.cache, n, walk.c, walk.d, step);
+    if (walked) walked.runs.forEach((pts, k) => raw.push({ pts, f: walked.owners[k] }));
+    else {
+    // One section of the whole solid (a call a face cost ~50 ms each: 0.4–0.6 s a slice), each edge given to its face
+    const sec = keep(new oc.BRepAlgoAPI_Section(shape.wrapped, pln, false));
+    sec.Approximation(false); // (just points along it are used: no B-spline fitting)
+    sec.Build(keep(new oc.Message_ProgressRange()));
+    if (!sec.IsDone()) return (sectionWhy = "section not done"), null;
+    const faces = shape.faces, byFace = new Map<number, Edge[]>();
+    for (const x of iterTopo(sec.Shape(), "edge")) {
+      const e = cast(x) as Edge, anc = keep(new oc.TopoDS_Shape());
+      if (!sec.HasAncestorFaceOn1(e.wrapped, anc)) return (sectionWhy = "an edge on no face"), null;
+      const k = faces.findIndex((g) => g.wrapped.IsSame(anc));
+      if (k < 0) return (sectionWhy = "an edge on no face"), null;
+      byFace.set(k, [...(byFace.get(k) ?? []), e]);
+    }
+    for (const [fk, es] of [...byFace.entries()].sort((x, y) => x[0] - y[0])) {
+      const f = faces[fk];
+      // Its pieces in chains, end to end (a face crossed twice — wrapped round another: two chains, two runs)
+      const left = es.map((e) => ({ e, a: e.startPoint.toTuple() as V3, b: e.endPoint.toTuple() as V3 }));
+      while (left.length) {
+        const first = left.shift()!;
+        const chain = [{ ...first, fwd: true }];
+        let head = first.a, tail = first.b;
+        for (let grew = true; grew && left.length; ) {
+          grew = false;
+          const k = left.findIndex((x) => near(x.a, tail) || near(x.b, tail));
+          if (k >= 0) {
+            const x = left.splice(k, 1)[0], fwd = near(x.a, tail);
+            chain.push({ ...x, fwd });
+            tail = fwd ? x.b : x.a;
+            grew = true;
+            continue;
+          }
+          const h = left.findIndex((x) => near(x.a, head) || near(x.b, head));
+          if (h >= 0) {
+            const x = left.splice(h, 1)[0], fwd = near(x.b, head);
+            chain.unshift({ ...x, fwd });
+            head = fwd ? x.a : x.b;
+            grew = true;
+          }
+        }
+        const pts: V3[] = [];
+        for (const { e, fwd } of chain) {
+          // (one curve evaluator an edge: replicad's pointAt makes one a point — most of a slice's time)
+          const k = Math.max(16, Math.ceil(measureLength(e) / step));
+          const ad = keep(new oc.BRepAdaptor_Curve(e.wrapped)), u0 = ad.FirstParameter(), u1 = ad.LastParameter();
+          // (the edge's own direction: reversed in its wire, its curve still runs First → Last)
+          const rev = e.wrapped.Orientation() === oc.TopAbs_Orientation.TopAbs_REVERSED;
+          const along = Array.from({ length: k + 1 }, (_, t) => {
+            const f = fwd !== rev ? t / k : 1 - t / k, p = ad.Value(u0 + (u1 - u0) * f), q: V3 = [p.X(), p.Y(), p.Z()];
+            p.delete();
+            return q;
+          });
+          pts.push(...(pts.length ? along.slice(1) : along));
+        }
+        raw.push({ pts, f });
       }
-      if (near(pts[0], pts[pts.length - 1])) {
-        if (closed || runs.length) return null;
+    }
+    }
+    for (const { pts, f } of raw) {
+      const len = pts.reduce((L, q, k) => (k ? L + Math.hypot(...sub3(q, pts[k - 1])) : 0), 0);
+      if (near(pts[0], pts[pts.length - 1]) && len > 100 * tiny) {
+        if (closed || runs.length) return (sectionWhy = "a closed run with others"), null;
         pts.pop();
         closed = pts;
         closedOn = f;
         continue;
       }
+      if (closed) return (sectionWhy = "a closed run with others"), null;
       runs.push(pts);
       owners.push(f);
     }
@@ -4693,15 +4954,15 @@ function sectionRuns(shape: Solid, p: V3, n: V3, R: number, step: number): Runs 
       return a;
     };
     if (closed) {
-      if (runs.length) return null;
+      if (runs.length) return (sectionWhy = "a closed run with others"), null;
       return { runs: [area(closed) < 0 ? closed.reverse() : closed], closed: true, faces: [closedOn!] };
     }
-    if (!runs.length) return null;
+    if (!runs.length) return (sectionWhy = "misses the solid"), null;
     // End to end: each run's end the next one's start (two run ends to a corner, else not one outline)
     const ends = runs.flatMap((r) => [r[0], r[r.length - 1]]);
     for (const e of ends) {
       const same = ends.filter((q) => near(q, e));
-      if (same.length !== 2) return null;
+      if (same.length !== 2) return (sectionWhy = `${same.length} run ends at a corner (of ${runs.length} runs)`), null;
       const m: V3 = [(same[0][0] + same[1][0]) / 2, (same[0][1] + same[1][1]) / 2, (same[0][2] + same[1][2]) / 2];
       for (const q of same) [q[0], q[1], q[2]] = m;
     }
@@ -4709,20 +4970,20 @@ function sectionRuns(shape: Solid, p: V3, n: V3, R: number, step: number): Runs 
     while (left.length) {
       const tail = loop[loop.length - 1][loop[loop.length - 1].length - 1];
       const k = left.findIndex(({ r }) => near(r[0], tail) || near(r[r.length - 1], tail));
-      if (k < 0) return null;
+      if (k < 0) return (sectionWhy = "runs not end to end"), null;
       const { r, f } = left.splice(k, 1)[0];
       loop.push(near(r[0], tail) ? r : r.reverse());
       on.push(f);
     }
-    if (!near(loop[loop.length - 1][loop[loop.length - 1].length - 1], loop[0][0])) return null;
+    if (!near(loop[loop.length - 1][loop[loop.length - 1].length - 1], loop[0][0])) return (sectionWhy = "not closed"), null;
     if (area(loop.flatMap((r) => r.slice(1))) < 0) {
       loop.reverse();
       on.reverse();
       for (const r of loop) r.reverse();
     }
     return { runs: loop, closed: false, faces: on };
-  } catch {
-    return null;
+  } catch (e) {
+    return (sectionWhy = `threw: ${e instanceof Error ? e.message : e}`), null;
   } finally {
     for (const o of tmp) {
       try {
@@ -4760,11 +5021,28 @@ function offsetRuns(o: Runs, n: V3, ds: number[][]): Runs | null {
     const r = inward(o.runs[0], ds[0], true);
     return r && { runs: [r], closed: true };
   }
+  // A run much shorter than its distance in (a face's crossing just above where it starts from a point): offset on its
+  // own its direction is noise — it's put where its neighbours' offsets meet instead (below), keeping its length
+  const length = (r: V3[]) => r.reduce((L, q, k) => (k ? L + Math.hypot(...sub3(q, r[k - 1])) : 0), 0);
+  const short = o.runs.map((r, k) => o.runs.length > 2 && length(r) < 0.5 * Math.min(...ds[k]));
   const runs: V3[][] = [];
   for (const [k, r] of o.runs.entries()) {
-    const q = inward(r, ds[k], false);
+    const q = short[k] ? r.map((p) => [...p] as V3) : inward(r, ds[k], false);
     if (!q) return null;
     runs.push(q);
+  }
+  // (each short run between its neighbours: where their offsets' end directions cross, its own length along it)
+  const N = runs.length;
+  for (let i = 0; i < N; i++) {
+    if (!short[i]) continue;
+    const A = runs[(i - 1 + N) % N], B = runs[(i + 1) % N];
+    if (short[(i - 1 + N) % N] || short[(i + 1) % N]) return null;
+    const a = A[A.length - 1], b = B[0], ta = norm3(sub3(a, A[A.length - 2])), tb = norm3(sub3(B[1], b));
+    const den = dot3(cross3(ta, tb), n);
+    const x: V3 = Math.abs(den) < Math.sin(Math.PI / 180) ? [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]
+      : (([s]) => [a[0] + ta[0] * s, a[1] + ta[1] * s, a[2] + ta[2] * s] as V3)([dot3(cross3(sub3(b, a), tb), n) / den]);
+    const r = o.runs[i], u = norm3(sub3(r[r.length - 1], r[0])), half = length(r) / 2;
+    runs[i] = [[x[0] - u[0] * half, x[1] - u[1] * half, x[2] - u[2] * half], [x[0] + u[0] * half, x[1] + u[1] * half, x[2] + u[2] * half]];
   }
   // Corners: run A's end and the next run B's start — on to where their end directions cross
   for (let i = 0; i < runs.length; i++) {
@@ -4777,6 +5055,19 @@ function offsetRuns(o: Runs, n: V3, ds: number[][]): Runs | null {
     else {
       const s = dot3(cross3(sub3(b, a), tb), n) / den;
       x = [a[0] + ta[0] * s, a[1] + ta[1] * s, a[2] + ta[2] * s];
+    }
+    // (a short run's ends: already where they go — its neighbour's end comes to it)
+    if (short[i] || short[(i + 1) % runs.length]) {
+      if (short[i]) {
+        const x = A[A.length - 1], tb = norm3(sub3(B[1], B[0]));
+        while (B.length > 2 && dot3(sub3(B[0], x), tb) < 0) B.shift();
+        B.unshift([...x]);
+      } else {
+        const x = B[0], ta = norm3(sub3(A[A.length - 1], A[A.length - 2]));
+        while (A.length > 2 && dot3(sub3(A[A.length - 1], x), ta) > 0) A.pop();
+        A.push([...x]);
+      }
+      continue;
     }
     const corner = o.runs[i][o.runs[i].length - 1], far = Math.max(ds[i][ds[i].length - 1], ds[(i + 1) % runs.length][0]);
     if (Math.hypot(...sub3(x, corner)) > 10 * far) return null;
@@ -4793,38 +5084,66 @@ function offsetRuns(o: Runs, n: V3, ds: number[][]): Runs | null {
  * How far each point of a section must move in, across the slice, for the wall to be `thickness` thick square to the
  * wall: thickness / cos(lean), the lean read off the wall's own normal (its face's, at every ~10th point, in between
  * blended — it changes slowly along a wall). Upright: just the thickness; a wall leaning 3.8° (~/bbb.yddd's loft):
- * 1.0022 × — without, its walls came out 0.994–0.999 of 1 mm. Null if a face's normal can't be had anywhere on a run.
+ * 1.0022 × — without, its walls came out 0.994–0.999 of 1 mm. Each face's point finder made once (ShapeAnalysis_Surface,
+ * each point found from the one before): replicad's normalAt(point) — a GeomAPI_ProjectPointOnSurf each time — never came
+ * back on a twisted loft's face (see liesOnSolid: ~100 MB a face, then out of memory). Null if a face's normal can't be
+ * had anywhere on a run.
  */
 function wallLeanFactors(o: Runs, n: V3, thickness: number): number[][] | null {
-  const out: number[][] = [];
-  for (const [k, pts] of o.runs.entries()) {
-    const f = o.faces?.[k];
-    if (!f) return null;
-    const m = pts.length, every = Math.max(1, Math.round(m / Math.max(8, Math.ceil(m / 10))));
-    const at: { i: number; v: number }[] = [];
-    for (let i = 0; i < m; i += every) at.push({ i, v: leanFactor(f, pts[i], n) });
-    if (at[at.length - 1].i !== m - 1) at.push({ i: m - 1, v: leanFactor(f, pts[m - 1], n) });
-    const good = at.filter((x) => Number.isFinite(x.v));
-    if (!good.length) return null;
-    const ds: number[] = [];
-    for (let i = 0, g = 0; i < m; i++) {
-      while (g + 1 < good.length && good[g + 1].i <= i) g++;
-      const A = good[g], B = good[Math.min(g + 1, good.length - 1)];
-      const v = B.i > A.i ? A.v + ((B.v - A.v) * Math.min(1, Math.max(0, (i - A.i) / (B.i - A.i)))) : A.v;
-      ds.push(thickness * v);
-    }
-    out.push(ds);
-  }
-  return out;
-}
-
-/** 1 / cos(lean) of a face at a point on it (its normal against the plane square to `n`); NaN if it can't be had. */
-function leanFactor(f: Face, p: V3, n: V3): number {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(x: T): T => (tmp.push(x as unknown as { delete(): void }), x);
   try {
-    const s = Math.abs(dot3(norm3(f.normalAt(new Vector(p)).toTuple() as V3), n));
-    return s < 0.999 ? 1 / Math.sqrt(1 - s * s) : NaN;
-  } catch {
-    return NaN;
+    const out: number[][] = [];
+    for (const [k, pts] of o.runs.entries()) {
+      const f = o.faces?.[k];
+      if (!f) return null;
+      const sas = keep(new oc.ShapeAnalysis_Surface(keep(oc.BRep_Tool.Surface(f.wrapped)) as never));
+      const prop = keep(new oc.BRepGProp_Face(f.wrapped, false));
+      const pnt = keep(new oc.gp_Pnt()), vec = keep(new oc.gp_Vec());
+      const R = Math.max(1, Math.hypot(...sub3(pts[pts.length - 1], pts[0])));
+      let prev: { X(): number; Y(): number; delete(): void } | null = null;
+      // 1 / cos(lean) at a point on the face: its normal against the plane square to n; NaN if not found on it
+      const factor = (p: V3): number => {
+        try {
+          const P = keep(new oc.gp_Pnt(p[0], p[1], p[2]));
+          const uv = prev ? sas.NextValueOfUV(prev as never, P, 1e-7, 1e-3 * R) : sas.ValueOfUV(P, 1e-7);
+          if (prev) prev.delete();
+          prev = uv;
+          if (!(sas.Gap() < 1e-3 * R)) return NaN;
+          prop.Normal(uv.X(), uv.Y(), pnt, vec);
+          const len = vec.Magnitude();
+          if (!(len > 1e-12)) return NaN;
+          const s = Math.abs((vec.X() * n[0] + vec.Y() * n[1] + vec.Z() * n[2]) / len);
+          return s < 0.999 ? 1 / Math.sqrt(1 - s * s) : NaN;
+        } catch {
+          return NaN;
+        }
+      };
+      const m = pts.length, every = Math.max(1, Math.round(m / Math.max(8, Math.ceil(m / 10))));
+      const at: { i: number; v: number }[] = [];
+      for (let i = 0; i < m; i += every) at.push({ i, v: factor(pts[i]) });
+      if (at[at.length - 1].i !== m - 1) at.push({ i: m - 1, v: factor(pts[m - 1]) });
+      if (prev) (prev as { delete(): void }).delete();
+      const good = at.filter((x) => Number.isFinite(x.v));
+      if (!good.length) return null;
+      const ds: number[] = [];
+      for (let i = 0, g = 0; i < m; i++) {
+        while (g + 1 < good.length && good[g + 1].i <= i) g++;
+        const A = good[g], B = good[Math.min(g + 1, good.length - 1)];
+        const v = B.i > A.i ? A.v + ((B.v - A.v) * Math.min(1, Math.max(0, (i - A.i) / (B.i - A.i)))) : A.v;
+        ds.push(thickness * v);
+      }
+      out.push(ds);
+    }
+    return out;
+  } finally {
+    for (const x of tmp) {
+      try {
+        x.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
   }
 }
 
@@ -4884,10 +5203,13 @@ function runsFace(o: Runs, m: number): Face | null {
 
 /**
  * Shell from sections, for solids standing on a flat floor under a flat opening, every section across one outline
- * (a bottle, vase, cup, funnel): the solid sliced square to the opening's normal at its corner heights (where its
- * vertices are) and a few between, each slice's outline moved in by `thickness` (a flat offset of its points, one curve
- * per face crossed: offsetRuns), the inside lofted through them (one loft between each two corner heights, so its kinks stay sharp),
- * from `thickness` above the floor out through the opening, and cut away. Nothing like OpenCascade's shell: no edge has
+ * (a bottle, vase, cup, funnel): the solid sliced square to the opening's normal (walkSection: walked across each face,
+ * a few ms a slice) — just inside each stretch between its corner heights (its vertices, and where an edge is highest
+ * or lowest between its ends: the outline's make-up changes there) and between as needed (split while a middle slice is
+ * off the straight way between its neighbours); each slice's outline moved in by `thickness` (a flat offset of its
+ * points, one curve per face crossed: offsetRuns), the inside lofted through them (one loft a stretch, so its kinks
+ * stay sharp), from `thickness` above the floor out through the opening — the lofts sewn into one skin, else fused —
+ * and cut away. Nothing like OpenCascade's shell: no edge has
  * to be sorted into convex / concave / smooth — a loft from a rectangle to a circle, its side edges sharp at the
  * rectangle and smooth at the circle, failed every way that does (~/bbb.yddd), and the slabs' union where its walls meet
  * smoothly. Each point moves in by thickness / cos(the wall's lean there) (wallLeanFactors): the wall `thickness` thick
@@ -4913,7 +5235,9 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   const at = (d: number): V3 => [c[0] + n[0] * d, c[1] + n[1] * d, c[2] + n[2] * d];
   // Every face: the opening, the floor (flat, facing straight down at the bottom), or a wall leaning at most SECTION_SHELL_LEAN
   const vertexHeights = shape.edges.flatMap((e) => [h(e.startPoint.toTuple() as V3), h(e.endPoint.toTuple() as V3)]);
-  const bottom = Math.min(...vertexHeights, ...shape.faces.flatMap((f) => [0.1, 0.5, 0.9].flatMap((u) => [0.1, 0.5, 0.9].map((v) => h(f.pointOnSurface(u, v).toTuple() as V3)))));
+  // (the bottom from points along the edges — on the faces; a face's surface points can lie off it: a loft cut flat at
+  // its foot, its surfaces running on below the cut, put the bottom under the floor — "flat face leaning 90°")
+  const bottom = Math.min(...vertexHeights, ...shape.edges.flatMap((e) => [0.25, 0.5, 0.75].map((t) => h(e.pointAt(t).toTuple() as V3))));
   if (Math.max(...vertexHeights) > tol) return no("solid above the opening");
   if (-bottom <= thickness + tol) return no("thinner than the walls");
   const sinLean = Math.sin(SECTION_SHELL_LEAN);
@@ -4929,9 +5253,8 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       if (Math.abs(d) > sinLean) return no(`flat face leaning ${Math.round((Math.asin(Math.min(1, Math.abs(d))) * 180) / Math.PI)}°`);
       continue;
     }
-    const uv = [0, 0.25, 0.5, 0.75, 1];
-    const steep = Math.max(...uv.flatMap((u) => uv.map((v) => Math.abs(dot3(normalAtUV(f, u, v), n)))));
-    if (steep > sinLean) return no(`${f.geomType.toLowerCase()} wall leaning ${Math.round((Math.asin(Math.min(1, steep)) * 180) / Math.PI)}°`);
+    // (a curved wall's lean: checked where the slices cross it — see wallLeanFactors; across its parameter range it
+    // takes in surface trimmed away: a loft cut to shape "leaned 69°" there)
   }
   if (!floor) return no("no flat floor");
   // Corner heights: where the solid has vertices (a loft meeting a cylinder: a kink there) — the slices go just inside
@@ -4939,69 +5262,199 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   // (0.01 mm: clear of the edges' tolerance — 1e-4 above a loft's top ring, its faces still came into the section; the
   // error on the wall, eps × tan(lean), under 0.005 mm)
   const eps = Math.max(0.01, 1e-6 * size);
-  const corners = [...new Set(vertexHeights.filter((d) => d > bottom + thickness + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
+  // (and where an edge is highest / lowest between its ends — a curved edge topping a face: past it the face is gone,
+  // no vertex there; a twisted loft's faces end so)
+  const turns: number[] = [];
+  for (const e of shape.edges) {
+    const H = (t: number) => h(e.pointAt(t).toTuple() as V3), m = 48, hs = Array.from({ length: m + 1 }, (_, i) => H(i / m));
+    for (let i = 1; i < m; i++) {
+      const up = hs[i] > hs[i - 1] && hs[i] >= hs[i + 1], down = hs[i] < hs[i - 1] && hs[i] <= hs[i + 1];
+      if (!up && !down) continue;
+      let lo = (i - 1) / m, hi = (i + 1) / m;
+      for (let k = 0; k < 40; k++) {
+        const t1 = lo + (hi - lo) / 3, t2 = hi - (hi - lo) / 3;
+        if (up ? H(t1) < H(t2) : H(t1) > H(t2)) lo = t1;
+        else hi = t2;
+      }
+      turns.push(H((lo + hi) / 2));
+    }
+  }
+  const corners = [...new Set([...vertexHeights, ...turns].filter((d) => d > bottom + thickness + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
   const breaks = [bottom + thickness, ...corners, 0];
   const R = 2 * size + 10;
-  let failed = "";
-  // (points every ~0.2 mm along the section — for the offset; each run then 40 even steps — the curves through them)
-  const step = Math.max(0.05, Math.min(0.5, size / 1000)), M = 40;
-  const slice = (d: number, layAt: number): Face | null => {
-    const s = sectionRuns(shape, at(d), n, R, step);
-    if (!s) return (failed = "section"), null;
-    // (how far in: from the walls' lean where the points lie, before they're laid on the corner's height)
-    const ds = wallLeanFactors(s, n, thickness);
-    if (!ds) return (failed = "lean"), null;
-    const m = layAt - d, laid: Runs = Math.abs(m) > 1e-12 ? { closed: s.closed, runs: s.runs.map((r) => r.map((q) => [q[0] + n[0] * m, q[1] + n[1] * m, q[2] + n[2] * m] as V3)) } : s;
-    const inner = offsetRuns(laid, n, ds);
-    if (!inner) return (failed = "offset"), null;
-    const f = runsFace(inner, M);
-    if (!f) return (failed = "face"), null;
-    return f;
-  };
-  const pieces: Solid[] = [];
-  for (let i = 0; i + 1 < breaks.length; i++) {
-    const a = breaks[i], b = breaks[i + 1], L = b - a;
-    if (L <= 2 * eps) continue;
-    // (between: about every 15 mm, 2 to 6 stretches — enough for the loft to follow a curved wall)
-    const k = Math.min(6, Math.max(2, Math.ceil(L / 15)));
-    const faces: Face[] = [];
-    for (let j = 0; j <= k; j++) {
-      const d = a + (L * j) / k;
-      const f = slice(j === 0 ? (i === 0 ? d : d + eps) : j === k ? d - eps : d, d);
-      if (!f) return no(`slice at ${d.toFixed(2)}: no ${failed}`);
-      faces.push(f);
-    }
-    lap(`${faces.length} slices ${faces.map((f) => f.edges.length).join("/")} edges`);
-    let piece: Solid;
-    try {
-      piece = loftOutlines(faces, true);
-      lap(`loft ${piece.faces.length} faces`);
-    } catch (e) {
-      const kinds = faces.map((f) => f.edges.map((x) => x.geomType[0]).join("")).join(" | ");
-      return no(`loft ${a.toFixed(2)} → ${b.toFixed(2)}: ${e instanceof Error ? e.message : e} — slices ${kinds}`);
-    }
-    pieces.push(piece);
-  }
-  if (!pieces.length) return no("nothing to hollow");
-  // Out through the opening: the top slice's inside run straight on past it
-  const top = slice(-eps, 0);
-  if (!top) return no("no slice at the opening");
-  const margin = Math.max(1, thickness);
-  let lid = top;
-  if (dot3(lid.normalAt().toTuple() as V3, n) < 0) lid = lid.flipOrientation();
-  const ext = basicFaceExtrusion(lid, new Vector([n[0] * margin, n[1] * margin, n[2] * margin])) as Solid;
-  let r: Solid;
+  // (the faces' and edges' evaluators, made once for every slice's walk — freed at the end)
+  const cache = walkCache(shape, n, c);
   try {
-    r = booleanOp("subtract", shape, [...pieces, ext]);
-    lap(`cut → ${r.faces.length} faces`);
-  } catch (e) {
-    return no(`cut: ${e instanceof Error ? e.message : e}`);
+    let failed = "";
+    // (points every ~0.2 mm along the section — for the offset; each run then 40 even steps — the curves through them)
+    const step = Math.max(0.05, Math.min(0.5, size / 1000)), M = 40;
+    // (a slice's faces, by id — see `only`)
+    const facesAt = (d: number): Set<number> | null => {
+      const s = sectionRuns(shape, at(d), n, R, step, cache ? { cache, c, d } : undefined);
+      return s && new Set((s.faces ?? []).map((f) => f.hashCode));
+    };
+    // `only`: the faces the stretch's middle crosses — at its ends a face that ends right there still crosses within its
+    // edge's tolerance, a tiny run the rest of the stretch hasn't (slices of 6 / 4 / 4 / 4 / 4 runs: lofted, the walls
+    // 0.90–1.16 mm): dropped, its neighbours joined. A face starting there (a tiny run growing up the stretch) is kept.
+    const slice = (d: number, layAt: number, only?: Set<number>): Runs | null => {
+      let s = sectionRuns(shape, at(d), n, R, step, cache ? { cache, c, d } : undefined);
+      if (!s) return (failed = `section (${sectionWhy})`), null;
+      if (only && !s.closed && s.faces && s.faces.some((f) => !only.has(f.hashCode))) {
+        const runs = s.runs.map((r) => r.map((q) => [...q] as V3)), faces = [...s.faces];
+        for (let k = runs.length - 1; k >= 0; k--) {
+          if (only.has(faces[k].hashCode)) continue;
+          const r = runs[k], len = r.reduce((L, q, t) => (t ? L + Math.hypot(...sub3(q, r[t - 1])) : 0), 0);
+          if (len > 0.5 * thickness || runs.length < 3) return (failed = "section (a face the stretch hasn't, not tiny)"), null;
+          const A = runs[(k - 1 + runs.length) % runs.length], B = runs[(k + 1) % runs.length];
+          const m: V3 = [(r[0][0] + r[r.length - 1][0]) / 2, (r[0][1] + r[r.length - 1][1]) / 2, (r[0][2] + r[r.length - 1][2]) / 2];
+          A[A.length - 1] = m;
+          B[0] = [...m];
+          runs.splice(k, 1);
+          faces.splice(k, 1);
+        }
+        s = { runs, faces, closed: false };
+      }
+      // (how far in: from the walls' lean where the points lie, before they're laid on the corner's height)
+      const ds = wallLeanFactors(s, n, thickness);
+      if (!ds) return (failed = "lean"), null;
+      const most = Math.max(...ds.flat()) / thickness;
+      if (most > 1 / Math.cos(SECTION_SHELL_LEAN)) return (failed = `wall leaning ${Math.round((Math.acos(1 / most) * 180) / Math.PI)}° (over ${Math.round((SECTION_SHELL_LEAN * 180) / Math.PI)}°)`), null;
+      const m = layAt - d, laid: Runs = Math.abs(m) > 1e-12 ? { closed: s.closed, runs: s.runs.map((r) => r.map((q) => [q[0] + n[0] * m, q[1] + n[1] * m, q[2] + n[2] * m] as V3)) } : s;
+      const inner = offsetRuns(laid, n, ds);
+      if (!inner) return (failed = "offset"), null;
+      // (each run at M even steps: the same points runsFace makes its curves through — compared between slices below)
+      return inner.closed ? { closed: true, runs: [resample(inner.runs[0], M, true)] } : { closed: false, runs: inner.runs.map((r) => resample(r, M, false)) };
+    };
+    // How far a slice's inside is from the one halfway between two others (point by point; Infinity if they don't match)
+    const offMiddle = (a: Runs, m: Runs, b: Runs): number => {
+      if (a.runs.length !== m.runs.length || b.runs.length !== m.runs.length) return Infinity;
+      let worst = 0;
+      m.runs.forEach((r, k) => r.forEach((q, t) => {
+        const p = a.runs[k][t], o = b.runs[k][t];
+        worst = Math.max(worst, Math.hypot(q[0] - (p[0] + o[0]) / 2, q[1] - (p[1] + o[1]) / 2, q[2] - (p[2] + o[2]) / 2));
+      }));
+      return worst;
+    };
+    const pieces: Solid[] = [], stretches: Face[][] = [];
+    for (let i = 0; i + 1 < breaks.length; i++) {
+      const a = breaks[i], b = breaks[i + 1], L = b - a;
+      if (L <= 2 * eps) continue;
+      // Slices where they're needed: the ends and the middle; then each half split again while its middle slice is off
+      // the straight way between its ends by more than 10 % of the thickness (the loft then follows to well within that).
+      // Fixed slices 15 mm apart: a twisted loft's walls came out 0.91–1.30 mm of 1; 5 mm apart: 0.98–1.03, but 46 s
+      const only = facesAt(a + L / 2) ?? undefined;
+      const got = new Map<number, Runs | null>();
+      const sliceAt = (u: number): Runs | null => {
+        if (!got.has(u)) {
+          const d = a + L * u;
+          got.set(u, slice(u === 0 ? (i === 0 ? d : d + eps) : u === 1 ? d - eps : d, d, u === 0 || u === 1 ? only : undefined));
+        }
+        return got.get(u)!;
+      };
+      // (at least 5 slices a stretch: 3 — the middle looking straight — and a rectangle-to-circle loft's walls came out
+      // 0.988–1.025 mm of 1; slices are cheap, walked: ~20 ms)
+      const tolMid = 0.1 * thickness;
+      const refine = (u0: number, u1: number, depth: number): boolean => {
+        const um = (u0 + u1) / 2, A = sliceAt(u0), B = sliceAt(u1), Mm = sliceAt(um);
+        if (!A || !B || !Mm) return false;
+        if (depth >= 5 || L * (u1 - u0) < 2 * thickness || (depth >= 1 && offMiddle(A, Mm, B) <= tolMid)) return true;
+        return refine(u0, um, depth + 1) && refine(um, u1, depth + 1);
+      };
+      if (!refine(0, 1, 0)) {
+        const bad = [...got.entries()].find(([, r]) => !r);
+        return no(`slice at ${(a + L * (bad ? bad[0] : 0)).toFixed(2)}: no ${failed}`);
+      }
+      const faces: Face[] = [];
+      for (const u of [...got.keys()].sort((x, y) => x - y)) {
+        const f = runsFace(got.get(u)!, M);
+        if (!f) return no(`slice at ${(a + L * u).toFixed(2)}: no face`);
+        faces.push(f);
+      }
+      lap(`${faces.length} slices ${faces.map((f) => f.edges.length).join("/")} edges`);
+      let piece: Solid;
+      try {
+        piece = loftOutlines(faces, true);
+        lap(`loft ${piece.faces.length} faces`);
+      } catch (e) {
+        const kinds = faces.map((f) => f.edges.map((x) => x.geomType[0]).join("")).join(" | ");
+        return no(`loft ${a.toFixed(2)} → ${b.toFixed(2)}: ${e instanceof Error ? e.message : e} — slices ${kinds}`);
+      }
+      pieces.push(piece);
+      stretches.push(faces);
+    }
+    if (!pieces.length) return no("nothing to hollow");
+    // Out through the opening: the top slice's inside run straight on past it
+    const topRuns = slice(-eps, 0), top = topRuns && runsFace(topRuns, M);
+    if (!top) return no("no slice at the opening");
+    const margin = Math.max(1, thickness);
+    let lid = top;
+    if (dot3(lid.normalAt().toTuple() as V3, n) < 0) lid = lid.flipOrientation();
+    const ext = basicFaceExtrusion(lid, new Vector([n[0] * margin, n[1] * margin, n[2] * margin])) as Solid;
+    // The inside as one skin: every stretch's loft sides, the floor's slice, the run-on's sides and top, sewn (their
+    // edges at a corner height within ~0.02 mm: both slices laid on it, from just above and just below) — the pieces as
+    // solids met face to face there, nearly the same outlines: fusing them took 7.6 s, the cut 5–14 s (a twisted loft)
+    let sewWhy = "";
+    const sewnInside = (): Solid | null => {
+      const sewing = new oc.BRepBuilderAPI_Sewing(Math.max(0.05, 3 * eps), true, true, true, false);
+      try {
+        for (const fs of stretches) sewing.Add(loftThrough(fs, true, false).wrapped);
+        sewing.Add(stretches[0][0].wrapped);
+        // Where two stretches' outlines at a corner height differ (a leaning wall meeting an upright one: their insides
+        // meet higher or lower than their outsides — at a shoulder, 109.4 mm round under it, 112.6 above): the flat ring
+        // between them, one inside the other — else not sewn
+        for (let k = 0; k + 1 < stretches.length; k++) {
+          const A = stretches[k][stretches[k].length - 1], B = stretches[k + 1][0];
+          const aA = measureArea(A), aB = measureArea(B), per = measureLength(A.clone().outerWire() as unknown as Edge);
+          if (Math.abs(aA - aB) < 0.01 * per) continue; // (the same outline, to the sewing's tolerance)
+          const [big, small] = aA > aB ? [A, B] : [B, A];
+          const ring = makeFace(big.clone().outerWire(), [small.clone().outerWire()]);
+          if (!isValidShape(ring) || Math.abs(measureArea(ring) - Math.abs(aA - aB)) > 1e-3 * Math.max(aA, aB)) return (sewWhy = `outlines crossing at ${breaks[k + 1].toFixed(2)}`), null;
+          sewing.Add(ring.wrapped);
+        }
+        for (const f of ext.faces) if (!(f.geomType === "PLANE" && Math.abs(h(f.center.toTuple() as V3)) < 1e-6)) sewing.Add(f.wrapped);
+        sewing.Perform(new oc.Message_ProgressRange());
+        const shells = [...iterTopo(sewing.SewedShape(), "shell")];
+        if (shells.length !== 1) return (sewWhy = `${shells.length} shells, ${sewing.NbFreeEdges()} free edges`), null;
+        const mk = new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(shells[0] as never));
+        const made = mk.Solid();
+        mk.delete();
+        oc.BRepLib.OrientClosedSolid(made);
+        const solid = cast(made) as Solid;
+        sewWhy = `${sewing.NbFreeEdges()} free edges, valid ${isValidShape(solid)}, open ${hasOpenEdges(solid)}, v ${solidVolume(solid).toFixed(1)}`;
+        return isValidShape(solid) && !hasOpenEdges(solid) && solidVolume(solid) > 1e-9 ? solid : null;
+      } catch (e) {
+        sewWhy = `threw ${e instanceof Error ? e.message : e}`;
+        return null;
+      } finally {
+        sewing.delete();
+      }
+    };
+    let r: Solid, inside: number;
+    try {
+      const sewn = sewnInside();
+      lap(sewn ? `inside sewn → ${sewn.faces.length} faces` : `inside not sewn (${sewWhy})`);
+      if (sewn) {
+        r = booleanOp("subtract", shape, [sewn]);
+        inside = solidVolume(sewn) - measureArea(lid) * margin; // (the run-on's prism: past the opening, nothing to take)
+      } else {
+        // (else the pieces fused in glue mode — made for shapes that only touch)
+        const inner = pieces.length > 1 ? (booleanOnce("fuse", pieces[0], pieces.slice(1), "shift") as Solid) : pieces[0];
+        lap(`fuse (glue) → ${inner.faces.length} faces`);
+        r = booleanOp("subtract", shape, [inner, ext]);
+        inside = pieces.reduce((s, x) => s + solidVolume(x), 0);
+      }
+      lap(`cut → ${r.faces.length} faces`);
+    } catch (e) {
+      return no(`cut: ${e instanceof Error ? e.message : e}`);
+    }
+    // Whole: one valid closed solid, and the cut took away just the inside (below the opening) — less, and part of the
+    // inside poked out through a wall
+    const v0 = solidVolume(shape), v = solidVolume(r);
+    if (!isValidShape(r) || hasOpenEdges(r) || solidPieces(r).length !== 1) return no("result not one valid closed solid");
+    return Math.abs(v0 - v - inside) < 1e-4 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
+  } finally {
+    cache?.free();
   }
-  // Whole: one valid closed solid, and the cut took away just the inside (its pieces below the opening) — less, and
-  // part of the inside poked out through a wall
-  const v0 = solidVolume(shape), v = solidVolume(r), inside = pieces.reduce((s, x) => s + solidVolume(x), 0);
-  if (!isValidShape(r) || hasOpenEdges(r) || solidPieces(r).length !== 1) return no("result not one valid closed solid");
-  return Math.abs(v0 - v - inside) < 1e-4 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
 }
 
 /**
