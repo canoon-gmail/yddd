@@ -1827,7 +1827,7 @@ export class Viewport {
    * Nearest visible object snap point within SNAP_PX of the cursor (vertex > centre > midpoint).
    * `axes: false` leaves out the world X / Y / Z lines (guide lines and the origin still snap).
    */
-  snapPoint(cx: number, cy: number, exclude?: Set<number>, opts?: { axes?: boolean }): { point: THREE.Vector3; kind: SnapKind } | null {
+  snapPoint(cx: number, cy: number, exclude?: Set<number>, opts?: { axes?: boolean }): { point: THREE.Vector3; kind: SnapKind; dir?: THREE.Vector3 } | null {
     const r = this.canvas.getBoundingClientRect();
     const px = cx - r.left, py = cy - r.top;
     // (what's in front, leaving out the excluded bodies — e.g. the one being moved — so points hidden
@@ -1918,7 +1918,7 @@ export class Viewport {
         }
         return { point: ed.point, kind: "edge" };
       }
-      return ax && { point: ax.point, kind: ax.kind };
+      return ax && { point: ax.point, kind: ax.kind, dir: ax.dir };
     }
     const s = best.view.snaps!;
     return { point: new THREE.Vector3().fromArray(s.pts, best.i * 3), kind: SNAP_KINDS[s.kinds[best.i]] };
@@ -2216,9 +2216,10 @@ export class Viewport {
   }
 
   /** Nearest point on the world X / Y / Z axis lines under the cursor (rounded to axisSnapStep). */
-  private axisSnap(px: number, py: number, cx: number, cy: number, hitDist?: number, axes = true): { point: THREE.Vector3; kind: SnapKind; d: number } | null {
+  /** (`dir`: the axis / guide line's direction) */
+  private axisSnap(px: number, py: number, cx: number, cy: number, hitDist?: number, axes = true): { point: THREE.Vector3; kind: SnapKind; d: number; dir: THREE.Vector3 } | null {
     const ray = this.ray(cx, cy);
-    let best: { d: number; p: THREE.Vector3 } | null = null;
+    let best: { d: number; p: THREE.Vector3; dir: THREE.Vector3 } | null = null;
     const q = new THREE.Vector3();
     const lines: { o: THREE.Vector3; dir: THREE.Vector3; len: number }[] = [
       ...(axes ? [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)] : []).map((dir) => ({ o: new THREE.Vector3(), dir, len: Infinity })),
@@ -2242,9 +2243,9 @@ export class Viewport {
       q.copy(p).project(this.camera);
       if (q.z < -1 || q.z > 1) continue;
       const dist = Math.hypot(((q.x + 1) / 2) * this.width - px, ((1 - q.y) / 2) * this.height - py);
-      if (dist <= SNAP_LINE_PX && (!best || dist < best.d)) best = { d: dist, p };
+      if (dist <= SNAP_LINE_PX && (!best || dist < best.d)) best = { d: dist, p, dir };
     }
-    return best ? { point: best.p, kind: best.p.lengthSq() < 1e-12 ? "vertex" : "axis", d: best.d } : null;
+    return best ? { point: best.p, kind: best.p.lengthSq() < 1e-12 ? "vertex" : "axis", d: best.d, dir: best.dir } : null;
   }
 
   /** The world axis line (0 = X, 1 = Y, 2 = Z) under the cursor, or -1 (e.g. to draw a guide parallel to it). */

@@ -1538,41 +1538,33 @@ export class SketchTool implements Tool {
     // (a point on an axis line / guide: only if it's in the sketch's plane — a sketch on the ground, on the axes;
     // one on a raised face isn't, the axes below it)
     const inPlane = (w: THREE.Vector3) => Math.abs(w.clone().sub(this.frame.origin).dot(this.frame.z)) < 1e-6;
+    const q = vp.ray(e.clientX, e.clientY).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(this.frame.z, this.frame.origin), new THREE.Vector3());
     if (sp && (sp.kind !== "axis" || inPlane(sp.point))) {
-      const p = this.local(sp.point);
+      let p = this.local(sp.point);
+      // Locked level / upright (or straight on) from the line's start: where that line crosses the axis / guide line,
+      // not its nearest point to the cursor (a little off level)
+      if (sp.kind === "axis" && sp.dir && Math.abs(sp.dir.dot(this.frame.z)) < 1e-6 && q && this.cur && this.locks(e)) {
+        const from = this.cur;
+        this.levelLock(this.local(q), from);
+        if (this.lock >= 0) {
+          const u: P = this.lock === 0 ? [1, 0] : this.lock === 1 ? [0, 1] : this.lockDir;
+          const v = sub(this.local(sp.point.clone().add(sp.dir)), p), den = cross(u, v);
+          const x = Math.abs(den) > 1e-9 ? add(from, mul(u, cross(sub(p, from), v) / den)) : null;
+          const s = x && vp.toScreen(this.world(x));
+          if (s && Math.hypot(s.x - e.clientX, s.y - e.clientY) <= 2 * SNAP_PX) p = x!;
+          else this.lock = -1; // (along the axis, or crossing it far off: the axis point as it was)
+        }
+      }
       vp.showSnapMarker({ point: this.world(p), kind: sp.kind });
       return p;
     }
     vp.showSnapMarker(null);
-    const q = vp.ray(e.clientX, e.clientY).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(this.frame.z, this.frame.origin), new THREE.Vector3());
     if (!q) return null;
     let p = this.local(q);
     const step = this.host.snapStep(e);
     if (step > 0) p = [Math.round(p[0] / step) * step, Math.round(p[1] / step) * step];
-    // Lines — and an arc's end, picked after its start — lock horizontal / vertical (in the plane) near those directions:
-    // with snapping off too (Hold Ctrl: no Ctrl needed); with Auto snap, Ctrl frees it.
     const from = this.cur;
-    const locks = !(vp.autoSnap && e.ctrlKey) && (this.mode === "line" || (this.mode === "arc" && !this.path.length && !this.arcEnd));
-    if (from && locks) {
-      const d = sub(p, from), l = len(d);
-      // Straight on: a line drawn on from a line, near its direction — the same direction exactly (past a circle it
-      // just touches, on past a corner); nearer that than level / upright
-      const last = this.mode === "line" && !this.thru.length ? this.path[this.path.length - 1] : undefined;
-      let u = last?.kind === "line" && same(last.b, from) ? mul(sub(last.b, last.a), 1 / len(sub(last.b, last.a))) : null;
-      if (u && Math.min(Math.abs(u[0]), Math.abs(u[1])) < 1e-9) u = null; // (a level / upright line: those locks go straight on already)
-      const off = u && l > 1e-9 && dot(d, u) > 0 ? Math.abs(cross(u, d)) / l : Infinity;
-      if (off < LOCK_SIN && off <= Math.min(Math.abs(d[1]), Math.abs(d[0])) / l) {
-        p = add(from, mul(u!, dot(d, u!)));
-        this.lock = 2;
-        this.lockDir = u!;
-      } else if (l > 1e-9 && Math.abs(d[1]) / l < LOCK_SIN) {
-        p = [p[0], from[1]];
-        this.lock = 0;
-      } else if (l > 1e-9 && Math.abs(d[0]) / l < LOCK_SIN) {
-        p = [from[0], p[1]];
-        this.lock = 1;
-      }
-    }
+    if (from && this.locks(e)) p = this.levelLock(p, from);
     // (snapping off: still caught onto a guide line — Auto snap's Ctrl frees it)
     if (free) return vp.autoSnap && e.ctrlKey ? p : this.onGuide(p, from, vp.worldPerPixel(this.world(p)));
     // Lined up with a sketch point — same X or same Y in the plane: onto that line (e.g. an arc's end
@@ -1589,10 +1581,60 @@ export class SketchTool implements Tool {
     return this.onGuide(p, from, vp.worldPerPixel(this.world(p)));
   }
 
-  /** `p` caught onto a guide line within a few px (locked level / upright from `from`: where that line meets the guide). */
+  /**
+   * Lines — and an arc's end, picked after its start — lock horizontal / vertical (in the plane) near those directions:
+   * with snapping off too (Hold Ctrl: no Ctrl needed); with Auto snap, Ctrl frees it.
+   */
+  private locks(e: PointerEvent): boolean {
+    return !(this.host.viewport.autoSnap && e.ctrlKey) && (this.mode === "line" || (this.mode === "arc" && !this.path.length && !this.arcEnd));
+  }
+
+  /** `p` locked from `from` (see locks): level / upright / straight on (`lock`, `lockDir` set), or as it was. */
+  private levelLock(p: P, from: P): P {
+    this.lock = -1;
+    const d = sub(p, from), l = len(d);
+    // Straight on: a line drawn on from a line, near its direction — the same direction exactly (past a circle it
+    // just touches, on past a corner); nearer that than level / upright
+    const last = this.mode === "line" && !this.thru.length ? this.path[this.path.length - 1] : undefined;
+    let u = last?.kind === "line" && same(last.b, from) ? mul(sub(last.b, last.a), 1 / len(sub(last.b, last.a))) : null;
+    if (u && Math.min(Math.abs(u[0]), Math.abs(u[1])) < 1e-9) u = null; // (a level / upright line: those locks go straight on already)
+    const off = u && l > 1e-9 && dot(d, u) > 0 ? Math.abs(cross(u, d)) / l : Infinity;
+    if (off < LOCK_SIN && off <= Math.min(Math.abs(d[1]), Math.abs(d[0])) / l) {
+      p = add(from, mul(u!, dot(d, u!)));
+      this.lock = 2;
+      this.lockDir = u!;
+    } else if (l > 1e-9 && Math.abs(d[1]) / l < LOCK_SIN) {
+      p = [p[0], from[1]];
+      this.lock = 0;
+    } else if (l > 1e-9 && Math.abs(d[0]) / l < LOCK_SIN) {
+      p = [from[0], p[1]];
+      this.lock = 1;
+    }
+    return p;
+  }
+
+  /** The sketch's X / Y axes (through its origin) and the world X / Y / Z lines lying in its plane — caught like guide lines. */
+  private axisLines(): Guide[] {
+    const out: Guide[] = [{ a: [0, 0], d: [1, 0] }, { a: [0, 0], d: [0, 1] }];
+    const o = new THREE.Vector3(), z = this.frame.z;
+    if (Math.abs(o.clone().sub(this.frame.origin).dot(z)) < 1e-6)
+      for (let k = 0; k < 3; k++) {
+        const dir = new THREE.Vector3().setComponent(k, 1);
+        if (Math.abs(dir.dot(z)) > 1e-6) continue;
+        const a = this.local(o), d = sub(this.local(dir), a);
+        if (out.some((g) => Math.abs(cross(g.d, d)) < 1e-9 && Math.abs(cross(g.d, sub(a, g.a))) < 1e-9)) continue; // (the same line)
+        out.push({ a, d });
+      }
+    return out;
+  }
+
+  /**
+   * `p` caught onto a guide line within a few px (locked level / upright from `from`: where that line meets the guide —
+   * the axes too: e.g. a level line's end exactly on the Y axis).
+   */
   private onGuide(p: P, from: P | null, wpp: number): P {
     let best: { q: P; d: number } | null = null;
-    for (const g of this.guides) {
+    for (const g of from && this.lock >= 0 ? [...this.guides, ...this.axisLines()] : this.guides) {
       const off = cross(g.d, sub(p, g.a)), d = Math.abs(off);
       if (d > SNAP_PX * wpp || (best && d >= best.d)) continue;
       let q: P = sub(p, mul([-g.d[1], g.d[0]], off));
