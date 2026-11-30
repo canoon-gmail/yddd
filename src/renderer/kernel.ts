@@ -4446,6 +4446,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
       ["shell", () => thickSolid(shape, faceIds, thickness, false)],
       ["extrusion", () => prismShell(shape, faceIds, thickness)],
       ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
+      ["sections", () => sectionShell(shape, faceIds, thickness)],
       ["shell (sharp joins)", () => thickSolid(shape, faceIds, thickness, false, true)],
     ];
     for (const [name, t] of tries) {
@@ -4455,6 +4456,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
         r = t();
       } catch (e) {
         first ??= e;
+        shellSteps.push(`  threw: ${e instanceof Error ? e.message : String(e)}`);
       }
       shellSteps.push(`${name} ${Math.round(performance.now() - t0)} ms${r ? "" : " ✗"}`);
       if (r) return r;
@@ -4624,6 +4626,406 @@ function slabShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid
   booleanTrace = null;
   const v = solidVolume(r), sum = slabs.reduce((a, x) => a + solidVolume(x), 0);
   return isValidShape(r) && !hasOpenEdges(r) && solidPieces(r).length === 1 && v > 0.5 * sum && v < solidVolume(shape) - 1e-9 ? r : null;
+}
+
+/**
+ * Steepest wall sectionShell takes (from upright): past it the slices run nearly along the wall (a dome's top, a round
+ * bottom). Cones of 30° / 45° / 55° came out 1.994–2.001 mm of 2.
+ */
+const SECTION_SHELL_LEAN = (60 * Math.PI) / 180;
+
+/**
+ * An outline as runs of points: one run per face it crosses, end to end, or one closed run (`closed`: its last point not
+ * repeated). `faces`: the face each run lies on (sectionRuns), for the walls' lean.
+ */
+type Runs = { runs: V3[][]; closed: boolean; faces?: Face[] };
+
+/**
+ * The flat section of a solid at the plane through `p` square to `n`, as points: one run for each face the plane
+ * crosses, put end to end and running counter-clockwise seen from `n` — the plane's section of the whole solid comes in
+ * pieces split anywhere (6, 8, 12, 14 edges at heights up a loft of 4 faces: no loft through those), so each face is
+ * crossed on its own, its pieces walked end to end. The ends of neighbouring faces' runs made the same point. A face
+ * crossed all the way round (a cylinder's circle, in pieces at its seam): one closed run. Null if the plane misses the
+ * solid, or cuts it in more than one outline (two branches, a hole through it), or a face twice.
+ */
+function sectionRuns(shape: Solid, p: V3, n: V3, R: number, step: number): Runs | null {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const pln = keep(new oc.gp_Pln(keep(new oc.gp_Pnt(...p)), keep(new oc.gp_Dir(...n))));
+    const sheet = keep(new oc.BRepBuilderAPI_MakeFace(pln, -R, R, -R, R)).Face();
+    const tol = 1e-6 * Math.max(1, R);
+    const near = (a: V3, b: V3) => Math.hypot(...sub3(a, b)) < 1e3 * tol;
+    const runs: V3[][] = [], owners: Face[] = [];
+    let closed: V3[] | null = null, closedOn: Face | null = null;
+    for (const f of shape.faces) {
+      const sec = keep(new oc.BRepAlgoAPI_Section(f.wrapped, sheet, false));
+      sec.Approximation(true);
+      sec.Build(keep(new oc.Message_ProgressRange()));
+      if (!sec.IsDone()) return null;
+      const es = [...iterTopo(sec.Shape(), "edge")].map((e) => cast(e) as Edge);
+      if (!es.length) continue;
+      const chain = chainEdges(es);
+      const pts: V3[] = [];
+      for (const e of chain) {
+        const a = e.startPoint.toTuple() as V3, b = e.endPoint.toTuple() as V3;
+        // (the way that runs on into the next piece; the first: towards the second)
+        const touches = (q: V3, e2: Edge) => near(q, e2.startPoint.toTuple() as V3) || near(q, e2.endPoint.toTuple() as V3);
+        const fwd = pts.length ? near(a, pts[pts.length - 1]) : chain.length === 1 || touches(b, chain[1]);
+        const k = Math.max(16, Math.ceil(measureLength(e) / step));
+        const along = Array.from({ length: k + 1 }, (_, t) => e.pointAt(fwd ? t / k : 1 - t / k).toTuple() as V3);
+        pts.push(...(pts.length ? along.slice(1) : along));
+      }
+      if (near(pts[0], pts[pts.length - 1])) {
+        if (closed || runs.length) return null;
+        pts.pop();
+        closed = pts;
+        closedOn = f;
+        continue;
+      }
+      runs.push(pts);
+      owners.push(f);
+    }
+    // (counter-clockwise seen from n: Newell's area vector along n)
+    const area = (pts: V3[]) => {
+      let a = 0;
+      for (let i = 0; i < pts.length; i++) a += dot3(cross3(pts[i], pts[(i + 1) % pts.length]), n);
+      return a;
+    };
+    if (closed) {
+      if (runs.length) return null;
+      return { runs: [area(closed) < 0 ? closed.reverse() : closed], closed: true, faces: [closedOn!] };
+    }
+    if (!runs.length) return null;
+    // End to end: each run's end the next one's start (two run ends to a corner, else not one outline)
+    const ends = runs.flatMap((r) => [r[0], r[r.length - 1]]);
+    for (const e of ends) {
+      const same = ends.filter((q) => near(q, e));
+      if (same.length !== 2) return null;
+      const m: V3 = [(same[0][0] + same[1][0]) / 2, (same[0][1] + same[1][1]) / 2, (same[0][2] + same[1][2]) / 2];
+      for (const q of same) [q[0], q[1], q[2]] = m;
+    }
+    const left = runs.slice(1).map((r, i) => ({ r, f: owners[i + 1] })), loop = [runs[0]], on = [owners[0]];
+    while (left.length) {
+      const tail = loop[loop.length - 1][loop[loop.length - 1].length - 1];
+      const k = left.findIndex(({ r }) => near(r[0], tail) || near(r[r.length - 1], tail));
+      if (k < 0) return null;
+      const { r, f } = left.splice(k, 1)[0];
+      loop.push(near(r[0], tail) ? r : r.reverse());
+      on.push(f);
+    }
+    if (!near(loop[loop.length - 1][loop[loop.length - 1].length - 1], loop[0][0])) return null;
+    if (area(loop.flatMap((r) => r.slice(1))) < 0) {
+      loop.reverse();
+      on.reverse();
+      for (const r of loop) r.reverse();
+    }
+    return { runs: loop, closed: false, faces: on };
+  } catch {
+    return null;
+  } finally {
+    for (const o of tmp) {
+      try {
+        o.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
+}
+
+/**
+ * The outline (counter-clockwise seen from `n`) moved in: each point by its own distance (`ds`, one per point of each run
+ * — see wallLeanFactors), square to its run — its own 2D offset, as OpenCascade's cut the curves up again (4, 7, 12, 15,
+ * 138 edges up the same loft: lofting those took 27 s). Where two runs meet at a corner their ends are run on (an outside
+ * corner) or cut back (an inside one) to where they cross. Null where a run bends tighter than its distance (its offset
+ * turns back on itself) or a corner's point would land far off.
+ */
+function offsetRuns(o: Runs, n: V3, ds: number[][]): Runs | null {
+  const inward = (pts: V3[], d: number[], closed: boolean): V3[] | null => {
+    const m = pts.length, out: V3[] = [];
+    for (let i = 0; i < m; i++) {
+      const a = closed ? pts[(i - 1 + m) % m] : pts[Math.max(0, i - 1)], b = closed ? pts[(i + 1) % m] : pts[Math.min(m - 1, i + 1)];
+      const t = norm3(sub3(b, a)), w = norm3(cross3(n, t));
+      out.push([pts[i][0] + w[0] * d[i], pts[i][1] + w[1] * d[i], pts[i][2] + w[2] * d[i]]);
+    }
+    // (turned back on itself: the run curves tighter than d there)
+    for (let i = 0; i + 1 < (closed ? m + 1 : m); i++) {
+      const j = (i + 1) % m;
+      if (dot3(sub3(out[j], out[i]), sub3(pts[j], pts[i])) <= 0) return null;
+    }
+    return out;
+  };
+  if (o.closed) {
+    const r = inward(o.runs[0], ds[0], true);
+    return r && { runs: [r], closed: true };
+  }
+  const runs: V3[][] = [];
+  for (const [k, r] of o.runs.entries()) {
+    const q = inward(r, ds[k], false);
+    if (!q) return null;
+    runs.push(q);
+  }
+  // Corners: run A's end and the next run B's start — on to where their end directions cross
+  for (let i = 0; i < runs.length; i++) {
+    const A = runs[i], B = runs[(i + 1) % runs.length];
+    const a = A[A.length - 1], b = B[0];
+    const ta = norm3(sub3(a, A[A.length - 2])), tb = norm3(sub3(B[1], b));
+    const den = dot3(cross3(ta, tb), n);
+    let x: V3;
+    if (Math.abs(den) < Math.sin(Math.PI / 180)) x = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]; // (smooth there)
+    else {
+      const s = dot3(cross3(sub3(b, a), tb), n) / den;
+      x = [a[0] + ta[0] * s, a[1] + ta[1] * s, a[2] + ta[2] * s];
+    }
+    const corner = o.runs[i][o.runs[i].length - 1], far = Math.max(ds[i][ds[i].length - 1], ds[(i + 1) % runs.length][0]);
+    if (Math.hypot(...sub3(x, corner)) > 10 * far) return null;
+    // (an inside corner: the points past where they cross dropped)
+    while (A.length > 2 && dot3(sub3(A[A.length - 1], x), ta) > 0) A.pop();
+    while (B.length > 2 && dot3(sub3(B[0], x), tb) < 0) B.shift();
+    A.push(x);
+    B.unshift([...x]);
+  }
+  return { runs, closed: false };
+}
+
+/**
+ * How far each point of a section must move in, across the slice, for the wall to be `thickness` thick square to the
+ * wall: thickness / cos(lean), the lean read off the wall's own normal (its face's, at every ~10th point, in between
+ * blended — it changes slowly along a wall). Upright: just the thickness; a wall leaning 3.8° (~/bbb.yddd's loft):
+ * 1.0022 × — without, its walls came out 0.994–0.999 of 1 mm. Null if a face's normal can't be had anywhere on a run.
+ */
+function wallLeanFactors(o: Runs, n: V3, thickness: number): number[][] | null {
+  const out: number[][] = [];
+  for (const [k, pts] of o.runs.entries()) {
+    const f = o.faces?.[k];
+    if (!f) return null;
+    const m = pts.length, every = Math.max(1, Math.round(m / Math.max(8, Math.ceil(m / 10))));
+    const at: { i: number; v: number }[] = [];
+    for (let i = 0; i < m; i += every) at.push({ i, v: leanFactor(f, pts[i], n) });
+    if (at[at.length - 1].i !== m - 1) at.push({ i: m - 1, v: leanFactor(f, pts[m - 1], n) });
+    const good = at.filter((x) => Number.isFinite(x.v));
+    if (!good.length) return null;
+    const ds: number[] = [];
+    for (let i = 0, g = 0; i < m; i++) {
+      while (g + 1 < good.length && good[g + 1].i <= i) g++;
+      const A = good[g], B = good[Math.min(g + 1, good.length - 1)];
+      const v = B.i > A.i ? A.v + ((B.v - A.v) * Math.min(1, Math.max(0, (i - A.i) / (B.i - A.i)))) : A.v;
+      ds.push(thickness * v);
+    }
+    out.push(ds);
+  }
+  return out;
+}
+
+/** 1 / cos(lean) of a face at a point on it (its normal against the plane square to `n`); NaN if it can't be had. */
+function leanFactor(f: Face, p: V3, n: V3): number {
+  try {
+    const s = Math.abs(dot3(norm3(f.normalAt(new Vector(p)).toTuple() as V3), n));
+    return s < 0.999 ? 1 / Math.sqrt(1 - s * s) : NaN;
+  } catch {
+    return NaN;
+  }
+}
+
+/** Points along a polyline at `m` + 1 even steps of its length (closed: `m`, round to the start). */
+function resample(pts: V3[], m: number, closed: boolean): V3[] {
+  const ps = closed ? [...pts, pts[0]] : pts, cum = [0];
+  for (let i = 1; i < ps.length; i++) cum.push(cum[i - 1] + Math.hypot(...sub3(ps[i], ps[i - 1])));
+  const L = cum[cum.length - 1], out: V3[] = [];
+  let j = 0;
+  for (let k = 0; k <= m; k++) {
+    if (closed && k === m) break;
+    const s = (L * k) / m;
+    while (j + 2 < ps.length && cum[j + 1] < s) j++;
+    const u = cum[j + 1] > cum[j] ? Math.min(1, Math.max(0, (s - cum[j]) / (cum[j + 1] - cum[j]))) : 0;
+    out.push([0, 1, 2].map((c) => ps[j][c] + (ps[j + 1][c] - ps[j][c]) * u) as V3);
+  }
+  return out;
+}
+
+/**
+ * A flat face whose outline is the runs, each one curve through its points (`m` + 1 of them, at even steps — every
+ * slice of a stretch with the same, so their curves have the same knots and the loft through them doesn't have to
+ * merge any: lofting through curves of their own knots took 27 s). Null if OpenCascade can't make it.
+ */
+function runsFace(o: Runs, m: number): Face | null {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(x: T): T => (tmp.push(x as unknown as { delete(): void }), x);
+  try {
+    const curve = (pts: V3[], periodic: boolean): Edge => {
+      const arr = keep(new oc.NCollection_Array1_gp_Pnt(1, pts.length));
+      pts.forEach((q, i) => arr.SetValue(i + 1, keep(new oc.gp_Pnt(q[0], q[1], q[2]))));
+      const np = periodic ? pts.length + 1 : pts.length, par = keep(new oc.NCollection_Array1_double(1, np));
+      for (let i = 0; i < np; i++) par.SetValue(i + 1, i / (np - 1));
+      // (the handle arrays not freed here: OpenCascade counts its own references to them — see the closed curves')
+      const ip = keep(new oc.GeomAPI_Interpolate(new oc.NCollection_HArray1_gp_Pnt(arr), new oc.NCollection_HArray1_double(par), periodic, 1e-9));
+      ip.Perform();
+      if (!ip.IsDone()) throw new Error("no curve");
+      return cast(keep(new oc.BRepBuilderAPI_MakeEdge(ip.Curve() as never)).Edge()) as Edge;
+    };
+    const edges = o.closed ? [curve(resample(o.runs[0], m, true), true)] : o.runs.map((r) => curve(resample(r, m, false), false));
+    const wire = assembleWire(edges);
+    if (!wire.isClosed) return null;
+    const face = makeFace(wire);
+    return isValidShape(face) && measureArea(face) > 1e-9 ? face : null;
+  } catch {
+    return null;
+  } finally {
+    for (const x of tmp) {
+      try {
+        x.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
+}
+
+/**
+ * Shell from sections, for solids standing on a flat floor under a flat opening, every section across one outline
+ * (a bottle, vase, cup, funnel): the solid sliced square to the opening's normal at its corner heights (where its
+ * vertices are) and a few between, each slice's outline moved in by `thickness` (a flat offset of its points, one curve
+ * per face crossed: offsetRuns), the inside lofted through them (one loft between each two corner heights, so its kinks stay sharp),
+ * from `thickness` above the floor out through the opening, and cut away. Nothing like OpenCascade's shell: no edge has
+ * to be sorted into convex / concave / smooth — a loft from a rectangle to a circle, its side edges sharp at the
+ * rectangle and smooth at the circle, failed every way that does (~/bbb.yddd), and the slabs' union where its walls meet
+ * smoothly. Each point moves in by thickness / cos(the wall's lean there) (wallLeanFactors): the wall `thickness` thick
+ * square to it — exact on straight walls, within ~2.5 % where a wall curves up its height (a bulging smooth loft);
+ * thicker only in a corner (sharp inside, as OpenCascade's sharp joins). Solids with a wall leaning more than
+ * SECTION_SHELL_LEAN (a dome, a round bottom, a ledge) are left to the other ways. Null if it
+ * doesn't apply or doesn't come out whole (checked: the cut took away exactly the inside's volume — none of it poked out).
+ */
+export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid | null {
+  // (why not, in shellSteps — see YDDD_TIMING)
+  const no = (why: string) => (shellSteps.push(`  ${why}`), null);
+  let t0 = performance.now();
+  const lap = (what: string) => {
+    shellSteps.push(`  ${what} ${Math.round(performance.now() - t0)} ms`);
+    t0 = performance.now();
+  };
+  if (!(thickness > 0) || faceIds.size !== 1) return no("not one open face");
+  const open = shape.faces.find((f) => faceIds.has(f.hashCode));
+  if (!open || open.geomType !== "PLANE") return no("opening not flat");
+  const n = norm3(open.normalAt().toTuple() as V3), c = open.center.toTuple() as V3;
+  const h = (q: V3) => dot3(sub3(q, c), n); // (height along n; the opening at 0, the rest below)
+  const [lo, hi] = shape.boundingBox.bounds, size = Math.hypot(...sub3(hi as V3, lo as V3)), tol = 1e-6 * Math.max(1, size);
+  const at = (d: number): V3 => [c[0] + n[0] * d, c[1] + n[1] * d, c[2] + n[2] * d];
+  // Every face: the opening, the floor (flat, facing straight down at the bottom), or a wall leaning at most SECTION_SHELL_LEAN
+  const vertexHeights = shape.edges.flatMap((e) => [h(e.startPoint.toTuple() as V3), h(e.endPoint.toTuple() as V3)]);
+  const bottom = Math.min(...vertexHeights, ...shape.faces.flatMap((f) => [0.1, 0.5, 0.9].flatMap((u) => [0.1, 0.5, 0.9].map((v) => h(f.pointOnSurface(u, v).toTuple() as V3)))));
+  if (Math.max(...vertexHeights) > tol) return no("solid above the opening");
+  if (-bottom <= thickness + tol) return no("thinner than the walls");
+  const sinLean = Math.sin(SECTION_SHELL_LEAN);
+  let floor = false;
+  for (const f of shape.faces) {
+    if (faceIds.has(f.hashCode)) continue;
+    if (f.geomType === "PLANE") {
+      const d = dot3(norm3(f.normalAt().toTuple() as V3), n);
+      if (d < -1 + 1e-9 && Math.abs(h(f.center.toTuple() as V3) - bottom) < tol) {
+        floor = true;
+        continue;
+      }
+      if (Math.abs(d) > sinLean) return no(`flat face leaning ${Math.round((Math.asin(Math.min(1, Math.abs(d))) * 180) / Math.PI)}°`);
+      continue;
+    }
+    const uv = [0, 0.25, 0.5, 0.75, 1];
+    const steep = Math.max(...uv.flatMap((u) => uv.map((v) => Math.abs(dot3(normalAtUV(f, u, v), n)))));
+    if (steep > sinLean) return no(`${f.geomType.toLowerCase()} wall leaning ${Math.round((Math.asin(Math.min(1, steep)) * 180) / Math.PI)}°`);
+  }
+  if (!floor) return no("no flat floor");
+  // Corner heights: where the solid has vertices (a loft meeting a cylinder: a kink there) — the slices go just inside
+  // each stretch between them (a slice exactly on a vertex ring cuts along edges), laid back on the corner's height
+  // (0.01 mm: clear of the edges' tolerance — 1e-4 above a loft's top ring, its faces still came into the section; the
+  // error on the wall, eps × tan(lean), under 0.005 mm)
+  const eps = Math.max(0.01, 1e-6 * size);
+  const corners = [...new Set(vertexHeights.filter((d) => d > bottom + thickness + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
+  const breaks = [bottom + thickness, ...corners, 0];
+  const R = 2 * size + 10;
+  let failed = "";
+  // (points every ~0.2 mm along the section — for the offset; each run then 40 even steps — the curves through them)
+  const step = Math.max(0.05, Math.min(0.5, size / 1000)), M = 40;
+  const slice = (d: number, layAt: number): Face | null => {
+    const s = sectionRuns(shape, at(d), n, R, step);
+    if (!s) return (failed = "section"), null;
+    // (how far in: from the walls' lean where the points lie, before they're laid on the corner's height)
+    const ds = wallLeanFactors(s, n, thickness);
+    if (!ds) return (failed = "lean"), null;
+    const m = layAt - d, laid: Runs = Math.abs(m) > 1e-12 ? { closed: s.closed, runs: s.runs.map((r) => r.map((q) => [q[0] + n[0] * m, q[1] + n[1] * m, q[2] + n[2] * m] as V3)) } : s;
+    const inner = offsetRuns(laid, n, ds);
+    if (!inner) return (failed = "offset"), null;
+    const f = runsFace(inner, M);
+    if (!f) return (failed = "face"), null;
+    return f;
+  };
+  const pieces: Solid[] = [];
+  for (let i = 0; i + 1 < breaks.length; i++) {
+    const a = breaks[i], b = breaks[i + 1], L = b - a;
+    if (L <= 2 * eps) continue;
+    // (between: about every 15 mm, 2 to 6 stretches — enough for the loft to follow a curved wall)
+    const k = Math.min(6, Math.max(2, Math.ceil(L / 15)));
+    const faces: Face[] = [];
+    for (let j = 0; j <= k; j++) {
+      const d = a + (L * j) / k;
+      const f = slice(j === 0 ? (i === 0 ? d : d + eps) : j === k ? d - eps : d, d);
+      if (!f) return no(`slice at ${d.toFixed(2)}: no ${failed}`);
+      faces.push(f);
+    }
+    lap(`${faces.length} slices ${faces.map((f) => f.edges.length).join("/")} edges`);
+    let piece: Solid;
+    try {
+      piece = loftOutlines(faces, true);
+      lap(`loft ${piece.faces.length} faces`);
+    } catch (e) {
+      const kinds = faces.map((f) => f.edges.map((x) => x.geomType[0]).join("")).join(" | ");
+      return no(`loft ${a.toFixed(2)} → ${b.toFixed(2)}: ${e instanceof Error ? e.message : e} — slices ${kinds}`);
+    }
+    pieces.push(piece);
+  }
+  if (!pieces.length) return no("nothing to hollow");
+  // Out through the opening: the top slice's inside run straight on past it
+  const top = slice(-eps, 0);
+  if (!top) return no("no slice at the opening");
+  const margin = Math.max(1, thickness);
+  let lid = top;
+  if (dot3(lid.normalAt().toTuple() as V3, n) < 0) lid = lid.flipOrientation();
+  const ext = basicFaceExtrusion(lid, new Vector([n[0] * margin, n[1] * margin, n[2] * margin])) as Solid;
+  let r: Solid;
+  try {
+    r = booleanOp("subtract", shape, [...pieces, ext]);
+    lap(`cut → ${r.faces.length} faces`);
+  } catch (e) {
+    return no(`cut: ${e instanceof Error ? e.message : e}`);
+  }
+  // Whole: one valid closed solid, and the cut took away just the inside (its pieces below the opening) — less, and
+  // part of the inside poked out through a wall
+  const v0 = solidVolume(shape), v = solidVolume(r), inside = pieces.reduce((s, x) => s + solidVolume(x), 0);
+  if (!isValidShape(r) || hasOpenEdges(r) || solidPieces(r).length !== 1) return no("result not one valid closed solid");
+  return Math.abs(v0 - v - inside) < 1e-4 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
+}
+
+/**
+ * How thick a shell's walls came out (tests): points on each face of `shelled` not on `solid`'s surface (the inside),
+ * 7 × 7 across each, and their distance to `solid`'s faces — the open faces left out. Min / max / mean, mm.
+ */
+export function shellWallReport(solid: Solid, shelled: Solid, openIds: Set<number>): { min: number; max: number; mean: number; n: number; faces: string[] } {
+  const open = solid.faces.filter((f) => openIds.has(f.hashCode)), outer = solid.faces.filter((f) => !openIds.has(f.hashCode));
+  const ds: number[] = [], faces: string[] = [];
+  for (const f of shelled.faces) {
+    const c = f.center.toTuple() as V3;
+    if (outer.some((g) => distToFace(g, c) < 1e-4) || open.some((g) => distToFace(g, c) < 1e-4)) continue; // (the outside, the rim)
+    const mine: number[] = [];
+    for (const u of [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95])
+      for (const v of [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95]) {
+        const p = f.pointOnSurface(u, v).toTuple() as V3;
+        if (distToFace(f, p) > 1e-6) continue; // (off the face: its parameter range is bigger than it)
+        mine.push(Math.min(...outer.map((g) => distToFace(g, p))));
+      }
+    if (!mine.length || Math.max(...mine) < 1e-4) continue; // (on the outside after all: a curved face's centre is off it)
+    ds.push(...mine);
+    faces.push(`${f.geomType.toLowerCase()} ${Math.min(...mine).toFixed(3)}–${Math.max(...mine).toFixed(3)}`);
+  }
+  return { min: Math.min(...ds), max: Math.max(...ds), mean: ds.reduce((a, b) => a + b, 0) / ds.length, n: ds.length, faces };
 }
 
 /**
