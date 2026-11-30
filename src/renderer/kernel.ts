@@ -5300,7 +5300,11 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   // its foot, its surfaces running on below the cut, put the bottom under the floor — "flat face leaning 90°")
   const bottom = Math.min(...vertexHeights, ...shape.edges.flatMap((e) => [0.25, 0.5, 0.75].map((t) => h(e.pointAt(t).toTuple() as V3))));
   if (Math.max(...vertexHeights) > tol) return no("solid above the opening");
-  if (tube && (dot3(norm3(opens[1].normalAt().toTuple() as V3), n) > -1 + 1e-9 || Math.abs(h(opens[1].center.toTuple() as V3) - bottom) > tol)) return no("the two openings aren't opposite ends");
+  // (a tube's far opening: within TUBE_END_TILT of opposite, at the bottom — its top: where the slices start, the inside
+  // straight below that, out through it)
+  const farHs = tube ? opens[1].edges.flatMap((e) => [0, 0.5, 1].map((t) => h(e.pointAt(t).toTuple() as V3))) : [];
+  const farTop = tube ? Math.max(...farHs) : bottom;
+  if (tube && (dot3(norm3(opens[1].normalAt().toTuple() as V3), n) > -Math.cos(TUBE_END_TILT) || Math.abs(Math.min(...farHs) - bottom) > 1e3 * tol)) return no("the two openings aren't opposite ends");
   if (-bottom <= (tube ? 0 : thickness) + tol) return no("thinner than the walls");
   const sinLean = Math.sin(SECTION_SHELL_LEAN);
   let floor = false;
@@ -5342,7 +5346,7 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     }
   }
   // (from `thickness` above the floor; a tube's: from its far end)
-  const base = tube ? bottom : bottom + thickness;
+  const base = tube ? farTop : bottom + thickness;
   const corners = [...new Set([...vertexHeights, ...turns].filter((d) => d > base + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
   const breaks = [base, ...corners, 0];
   const R = 2 * size + 10;
@@ -5457,11 +5461,12 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     // (a tube: out through its far end too — the bottom slice's inside run straight on down past it)
     let extB: Solid | null = null, lidB: Face | null = null;
     if (tube) {
-      const bRuns = slice(bottom + eps, bottom);
+      const bRuns = slice(base + eps, base);
       lidB = bRuns && runsFace(bRuns, M);
       if (!lidB) return no("no slice at the far opening");
       if (dot3(lidB.normalAt().toTuple() as V3, n) > 0) lidB = lidB.flipOrientation();
-      extB = basicFaceExtrusion(lidB, new Vector([-n[0] * margin, -n[1] * margin, -n[2] * margin])) as Solid;
+      const down = margin + (base - bottom);
+      extB = basicFaceExtrusion(lidB, new Vector([-n[0] * down, -n[1] * down, -n[2] * down])) as Solid;
     }
     // The inside as one skin: every stretch's loft sides, the floor's slice, the run-on's sides and top, sewn (their
     // edges at a corner height within ~0.02 mm: both slices laid on it, from just above and just below) — the pieces as
@@ -5472,7 +5477,7 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       try {
         for (const fs of stretches) sewing.Add(loftThrough(fs, true, false).wrapped);
         if (extB) {
-          for (const f of extB.faces) if (!(f.geomType === "PLANE" && Math.abs(h(f.center.toTuple() as V3) - bottom) < 1e-6)) sewing.Add(f.wrapped);
+          for (const f of extB.faces) if (!(f.geomType === "PLANE" && Math.abs(h(f.center.toTuple() as V3) - base) < 1e-6)) sewing.Add(f.wrapped);
         } else sewing.Add(stretches[0][0].wrapped);
         // Where two stretches' outlines at a corner height differ (a leaning wall meeting an upright one: their insides
         // meet higher or lower than their outsides — at a shoulder, 109.4 mm round under it, 112.6 above): the flat ring
@@ -5510,7 +5515,7 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       lap(sewn ? `inside sewn → ${sewn.faces.length} faces` : `inside not sewn (${sewWhy})`);
       if (sewn) {
         r = booleanOp("subtract", shape, [sewn]);
-        inside = solidVolume(sewn) - measureArea(lid) * margin - (lidB ? measureArea(lidB) * margin : 0); // (the run-ons' prisms: past the openings, nothing to take)
+        inside = solidVolume(sewn) - measureArea(lid) * margin - (lidB ? measureArea(lidB) * (margin + base - bottom) : 0); // (the run-ons' prisms: past the openings, nothing to take)
       } else {
         // (else the pieces fused in glue mode — made for shapes that only touch)
         const inner = pieces.length > 1 ? (booleanOnce("fuse", pieces[0], pieces.slice(1), "shift") as Solid) : pieces[0];
@@ -5525,6 +5530,14 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     // Whole: one valid closed solid, and the cut took away just the inside (below the opening) — less, and part of the
     // inside poked out through a wall
     const v0 = solidVolume(shape), v = solidVolume(r);
+    // (a far end tilted: the straight run-on below the slices starts inside the solid — that part taken too)
+    if (extB && base - bottom > tol) {
+      try {
+        inside += solidVolume(booleanOp("intersect", extB, [shape]));
+      } catch {
+        return no("couldn't measure the far end's part");
+      }
+    }
     if (!isValidShape(r) || hasOpenEdges(r) || solidPieces(r).length !== 1) return no("result not one valid closed solid");
     return Math.abs(v0 - v - inside) < 1e-4 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
   } finally {
@@ -5532,18 +5545,27 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   }
 }
 
+/** Tube: how far from opposite its two ends may be (a fitted oval on top came out 0.12° off its loft's base). */
+const TUBE_END_TILT = (5 * Math.PI) / 180;
+
 /**
- * Tube: the flat face at the solid's other end from the flat face `faceId` — facing the opposite way, nothing of the
- * solid beyond it (a loft's or an extrusion's two caps). Null if there's no such face, or more than one.
+ * Tube: the flat face at the solid's other end from the flat face `faceId` — facing (within TUBE_END_TILT) the opposite
+ * way, nothing of the solid beyond its plane (a loft's or an extrusion's two caps); of several, the most opposite. Null
+ * if there's none.
  */
 export function tubeOtherEnd(shape: Solid, faceId: number): number | null {
   const f = shape.faces.find((x) => x.hashCode === faceId);
   if (!f || f.geomType !== "PLANE") return null;
-  const n = norm3(f.normalAt().toTuple() as V3), c = f.center.toTuple() as V3, h = (q: V3) => dot3(sub3(q, c), n);
+  const n = norm3(f.normalAt().toTuple() as V3);
   const [lo, hi] = shape.boundingBox.bounds, tol = 1e-6 * Math.max(1, Math.hypot(...sub3(hi as V3, lo as V3)));
-  const low = Math.min(...shape.edges.flatMap((e) => [0, 0.25, 0.5, 0.75, 1].map((t) => h(e.pointAt(t).toTuple() as V3))));
-  const ends = shape.faces.filter((g) => g.geomType === "PLANE" && g.hashCode !== faceId && dot3(norm3(g.normalAt().toTuple() as V3), n) < -1 + 1e-9 && Math.abs(h(g.center.toTuple() as V3) - low) < tol);
-  return ends.length === 1 ? ends[0].hashCode : null;
+  const pts = shape.edges.flatMap((e) => [0, 0.25, 0.5, 0.75, 1].map((t) => e.pointAt(t).toTuple() as V3));
+  // (within TUBE_END_TILT of opposite — a fitted oval on top came out 0.12° off — and the whole solid on its inner side)
+  const ends = shape.faces
+    .filter((g) => g.geomType === "PLANE" && g.hashCode !== faceId)
+    .map((g) => ({ g, ng: norm3(g.normalAt().toTuple() as V3), cg: g.center.toTuple() as V3 }))
+    .filter(({ ng, cg }) => dot3(ng, n) < -Math.cos(TUBE_END_TILT) && pts.every((q) => dot3(sub3(q, cg), ng) <= tol))
+    .sort((a, b) => dot3(a.ng, n) - dot3(b.ng, n));
+  return ends.length ? ends[0].g.hashCode : null;
 }
 
 /**
