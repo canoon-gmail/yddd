@@ -45,6 +45,7 @@ export const TOOLBAR: { title: string; items: ToolbarItem[]; drawer?: boolean }[
       { cmd: "op.fillet", icon: "fillet", label: "Fillet" },
       { cmd: "op.chamfer", icon: "chamfer", label: "Chamfer" },
       { cmd: "op.shell", icon: "shell", label: "Shell" },
+      { cmd: "op.tube", icon: "tube", label: "Tube" },
       { cmd: "op.curveFace", icon: "curveFace", label: "Curve face" },
       { cmd: "op.fitPaths", icon: "fitPaths", label: "Fit to paths" },
       { cmd: "op.offset", icon: "offset", label: "Offset" },

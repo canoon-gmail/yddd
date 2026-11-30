@@ -183,6 +183,9 @@ import {
   loftOutlines,
   loftPipe,
   fitCirclesToPaths,
+  isBeltFace,
+  tubeOtherEnd,
+  beltFace,
   thickenFace,
   hullSpheres,
   sphereOf,
@@ -1021,6 +1024,7 @@ export class App implements ToolHost {
       case "op.fillet": return this.selDot >= 0 ? this.opRoundTip() : this.opEdges("fillet");
       case "op.chamfer": return this.opEdges("chamfer");
       case "op.shell": return this.opShell();
+      case "op.tube": return this.opTube();
       case "op.curveFace": return this.opCurveFace();
       case "op.close": return this.closeOpenings();
       case "op.offset": return this.opOffset();
@@ -2775,17 +2779,19 @@ export class App implements ToolHost {
 
   /**
    * Fit to paths: the selected circles (face objects) each sized and moved in its own plane to touch the two selected
-   * paths — e.g. an upper arm's cross-sections between its left and right outline, then Loft. Instant; one undo step.
+   * paths — e.g. an upper arm's cross-sections between its left and right outline, then Loft. Belts (J in the sketch)
+   * too: each end keeping its size, the belt only longer or shorter (an even-thickness strap). Instant; one undo step.
    * A circle whose plane misses a path is left as it is (named). Array copies aren't linked here: each gets its own size.
    * The fitted circles stay linked to the two paths (see followFits).
    */
   private fitToPaths(): void {
     const bodies = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b);
     const paths = bodies.filter((b) => b.kind === "path");
-    const isCircle = (b: Body) => b.kind === "face" && isBrep(b) && (b.shape as Shape).faces.length === 1 && (b.shape as Shape).faces[0].edges.length === 1 && (b.shape as Shape).faces[0].edges[0].geomType === "CIRCLE";
+    // (circles, or belts — two circles' arcs and their outside tangents: J in the sketch — each end keeping its size)
+    const isCircle = (b: Body) => b.kind === "face" && isBrep(b) && (b.shape as Shape).faces.length === 1 && (((b.shape as Shape).faces[0].edges.length === 1 && (b.shape as Shape).faces[0].edges[0].geomType === "CIRCLE") || isBeltFace((b.shape as Shape).faces[0]));
     const circles = bodies.filter(isCircle);
     if (paths.length !== 2 || !circles.length || circles.length + 2 !== bodies.length)
-      return this.toast("Fit to paths: select the circles and two paths (Shift+click to add) — each circle is sized to touch both paths", "error");
+      return this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
     let made: ReturnType<typeof fitCirclesToPaths>;
     try {
       made = fitCirclesToPaths(circles.map((b) => (b.shape as Shape).faces[0]), [paths[0].shape as Wire, paths[1].shape as Wire]);
@@ -2794,12 +2800,13 @@ export class App implements ToolHost {
     }
     const shapes = new Map<number, Geom>(), missed: string[] = [];
     circles.forEach((b, i) => (made[i] ? shapes.set(b.id, made[i] as unknown as Geom) : missed.push(b.name)));
-    if (!shapes.size) return this.toast("Fit to paths: no circle's plane crosses both paths — the paths must run through the circles' planes", "error");
+    if (!shapes.size) return this.toast("Fit to paths: no circle's plane crosses both paths (or a belt is too short for its ends there) — the paths must run through their planes", "error");
     // (each fitted circle linked to the paths: change one — edit it in the sketch, move it — and they're sized again)
     const fit = { paths: [paths[0].id, paths[1].id] as const };
     this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? { ...withShape(b, shapes.get(b.id)!), fit } : b)), "Fit to paths");
     const n = shapes.size, left = missed.length ? ` — ${missed.length} left as they were (their plane misses a path): ${missed.slice(0, 4).join(", ")}${missed.length > 4 ? "…" : ""}` : "";
-    this.toast(`Fit to paths: ${n} circle${n > 1 ? "s" : ""} sized to touch both paths${left}`, missed.length ? "error" : undefined);
+    const what = circles.every((b) => isBeltFace((b.shape as Shape).faces[0])) ? "belt" : "circle";
+    this.toast(`Fit to paths: ${n} ${what}${n > 1 ? "s" : ""} sized to touch both paths${left}`, missed.length ? "error" : undefined);
   }
 
   /**
@@ -3224,21 +3231,38 @@ export class App implements ToolHost {
       this.toast("Shell works on solids — Push/Pull the flat face first", "error");
       return;
     }
-    const ids = new Set(faces.map((f) => f.id));
+    this.shellOp(bodyId, new Set(faces.map((f) => f.id)), "Shell");
+  }
+
+  /**
+   * Tube: like Shell, but open at both ends — select one flat end face (Face mode); the flat face at the other end
+   * (facing the other way, nothing beyond it: a loft's or an extrusion's caps) is opened with it. No key (menu, toolbar).
+   */
+  private opTube(): void {
+    const faces = this.selection.filter((s) => s.kind === "face");
+    const b = faces.length === 1 ? this.doc.get(faces[0].body) : undefined;
+    if (!b || b.kind === "face" || b.kind === "path" || !isBrep(b)) return this.toast("Tube: select one flat end face of a solid (Face mode, key 2) — it and the face at the other end are opened", "error");
+    const other = tubeOtherEnd(b.shape as Solid, faces[0].id);
+    if (other === null) return this.toast("Tube: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
+    this.shellOp(b.id, new Set([faces[0].id, other]), "Tube");
+  }
+
+  /** Shell / Tube: the panel (Thickness), the draft preview, the exact one on Apply (see opShell) — `ids` the faces opened. */
+  private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube"): void {
     // The preview a quick draft (Viewport.showGhostShell); the exact shell, slow on curved solids (seconds), made only on
     // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes)
     this.startOp({
-      title: "Shell",
-      label: "Shell",
+      title: name,
+      label: name,
       note: "Preview: a quick draft — the exact shell is made on Apply",
       fields: [{ key: "t", label: "Thickness (mm)", value: this.defaults.shell, step: 0.5, min: 0 }],
       compute: ({ t }) => {
         if (t <= 0) throw new Error("thickness must be greater than 0");
-        const exact = () => shellSolid(this.solidOf(bodyId, "Shell"), ids, t);
+        const exact = () => shellSolid(this.solidOf(bodyId, name), ids, t);
         // (not on screen: the exact one as the preview)
-        if (!this.viewport.showGhostShell(bodyId, ids, t)) return this.replaceOutcome(new Map([[bodyId, exact()]]), "Shell");
+        if (!this.viewport.showGhostShell(bodyId, ids, t)) return this.replaceOutcome(new Map([[bodyId, exact()]]), name);
         const put = (s: Solid) => {
-          this.doc.replaceShapes(new Map([[bodyId, s]]), "Shell");
+          this.doc.replaceShapes(new Map([[bodyId, s]]), name);
           return { select: [bodyId] };
         };
         // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
@@ -3249,8 +3273,8 @@ export class App implements ToolHost {
           const b = this.doc.get(bodyId);
           if (!mesh || !b) throw e;
           const m = { ...this.doc.makeBody(mesh, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) };
-          this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), "Shell (mesh)");
-          this.toast("Shell: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)");
+          this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), `${name} (mesh)`);
+          this.toast(`${name}: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)`);
           return { select: [m.id] };
         };
         return {
@@ -3264,7 +3288,7 @@ export class App implements ToolHost {
             }
           },
           commitAsync: async () => {
-            const before = this.doc.get(bodyId), shape = this.solidOf(bodyId, "Shell");
+            const before = this.doc.get(bodyId), shape = this.solidOf(bodyId, name);
             const { places, prints } = this.placesFor(shape.faces, ids);
             let res;
             try {
@@ -3986,8 +4010,12 @@ export class App implements ToolHost {
     const runLength = (os: Outline[]) => os.slice(1).reduce((n, o, i) => n + mid(o).distanceTo(mid(os[i])), 0);
     const outlines = runLength(picked) < runLength(sorted) - 1e-6 ? picked : sorted;
     // Smooth: offered with 3 or more outlines; ticked at first when they're all curves (circles, ovals — an arm's
-    // sections), not with a straight side among them (a circle under a slot: a pipe adapter stays straight between them)
-    const many = outlines.length >= 3, curvy = outlines.every((o) => o.edges.every((e) => e.geomType !== "LINE"));
+    // sections), or all the same make-up with curves in it (cross-sections of one shape: Fit to paths belts — straight,
+    // 14 of them drew 13 lines round the loft); not for different ones (a circle under a slot: a pipe adapter stays
+    // straight between them) or a stack of all-straight outlines (squares)
+    const makeup = (o: Outline) => o.edges.map((e) => e.geomType).sort().join();
+    const many = outlines.length >= 3, curvy = outlines.every((o) => o.edges.every((e) => e.geomType !== "LINE")) ||
+      (outlines.every((o) => makeup(o) === makeup(outlines[0])) && outlines[0].edges.some((e) => e.geomType !== "LINE"));
     const outcome = (solid: Solid): OpOutcome => ({
       ghost: new Map([[-1, solid]]),
       commit: () => {
@@ -4006,10 +4034,12 @@ export class App implements ToolHost {
       fields: [
         { key: "wall", label: "Wall thickness (mm, 0 = solid)", value: this.defaults.loftWall, step: 0.5, min: 0 },
         ...(many ? [{ key: "smooth", label: "Smooth (one surface through all the outlines)", value: curvy ? 1 : 0, type: "checkbox" as const }] : []),
+        // (two outlines: the sides curved out (+) or in (−) between them instead of straight — 0 straight)
+        ...(many ? [] : [{ key: "bulge", label: "Bulge (%, − pinches in)", value: 0, step: 5, min: -50, max: 50 }]),
       ],
-      compute: ({ wall, smooth }) => outcome(loftPipe(outlines, wall, many && !!smooth)),
+      compute: ({ wall, smooth, bulge }) => outcome(loftPipe(outlines, wall, many && !!smooth, many ? 0 : bulge)),
       // (in the background kernel: a loft through detailed outlines can take a while)
-      computeAsync: async ({ wall, smooth }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth }))),
+      computeAsync: async ({ wall, smooth, bulge }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth, bulge: many ? 0 : bulge }))),
       remember: ({ wall }) => (this.defaults.loftWall = wall),
     });
   }
@@ -10080,7 +10110,7 @@ async function boot(): Promise<void> {
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
-    (window as unknown as { ydddKernel: object }).ydddKernel = { loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
+    (window as unknown as { ydddKernel: object }).ydddKernel = { loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));
     if (stress > 0) app.loadStressScene(Math.min(stress, 50000));

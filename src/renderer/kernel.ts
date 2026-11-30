@@ -3763,7 +3763,10 @@ export function circleOfEdge(shape: Shape, edgeId: number): { center: V3; normal
 /**
  * Fit to paths: each circle (a flat face of one circle edge) sized and moved in its own plane to touch both paths — where
  * its plane crosses each path (the crossing nearest its centre), its diameter the distance between the two points, its
- * centre their middle; facing as it did. Null for a circle whose plane misses a path, or a face that isn't one circle.
+ * centre their middle; facing as it did. A belt (two circles' arcs joined by their outside tangent lines — J in the
+ * sketch; a slot, a capsule): each end circle keeps its size, moved to touch the path crossing on its side — the belt
+ * only longer or shorter, along the line between the two crossings (an even-thickness strap between two outlines).
+ * Null for a face whose plane misses a path, a belt too short for its ends, or another face.
  * (Each path walked in 200 steps an edge, a crossing then found by halving: exact to ~1e-12 of the edge, instant.)
  */
 export function fitCirclesToPaths(circles: Face[], paths: [Wire, Wire]): (Face | null)[] {
@@ -3793,6 +3796,20 @@ export function fitCirclesToPaths(circles: Face[], paths: [Wire, Wire]): (Face |
     return out;
   };
   return circles.map((f) => {
+    const belt = beltOf(f);
+    if (belt) {
+      const n = norm3(f.normalAt().toTuple() as V3), mid: V3 = [0, 1, 2].map((k) => (belt[0].center[k] + belt[1].center[k]) / 2) as V3;
+      const nearest = (ps: V3[]) => ps.reduce<V3 | null>((b, p) => (!b || Math.hypot(...sub3(p, mid)) < Math.hypot(...sub3(b, mid)) ? p : b), null);
+      const p = nearest(crossings(paths[0], mid, n)), q = nearest(crossings(paths[1], mid, n));
+      if (!p || !q) return null;
+      // (each end to the crossing on its side: the pairing with the ends nearer)
+      const d = (c: { center: V3 }, x: V3) => Math.hypot(...sub3(c.center, x));
+      const [A, B] = d(belt[0], p) + d(belt[1], q) <= d(belt[0], q) + d(belt[1], p) ? belt : [belt[1], belt[0]];
+      const u = norm3(sub3(q, p));
+      const cA: V3 = [p[0] + u[0] * A.r, p[1] + u[1] * A.r, p[2] + u[2] * A.r], cB: V3 = [q[0] - u[0] * B.r, q[1] - u[1] * B.r, q[2] - u[2] * B.r];
+      const made = beltFace(cA, A.r, cB, B.r, n);
+      return made && (dot3(made.normalAt().toTuple() as V3, n) < 0 ? made.flipOrientation() : made);
+    }
     if (f.edges.length !== 1 || f.edges[0].geomType !== "CIRCLE") return null;
     const circle = circleOfEdge(f as unknown as Shape, f.edges[0].hashCode);
     if (!circle) return null;
@@ -3805,6 +3822,49 @@ export function fitCirclesToPaths(circles: Face[], paths: [Wire, Wire]): (Face |
     const mid: V3 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
     return makeCircleFace({ origin: mid, x: [1, 0, 0], y: [0, 1, 0], z: n }, mid, r);
   });
+}
+
+/**
+ * A flat face's belt: two circle arcs joined by two straight lines, each touching both arcs (their outside tangents —
+ * J in the sketch, a slot, a capsule): its two circles. Null for any other face.
+ */
+/** Whether a flat face is a belt (see beltOf). */
+export function isBeltFace(f: Face): boolean {
+  return !!beltOf(f);
+}
+
+function beltOf(f: Face): [{ center: V3; r: number }, { center: V3; r: number }] | null {
+  const arcs = f.edges.filter((e) => e.geomType === "CIRCLE"), lines = f.edges.filter((e) => e.geomType === "LINE");
+  if (f.edges.length !== 4 || arcs.length !== 2 || lines.length !== 2) return null;
+  const cs = arcs.map((e) => circleOfEdge(f as unknown as Shape, e.hashCode));
+  if (cs.some((c) => !c)) return null;
+  const [c1, c2] = cs as { center: V3; r: number }[];
+  // (each line touching both circles: square to the radius at its ends)
+  const touches = (l: Edge) => [l.startPoint.toTuple() as V3, l.endPoint.toTuple() as V3].every((p) => {
+    const t = norm3(sub3(l.endPoint.toTuple() as V3, l.startPoint.toTuple() as V3));
+    return [c1, c2].some((c) => Math.abs(Math.hypot(...sub3(p, c.center)) - c.r) < 1e-6 * Math.max(1, c.r) && Math.abs(dot3(norm3(sub3(p, c.center)), t)) < 1e-6);
+  });
+  return lines.every(touches) && Math.hypot(...sub3(c1.center, c2.center)) > Math.abs(c1.r - c2.r) + 1e-9 ? [{ center: c1.center, r: c1.r }, { center: c2.center, r: c2.r }] : null;
+}
+
+/** The belt round two circles (centres a, b; radii ra, rb) in the plane square to `n` through them: each circle's far arc and the two outside tangent lines. Null if one circle would hold the other. */
+export function beltFace(a: V3, ra: number, b: V3, rb: number, n: V3): Face | null {
+  const d = Math.hypot(...sub3(b, a));
+  if (!(d > Math.abs(ra - rb) + 1e-6)) return null;
+  const x = norm3(sub3(b, a)), y = norm3(cross3(n, x));
+  const at = (c: V3, r: number, ang: number): V3 => [0, 1, 2].map((k) => c[k] + r * (Math.cos(ang) * x[k] + Math.sin(ang) * y[k])) as V3;
+  // (the tangent points: at ±phi from the line between the centres, phi = acos((ra − rb) / d))
+  const phi = Math.acos((ra - rb) / d);
+  const a1 = at(a, ra, phi), a2 = at(a, ra, -phi), b1 = at(b, rb, phi), b2 = at(b, rb, -phi);
+  const V = (p: V3) => new Vector(p);
+  const edges = [
+    makeThreePointArc(V(a1), V(at(a, ra, Math.PI)), V(a2)),
+    makeLine(V(a2), V(b2)),
+    makeThreePointArc(V(b2), V(at(b, rb, 0)), V(b1)),
+    makeLine(V(b1), V(a1)),
+  ];
+  const face = makeFace(assembleWire(edges));
+  return isValidShape(face) ? face : null;
 }
 
 /** Id of the edge running between `a` and `b` (either direction), if any. */
@@ -5226,9 +5286,10 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     shellSteps.push(`  ${what} ${Math.round(performance.now() - t0)} ms`);
     t0 = performance.now();
   };
-  if (!(thickness > 0) || faceIds.size !== 1) return no("not one open face");
-  const open = shape.faces.find((f) => faceIds.has(f.hashCode));
-  if (!open || open.geomType !== "PLANE") return no("opening not flat");
+  if (!(thickness > 0) || faceIds.size < 1 || faceIds.size > 2) return no("not one or two open faces");
+  // (two: a tube — open at both ends, the second facing the other way at the far end; the inside runs out through both)
+  const opens = shape.faces.filter((f) => faceIds.has(f.hashCode)), open = opens[0], tube = opens.length === 2;
+  if (opens.length !== faceIds.size || opens.some((f) => f.geomType !== "PLANE")) return no("opening not flat");
   const n = norm3(open.normalAt().toTuple() as V3), c = open.center.toTuple() as V3;
   const h = (q: V3) => dot3(sub3(q, c), n); // (height along n; the opening at 0, the rest below)
   const [lo, hi] = shape.boundingBox.bounds, size = Math.hypot(...sub3(hi as V3, lo as V3)), tol = 1e-6 * Math.max(1, size);
@@ -5239,7 +5300,8 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   // its foot, its surfaces running on below the cut, put the bottom under the floor — "flat face leaning 90°")
   const bottom = Math.min(...vertexHeights, ...shape.edges.flatMap((e) => [0.25, 0.5, 0.75].map((t) => h(e.pointAt(t).toTuple() as V3))));
   if (Math.max(...vertexHeights) > tol) return no("solid above the opening");
-  if (-bottom <= thickness + tol) return no("thinner than the walls");
+  if (tube && (dot3(norm3(opens[1].normalAt().toTuple() as V3), n) > -1 + 1e-9 || Math.abs(h(opens[1].center.toTuple() as V3) - bottom) > tol)) return no("the two openings aren't opposite ends");
+  if (-bottom <= (tube ? 0 : thickness) + tol) return no("thinner than the walls");
   const sinLean = Math.sin(SECTION_SHELL_LEAN);
   let floor = false;
   for (const f of shape.faces) {
@@ -5256,7 +5318,7 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     // (a curved wall's lean: checked where the slices cross it — see wallLeanFactors; across its parameter range it
     // takes in surface trimmed away: a loft cut to shape "leaned 69°" there)
   }
-  if (!floor) return no("no flat floor");
+  if (!floor && !tube) return no("no flat floor");
   // Corner heights: where the solid has vertices (a loft meeting a cylinder: a kink there) — the slices go just inside
   // each stretch between them (a slice exactly on a vertex ring cuts along edges), laid back on the corner's height
   // (0.01 mm: clear of the edges' tolerance — 1e-4 above a loft's top ring, its faces still came into the section; the
@@ -5279,8 +5341,10 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       turns.push(H((lo + hi) / 2));
     }
   }
-  const corners = [...new Set([...vertexHeights, ...turns].filter((d) => d > bottom + thickness + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
-  const breaks = [bottom + thickness, ...corners, 0];
+  // (from `thickness` above the floor; a tube's: from its far end)
+  const base = tube ? bottom : bottom + thickness;
+  const corners = [...new Set([...vertexHeights, ...turns].filter((d) => d > base + 10 * eps && d < -10 * eps).map((d) => +d.toFixed(6)))].sort((a, b) => a - b);
+  const breaks = [base, ...corners, 0];
   const R = 2 * size + 10;
   // (the faces' and edges' evaluators, made once for every slice's walk — freed at the end)
   const cache = walkCache(shape, n, c);
@@ -5347,7 +5411,7 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       const sliceAt = (u: number): Runs | null => {
         if (!got.has(u)) {
           const d = a + L * u;
-          got.set(u, slice(u === 0 ? (i === 0 ? d : d + eps) : u === 1 ? d - eps : d, d, u === 0 || u === 1 ? only : undefined));
+          got.set(u, slice(u === 0 ? (i === 0 && !tube ? d : d + eps) : u === 1 ? d - eps : d, d, u === 0 || u === 1 ? only : undefined));
         }
         return got.get(u)!;
       };
@@ -5390,6 +5454,15 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
     let lid = top;
     if (dot3(lid.normalAt().toTuple() as V3, n) < 0) lid = lid.flipOrientation();
     const ext = basicFaceExtrusion(lid, new Vector([n[0] * margin, n[1] * margin, n[2] * margin])) as Solid;
+    // (a tube: out through its far end too — the bottom slice's inside run straight on down past it)
+    let extB: Solid | null = null, lidB: Face | null = null;
+    if (tube) {
+      const bRuns = slice(bottom + eps, bottom);
+      lidB = bRuns && runsFace(bRuns, M);
+      if (!lidB) return no("no slice at the far opening");
+      if (dot3(lidB.normalAt().toTuple() as V3, n) > 0) lidB = lidB.flipOrientation();
+      extB = basicFaceExtrusion(lidB, new Vector([-n[0] * margin, -n[1] * margin, -n[2] * margin])) as Solid;
+    }
     // The inside as one skin: every stretch's loft sides, the floor's slice, the run-on's sides and top, sewn (their
     // edges at a corner height within ~0.02 mm: both slices laid on it, from just above and just below) — the pieces as
     // solids met face to face there, nearly the same outlines: fusing them took 7.6 s, the cut 5–14 s (a twisted loft)
@@ -5398,7 +5471,9 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       const sewing = new oc.BRepBuilderAPI_Sewing(Math.max(0.05, 3 * eps), true, true, true, false);
       try {
         for (const fs of stretches) sewing.Add(loftThrough(fs, true, false).wrapped);
-        sewing.Add(stretches[0][0].wrapped);
+        if (extB) {
+          for (const f of extB.faces) if (!(f.geomType === "PLANE" && Math.abs(h(f.center.toTuple() as V3) - bottom) < 1e-6)) sewing.Add(f.wrapped);
+        } else sewing.Add(stretches[0][0].wrapped);
         // Where two stretches' outlines at a corner height differ (a leaning wall meeting an upright one: their insides
         // meet higher or lower than their outsides — at a shoulder, 109.4 mm round under it, 112.6 above): the flat ring
         // between them, one inside the other — else not sewn
@@ -5435,12 +5510,12 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       lap(sewn ? `inside sewn → ${sewn.faces.length} faces` : `inside not sewn (${sewWhy})`);
       if (sewn) {
         r = booleanOp("subtract", shape, [sewn]);
-        inside = solidVolume(sewn) - measureArea(lid) * margin; // (the run-on's prism: past the opening, nothing to take)
+        inside = solidVolume(sewn) - measureArea(lid) * margin - (lidB ? measureArea(lidB) * margin : 0); // (the run-ons' prisms: past the openings, nothing to take)
       } else {
         // (else the pieces fused in glue mode — made for shapes that only touch)
         const inner = pieces.length > 1 ? (booleanOnce("fuse", pieces[0], pieces.slice(1), "shift") as Solid) : pieces[0];
         lap(`fuse (glue) → ${inner.faces.length} faces`);
-        r = booleanOp("subtract", shape, [inner, ext]);
+        r = booleanOp("subtract", shape, [inner, ext, ...(extB ? [extB] : [])]);
         inside = pieces.reduce((s, x) => s + solidVolume(x), 0);
       }
       lap(`cut → ${r.faces.length} faces`);
@@ -5455,6 +5530,20 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
   } finally {
     cache?.free();
   }
+}
+
+/**
+ * Tube: the flat face at the solid's other end from the flat face `faceId` — facing the opposite way, nothing of the
+ * solid beyond it (a loft's or an extrusion's two caps). Null if there's no such face, or more than one.
+ */
+export function tubeOtherEnd(shape: Solid, faceId: number): number | null {
+  const f = shape.faces.find((x) => x.hashCode === faceId);
+  if (!f || f.geomType !== "PLANE") return null;
+  const n = norm3(f.normalAt().toTuple() as V3), c = f.center.toTuple() as V3, h = (q: V3) => dot3(sub3(q, c), n);
+  const [lo, hi] = shape.boundingBox.bounds, tol = 1e-6 * Math.max(1, Math.hypot(...sub3(hi as V3, lo as V3)));
+  const low = Math.min(...shape.edges.flatMap((e) => [0, 0.25, 0.5, 0.75, 1].map((t) => h(e.pointAt(t).toTuple() as V3))));
+  const ends = shape.faces.filter((g) => g.geomType === "PLANE" && g.hashCode !== faceId && dot3(norm3(g.normalAt().toTuple() as V3), n) < -1 + 1e-9 && Math.abs(h(g.center.toTuple() as V3) - low) < tol);
+  return ends.length === 1 ? ends[0].hashCode : null;
 }
 
 /**
@@ -7441,8 +7530,59 @@ function loftThrough(outlines: (Wire | Face)[], smooth: boolean, solid: boolean)
  * loft's sides instead — OpenCascade's simple offset — makes garbage at a corner's crease: a circle to a rectangle.)
  * `smooth`: one smooth surface through them all (see loftOutlines), the inside too.
  */
-export function loftPipe(outlines: (Wire | Face)[], wall: number, smooth = false): Solid {
-  if (!(wall > 0)) return loftOutlines(outlines, smooth);
+/**
+ * Bulge of a loft between two outlines: a third outline in the middle — the straight loft's own section halfway along,
+ * scaled by 1 + `bulge` / 100 about its middle (−: pinched in) — for a smooth loft through the three. Else as given.
+ */
+function bulgedOutlines(outlines: (Wire | Face)[], bulge: number): (Wire | Face)[] {
+  if (outlines.length !== 2 || !bulge) return outlines;
+  if (!(Math.abs(bulge) <= 50)) throw new Error("Loft: the bulge goes from −50 to 50 %");
+  const wire = (o: Wire | Face) => (o instanceof Face ? o.clone().outerWire() : o);
+  const a = outlineSamples(wire(outlines[0])).centre, b = outlineSamples(wire(outlines[1])).centre;
+  const mid: V3 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], n = norm3(sub3(b, a));
+  const failed = "Loft: couldn't bulge these outlines (the middle between them couldn't be found) — try Bulge 0";
+  try {
+    const { above } = splitByPlane(loftOutlines(outlines), mid, n);
+    // (the cut's cap: the flat face on the plane)
+    const cap = above?.faces.find((f) => f.geomType === "PLANE" && Math.abs(dot3(sub3(f.center.toTuple() as V3, mid), n)) < 1e-6 && Math.abs(dot3(norm3(f.normalAt().toTuple() as V3), n)) > 1 - 1e-6);
+    if (!cap) throw new Error(failed);
+    const c = outlineSamples(cap.clone().outerWire()).centre, k = 1 + bulge / 100;
+    return [outlines[0], scaleShape(cap, [k, k, k], c), outlines[1]];
+  } catch (e) {
+    // (OpenCascade's own exception — "BRep_API: command not done" — says nothing useful; a Loft error of its own stands)
+    throw e instanceof Error && e.message.startsWith("Loft:") ? e : new Error(failed);
+  }
+}
+
+export function loftPipe(outlines: (Wire | Face)[], wall: number, smooth = false, bulge = 0): Solid {
+  if (!bulge || outlines.length !== 2) return loftPipeOnce(outlines, wall, smooth, 0);
+  // (bulged: the same solid either way round — OpenCascade's smooth loft through the middle outline failed one way only
+  // (~/loft.yddd: Face 1 picked first), so the other way too)
+  try {
+    return loftPipeOnce(outlines, wall, true, bulge);
+  } catch (e) {
+    try {
+      return loftPipeOnce([outlines[1], outlines[0]], wall, true, bulge);
+    } catch {
+      throw e;
+    }
+  }
+}
+
+function loftPipeOnce(outlines: (Wire | Face)[], wall: number, smooth: boolean, bulge: number): Solid {
+  // (bulged: smooth through the middle outline too — inside, the ends shrunk by the wall and bulged the same way: the
+  // middle section's B-spline edges won't offset, so the wall there is about wall × (1 + bulge / 100))
+  const bulged = !!bulge && outlines.length === 2;
+  if (bulged) smooth = true;
+  if (!(wall > 0)) {
+    if (!bulged) return loftOutlines(outlines, smooth);
+    const three = bulgedOutlines(outlines, bulge);
+    try {
+      return loftOutlines(three, true);
+    } catch (e) {
+      throw e instanceof Error ? e : new Error("Loft: OpenCascade couldn't loft smoothly through the bulge — try less bulge, or 0");
+    }
+  }
   // (outerWire uses up its face: copies' — see loftThrough)
   const inner = outlines.map((o) => {
     // (its edges made again where they are: an outline moved carries a placement, which the offset applied a second time —
@@ -7474,10 +7614,21 @@ export function loftPipe(outlines: (Wire | Face)[], wall: number, smooth = false
     const out: V3 = dot3(sub3(S.centre, O.centre), S.normal) > 0 ? S.normal : [-S.normal[0], -S.normal[1], -S.normal[2]];
     return translateShape(f, [out[0] * ext, out[1] * ext, out[2] * ext]) as Face;
   };
+  if (bulged) {
+    outlines = bulgedOutlines(outlines, bulge);
+    inner.splice(0, 2, ...(bulgedOutlines(inner, bulge) as Face[]));
+  }
   const n = inner.length;
-  const outer = loftOutlines(outlines, smooth), core = loftOutlines([past(inner[0], inner[1]), ...inner, past(inner[n - 1], inner[n - 2])], smooth);
-  const pieces = solidPieces(booleanOp("subtract", outer, [core]));
-  if (pieces.length !== 1 || !isValidShape(pieces[0]) || !(solidVolume(pieces[0]) < solidVolume(outer))) throw new Error("Loft: the wall came out broken (try a thinner wall)");
+  const broken = `Loft: the wall came out broken (try a thinner wall${bulged ? " or less bulge" : ""})`;
+  let pieces: Solid[];
+  try {
+    const outer = loftOutlines(outlines, smooth), core = loftOutlines([past(inner[0], inner[1]), ...inner, past(inner[n - 1], inner[n - 2])], smooth);
+    pieces = solidPieces(booleanOp("subtract", outer, [core]));
+    if (pieces.length !== 1 || !isValidShape(pieces[0]) || !(solidVolume(pieces[0]) < solidVolume(outer))) throw new Error(broken);
+  } catch (e) {
+    // (OpenCascade's own exception — a big bulge through a thin wall — says nothing useful)
+    throw e instanceof Error ? e : new Error(broken);
+  }
   return pieces[0];
 }
 

@@ -40,6 +40,8 @@ export const ICONS: Record<string, string> = {
   pushpull: svg(`<path d="M4 13.5l8-3.2 8 3.2-8 3.2z" ${FILL}/><path d="M4 13.5v4.3L12 21l8-3.2v-4.3"/><path d="M12 16.7V21" ${SOFT}/><path d="M12 10V2.5M8.8 5.7L12 2.5l3.2 3.2" stroke-width="1.9"/>`),
   fillet: svg(`<path d="M4 20v-7a9 9 0 0 1 9-9h7"/><path d="M4 13A9 9 0 0 1 13 4L4 4z" ${FILL} stroke="none"/><path d="M4 11V4h7" ${SOFT} ${DASH}/><circle cx="4" cy="4" r="1.4" ${DOT}/>`),
   chamfer: svg(`<path d="M4 20v-8l8-8h8"/><path d="M4 12l8-8H4z" ${FILL} stroke="none"/><path d="M4 10V4h6" ${SOFT} ${DASH}/><circle cx="4" cy="4" r="1.4" ${DOT}/>`),
+  // Tube: a short pipe seen from the side, its near end open (a ring)
+  tube: svg(`<ellipse cx="7" cy="12" rx="3" ry="6.5"/><ellipse cx="7" cy="12" rx="1.4" ry="3.6" ${FILL}/><path d="M7 5.5h10c1.7 0 3 2.9 3 6.5s-1.3 6.5-3 6.5H7"/>`),
   shell: svg(`<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 6.2l5 2.8L12 11.8 7 9z" ${FILL}/><path d="M12 11.8V15M12 21v-5" ${SOFT}/>`),
   curveFace: svg(`<path d="M4 6v13M20 6v13" ${SOFT}/><path d="M4 6c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5" ${SOFT}/><path d="M7.5 12.2c2.9.9 6.1.9 9 0v3.6c-2.9.9-6.1.9-9 0z" ${FILL}/>`),
   fitPaths: svg(`<path d="M7 3c-3 6-3 12 1 18M17 3c3 6 3 12-1 18" ${SOFT}/><ellipse cx="12" cy="6.5" rx="5.9" ry="1.5" ${FILL}/><ellipse cx="12" cy="12" rx="7.2" ry="1.7" ${FILL}/><ellipse cx="12" cy="17.5" rx="5.6" ry="1.5" ${FILL}/>`),
