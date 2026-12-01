@@ -50,6 +50,8 @@ export interface ToolHost {
   textInBackground?(job: TextJob): Promise<Shape[]> | null;
   /** Sketch: the objects it has taken in to edit changed (an undo too) — hide those, show the rest. */
   sketchTakenChanged?(ids: readonly number[]): void;
+  /** A shown path's end at `p` (a snap point): the way out of the path there (unit) — null: not a path's end. */
+  pathEndAt?(p: THREE.Vector3): THREE.Vector3 | null;
   /** Grid step for snapping; 0 when not snapping (see Viewport.snapping) or when the step is Off. */
   snapStep(e: { ctrlKey: boolean } | null): number;
   hint(text: string): void;
@@ -159,6 +161,17 @@ function workPlane(camera: THREE.Camera, at = new THREE.Vector3()): PlaneFrame {
   return new PlaneFrame(new THREE.Vector3(o.x, 0, 0), new THREE.Vector3(0, -s, 0), up, new THREE.Vector3(-s, 0, 0));
 }
 
+/**
+ * The plane square to a path at its end `at`, its normal `out` (out of the path); the world Z on it up (as K on a side
+ * face) — a path ending straight up / down: level, X along.
+ */
+function pathEndFrame(at: THREE.Vector3, out: THREE.Vector3): PlaneFrame {
+  const z = out.clone().normalize();
+  if (Math.abs(z.z) > 0.999) return new PlaneFrame(at.clone(), new THREE.Vector3(1, 0, 0), z.clone().cross(new THREE.Vector3(1, 0, 0)), z);
+  const y = new THREE.Vector3(0, 0, 1).addScaledVector(z, -z.z).normalize();
+  return new PlaneFrame(at.clone(), y.clone().cross(z), y, z);
+}
+
 /** Signed parameter along `axis` (through `base`) closest to the ray. */
 function heightAlong(ray: THREE.Ray, base: THREE.Vector3, axis: THREE.Vector3): number | null {
   const w0 = ray.origin.clone().sub(base);
@@ -203,6 +216,9 @@ export abstract class DrawTool implements Tool {
     // Vertices / edge midpoints sit on several faces at once, so the face under the cursor
     // is ambiguous: draw on the view's work plane through the point. Centres keep their face.
     if (sp && (sp.kind !== "center" || Math.abs(sp.point.clone().sub(frame.origin).dot(frame.z)) > 1e-4)) {
+      // A path's end: square to the path, facing out of it (a profile to sweep along it — as the sweep's end cap)
+      const out = sp.kind === "vertex" ? this.host.pathEndAt?.(sp.point) : null;
+      if (out) return pathEndFrame(sp.point, out);
       return workPlane(this.host.viewport.camera, sp.point);
     }
     return frame;

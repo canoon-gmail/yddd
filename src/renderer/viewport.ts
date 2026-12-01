@@ -223,6 +223,8 @@ export class Viewport {
   private dimRoot = new THREE.Group();
   /** The X / Y / Z axis lines (left out of a snapshot). */
   private axes: THREE.Line[] = [];
+  /** The world X / Y lines drawn bold in the Front / Back, Right / Left views (see render). */
+  private boldAxes: LineSegments2[] = [];
   /** Dimension text labels (HTML over the canvas) and the 3D point each one sits at. */
   /** `tip`: a label's point its arrow points at (hidden behind a solid: the label hidden too). */
   private dimLabels: { el: HTMLElement; at: THREE.Vector3; parts: THREE.Object3D[]; tip?: THREE.Vector3 }[] = [];
@@ -275,6 +277,10 @@ export class Viewport {
     regionEdge: new LineMaterial({ color: 0x2f7bea, linewidth: 1 }),
     /** Paths (open lines from a sketch): bright, so they show on the dark background and on solids. */
     pathEdge: new LineMaterial({ color: 0xff69b4, linewidth: 2.4 }),
+    /** The world X line in the Front / Back view (Num1), Y in the Right / Left view (Num3): thicker, full red / green — the
+     * ground seen edge on, it's the line to read. */
+    axisFront: new LineMaterial({ color: 0xff2020, linewidth: 3 }),
+    axisSide: new LineMaterial({ color: 0x20e040, linewidth: 3 }),
     edgeHover: new LineMaterial({ color: 0xe2e5e8, linewidth: 3.5 }),
     edgeSelected: new LineMaterial({ color: 0xffe08a, linewidth: 3.5 }),
     outlineHover: new LineMaterial({ color: 0x7cc4ff, linewidth: 2 }),
@@ -475,6 +481,16 @@ export class Viewport {
     // Red (+X), Green (+Y), Blue (+Z upward into positive space)
     this.axes = [axis([0, 0, 0], [500, 0, 0], 0xd9534f), axis([0, 0, 0], [0, 500, 0], 0x5cb85c), axis([0, 0, 0], [0, 0, 50000], 0x4a90e2)];
     g.add(...this.axes);
+    const bold = (to: number[], mat: LineMaterial) => {
+      const geo = new LineSegmentsGeometry();
+      geo.setPositions([0, 0, 0, ...to]);
+      const l = new LineSegments2(geo, mat);
+      l.visible = false;
+      l.raycast = () => {};
+      g.add(l);
+      return l;
+    };
+    this.boldAxes = [bold([500, 0, 0], this.mats.axisFront), bold([0, 500, 0], this.mats.axisSide)];
     g.renderOrder = -1;
     return g;
   }
@@ -493,7 +509,7 @@ export class Viewport {
     this.renderer.setSize(this.width, this.height);
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
-    for (const m of [this.mats.edge, this.mats.regionEdge, this.mats.pathEdge, this.mats.edgeHover, this.mats.edgeSelected, this.mats.outlineHover, this.mats.outlineSelected, this.mats.snapMarker, ...this.glowMats.values()]) m.resolution.set(this.width, this.height);
+    for (const m of [this.mats.edge, this.mats.regionEdge, this.mats.pathEdge, this.mats.axisFront, this.mats.axisSide, this.mats.edgeHover, this.mats.edgeSelected, this.mats.outlineHover, this.mats.outlineSelected, this.mats.snapMarker, ...this.glowMats.values()]) m.resolution.set(this.width, this.height);
     this.stamp++;
     this.render();
   }
@@ -521,6 +537,12 @@ export class Viewport {
     // (dimensions behind a solid hidden before drawing, not a frame later: they flickered)
     this.camera.updateMatrixWorld();
     this.placeDimLabels();
+    // Front / Back view: the X line bold, Right / Left: the Y line (the plain one under it hidden)
+    for (const k of [0, 1]) {
+      const bold = !!this.orthoDir && Math.abs(this.orthoDir.getComponent(1 - k)) > 0.999; // (X read looking along Y)
+      if (this.boldAxes[k]) this.boldAxes[k].visible = bold;
+      this.axes[k].visible = !bold;
+    }
     this.renderer.render(this.scene, this.camera);
     this.renderGlow();
     this.renderOverlay();
@@ -564,7 +586,7 @@ export class Viewport {
   snapshot(): Promise<Uint8Array> {
     const { sel, hover } = this.hl;
     const glow = { body: this.glowBody, sel: this.glowSel };
-    const shown = [...this.axes, this.guideRoot, this.dimRoot, this.overlayRoot, ...(this.originMark ? [this.originMark] : [])];
+    const shown = [...this.axes, ...this.boldAxes, this.guideRoot, this.dimRoot, this.overlayRoot, ...(this.originMark ? [this.originMark] : [])];
     const was = shown.map((o) => o.visible);
     this.setHighlight([], null);
     for (const o of shown) o.visible = false;
@@ -1363,6 +1385,7 @@ export class Viewport {
     // (the same view, mesh and placement: a body moved or rebuilt without the camera moving is worked out again)
     if (c && c.stamp === this.stamp && c.geo === v.mesh.geometry && c.m.every((x, i) => x === m[i])) return c.r;
     const box = new THREE.Box3().setFromObject(v.mesh);
+    if (box.isEmpty() && v.edgePos.length) box.setFromArray(v.edgePos); // (a path: no surface, only its lines)
     let r: [number, number, number, number] | "behind" | null = null;
     if (!box.isEmpty()) {
       const p = new THREE.Vector3();
@@ -1388,8 +1411,8 @@ export class Viewport {
   }
 
   /**
-   * Box selection: the shown, unlocked bodies whose box on screen is wholly inside the rectangle (canvas px) — or, with
-   * `crossing`, touches it. (Their boxes: instant with thousands; a body partly behind the camera is left out.)
+   * Box selection: the shown, unlocked bodies (paths too) whose box on screen is wholly inside the rectangle (canvas px) —
+   * or, with `crossing`, touches it. (Their boxes: instant with thousands; a body partly behind the camera is left out.)
    */
   bodiesInRect(x0: number, y0: number, x1: number, y1: number, crossing: boolean): number[] {
     const out: number[] = [];
@@ -3565,6 +3588,11 @@ export class Viewport {
 
   /** The view direction of a Top / Front / Right view while it's nearly orthographic (null: perspective). */
   private orthoDir: THREE.Vector3 | null = null;
+
+  /** The way the camera looks in a Top / Front / Right view (or one flipped: bottom / back / left) — null once turned. */
+  get axisView(): THREE.Vector3 | null {
+    return this.orthoDir?.clone() ?? null;
+  }
 
   /** How much further back the camera is than in perspective, for the same picture (1: perspective). */
   get depthScale(): number {

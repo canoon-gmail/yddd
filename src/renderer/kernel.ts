@@ -7253,11 +7253,27 @@ function sweepLoops(outer: Wire, holes: Wire[], spine: Wire, round: boolean, end
   // the hole's solid cut out of the outline's (a cut between two freeform tubes: ~1.5 s, every preview change)
   if (holes.length) {
     const fast = sweptRing(outer, holes, (w) => genericSweep(w, path, opts(), true) as unknown as [Shape, Wire, Wire]);
-    if (fast) return fast;
+    if (fast) return mergedStrips(fast);
   }
   let solid = sweep(outer);
   if (holes.length) solid = boolean("cut", solid, holes.map(sweep));
   if (!isValidShape(solid) || solidVolume(solid) <= 1e-9) throw new Error("Sweep: the result is not a valid solid — the profile may be too big for the path's bends");
+  return mergedStrips(solid);
+}
+
+/**
+ * A sweep along a path of several pieces (arcSpine's arcs and lines): a strip of each profile edge per piece — the
+ * strips lying on one surface merged (UnifySameDomain: a flat side wall swept along a curve, 29 strips → 1, ~20 ms on
+ * ~/bbb.yddd); each arc's own torus / cylinder strip stays. As it was if merging doesn't come out whole.
+ */
+function mergedStrips(solid: Solid): Solid {
+  if (solid.faces.length < 4) return solid;
+  try {
+    const m = solid.clone().simplify() as Solid;
+    if (m.faces.length < solid.faces.length && isValidShape(m) && Math.abs(solidVolume(m) - solidVolume(solid)) <= 1e-6 * Math.max(1, solidVolume(solid))) return m;
+  } catch {
+    // (as it was)
+  }
   return solid;
 }
 
@@ -7945,7 +7961,7 @@ export function shapesTouch(a: Shape, b: Shape): boolean {
  */
 export function flatFaceBoolean(op: BooleanOp, target: Shape, tools: Shape[]): Face[] {
   const first = target.faces[0];
-  if (!first || first.geomType !== "PLANE") throw new Error("Booleans of faces: flat faces only");
+  if (!first || first.geomType !== "PLANE") throw new Error("Subtract / Intersect of faces: flat faces only (Union of curved faces sews them into one surface)");
   const n = norm3(first.normalAt().toTuple() as V3), p0 = first.center.toTuple() as V3;
   for (const s of [target, ...tools]) {
     for (const f of s.faces) {
@@ -7961,6 +7977,27 @@ export function flatFaceBoolean(op: BooleanOp, target: Shape, tools: Shape[]): F
   if (!faces.length) throw new Error(op === "intersect" ? "Intersect: the faces don't overlap — nothing left" : "Subtract: nothing left of the face");
   if (faces.some((f) => !isValidShape(f))) throw new Error("Booleans of faces: the result isn't a valid face");
   return faces.map((f) => (dot3(f.normalAt().toTuple() as V3, n) < 0 ? f.flipOrientation() : f));
+}
+
+/**
+ * Union of face objects with curved faces among them (flatFaceBoolean: flat ones on one plane): sewn along the edges
+ * they share into one surface (a shell of all their faces — not one face: a sphere and a cone stay two faces, their
+ * edge shared). Throws if they don't all join into one piece (apart, or meeting only at a point / crossing).
+ */
+export function sewFaces(shapes: Shape[]): Shape {
+  const faces = shapes.flatMap((x) => x.faces);
+  const sewing = new oc.BRepBuilderAPI_Sewing(1e-4, true, true, true, false);
+  try {
+    for (const f of faces) sewing.Add(f.wrapped);
+    sewing.Perform(new oc.Message_ProgressRange());
+    const shells = [...iterTopo(sewing.SewedShape(), "shell")];
+    const shell = shells.length === 1 ? (cast(shells[0]) as Shape) : null;
+    if (!shell || shell.faces.length !== faces.length) throw new Error("Union: the faces don't all meet edge to edge — only faces sharing whole edges join into one surface");
+    if (!isValidShape(shell)) throw new Error("Union: the faces sewn together came out broken — nothing changed");
+    return shell;
+  } finally {
+    sewing.delete();
+  }
 }
 
 export type BooleanOp = "union" | "subtract" | "intersect";
@@ -9109,7 +9146,26 @@ function stretchCurved(shape: Shape, f: V3, center: V3, depth = 0, prisms = true
       const bs = oc.GeomConvert.CurveToBSplineCurve(keep(new oc.Geom_TrimmedCurve(c.returnValue, c.First, c.Last, true, true)) as never);
       for (let i = 1; i <= bs.NbPoles(); i++) bs.SetPole(i, map(keep(bs.Pole(i))));
       // (its ends where the curve starts and ends: on its end control points unless the B-spline isn't clamped)
-      const end0 = keep(bs.Value(bs.FirstParameter())), end1 = keep(bs.Value(bs.LastParameter()));
+      let end0 = keep(bs.Value(bs.FirstParameter())), end1 = keep(bs.Value(bs.LastParameter()));
+      // Its corners: the edge's own vertices (start: FORWARD, end: REVERSED on its forward copy), stretched — the edges
+      // next to it share them exactly. Where the curve ends can be off them within tolerance (an offset surface's edges, a
+      // boolean's: up to ~0.0001 mm, past ptKey's 0.00001 — the neighbours' ends then didn't match, "a face outline could
+      // not be rebuilt"): its end control points moved onto them.
+      const corner: { a?: unknown; b?: unknown } = {};
+      const vx = keep(new oc.TopExp_Explorer((e.wrapped as { Oriented(o: unknown): never }).Oriented(oc.TopAbs_Orientation.TopAbs_FORWARD), oc.TopAbs_ShapeEnum.TopAbs_VERTEX, oc.TopAbs_ShapeEnum.TopAbs_SHAPE));
+      for (; vx.More(); vx.Next()) {
+        const v = vx.Current() as { Orientation(): unknown };
+        if (v.Orientation() === oc.TopAbs_Orientation.TopAbs_FORWARD) corner.a ??= v;
+        else if (v.Orientation() === oc.TopAbs_Orientation.TopAbs_REVERSED) corner.b ??= v;
+      }
+      if (corner.a && corner.b) {
+        const at0 = map(keep(oc.BRep_Tool.Pnt(oc.TopoDS.Vertex(corner.a as never)))), at1 = map(keep(oc.BRep_Tool.Pnt(oc.TopoDS.Vertex(corner.b as never))));
+        if (end0.Distance(at0) < 1e-2 && end1.Distance(at1) < 1e-2) {
+          if (end0.Distance(at0) > 1e-9) bs.SetPole(1, at0);
+          if (end1.Distance(at1) > 1e-9) bs.SetPole(bs.NbPoles(), at1);
+          [end0, end1] = [at0, at1];
+        }
+      }
       const p0 = vertexAt(end0), p1 = vertexAt(end1);
       // A circle (arc) whose axis runs along X / Y / Z, the other two stretched alike: still a circle, the same way round
       if ((e as { geomType?: string }).geomType === "CIRCLE") {
@@ -9230,7 +9286,9 @@ function stretchCurved(shape: Shape, f: V3, center: V3, depth = 0, prisms = true
       if (!mk.IsDone()) throw fail("a face could not be rebuilt");
       return mk.Face();
     };
-    const sewing = keep(new oc.BRepBuilderAPI_Sewing(1e-4, true, true, true, false));
+    // (the faces kept too: sewn again more loosely if some edges stay apart — see below)
+    const built: unknown[] = [];
+    const sewing = { Add: (x: unknown) => void built.push(x) };
     let lastSurface: unknown = null;
     for (const face of shape.faces) {
       // Outlines as seen on the face's surface (unflipped face); the flip is put back at the end.
@@ -9281,8 +9339,18 @@ function stretchCurved(shape: Shape, f: V3, center: V3, depth = 0, prisms = true
       const nf = mk.Face();
       sewing.Add(flipped ? oc.TopoDS.Face(nf.Reversed()) : nf);
     }
-    sewing.Perform(keep(new oc.Message_ProgressRange()));
-    const sewn = sewing.SewedShape();
+    // Sewn within 0.0001 mm; edges still apart (a face refitted through points — fittedStretchedSurface, to ~1e-4 — its
+    // edges just past that: an open skin, "not a valid shape"): again within 0.001, then 0.01 mm (STRETCH_GAP — an edge
+    // further off is refused below anyway)
+    const sewAt = (tol: number) => {
+      const sw = keep(new oc.BRepBuilderAPI_Sewing(tol, true, true, true, false));
+      for (const x of built) sw.Add(x as never);
+      sw.Perform(keep(new oc.Message_ProgressRange()));
+      return sw;
+    };
+    let sewing2 = sewAt(1e-4);
+    for (const tol of [1e-3, STRETCH_GAP]) if (sewing2.NbFreeEdges() > 0 && !isFaceShape(shape)) sewing2 = sewAt(tol);
+    const sewn = sewing2.SewedShape();
     let result: Shape;
     if (isFaceShape(shape)) {
       result = cast(sewn) as Shape;
@@ -9293,6 +9361,11 @@ function stretchCurved(shape: Shape, f: V3, center: V3, depth = 0, prisms = true
       const solid = keep(new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(shells[0] as never))).Solid();
       oc.BRepLib.OrientClosedSolid(solid);
       result = cast(solid) as Shape;
+    }
+    if (!isValidShape(result) && !isFaceShape(shape)) {
+      // (ShapeFix: often only an edge's trimming curve on a face to redo — kept only with just the volume the stretch gives)
+      const fixed = mended(result as unknown as Shape3D) as unknown as Shape, want = solidVolume(shape as Solid) * f[0] * f[1] * f[2];
+      if (isValidShape(fixed) && Math.abs(solidVolume(fixed as Solid) - want) <= 1e-5 * Math.max(1, Math.abs(want))) result = fixed;
     }
     if (!isValidShape(result)) throw fail("the stretched result is not a valid shape");
     // ("valid" also when an edge's tolerance grew to cover a face that missed it: not cut / joined right afterwards)

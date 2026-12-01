@@ -98,6 +98,9 @@ type MoveHandle = "x" | "y" | "xy";
 const MOVE_ARROW_PX = 80, MOVE_SQ_PX = 26, MOVE_SQ_HALF_PX = 9;
 /** Ctrl while scaling: the nearest of these. */
 const SCALE_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 10];
+/** An outline / path as it is (an outline's join group left out): the same key — unchanged (see SketchTool.giveBack). */
+const loopKey = (l: Loop): string => "L" + JSON.stringify({ ...l, g: undefined });
+const openKey = (o: Seg[]): string => "O" + JSON.stringify(o);
 const moveLoop = (l: Loop, d: P): Loop => (l.kind === "circle" ? { ...l, c: moveP(l.c, d) } : { ...l, segs: l.segs.map((g) => moveSeg(g, d)) });
 
 /**
@@ -1275,7 +1278,8 @@ export class SketchTool implements Tool {
    * Existing outlines / paths (in 3D, on the sketch's plane) to edit: they start out in the sketch
    * (not an undo step — Cancel leaves the originals as they were).
    */
-  load(loops: SketchLoop[], opens: SketchSeg[][]): this {
+  load(loops: SketchLoop[], opens: SketchSeg[][], own?: number): this {
+    const n0 = this.loops.length, m0 = this.opens.length;
     const p2 = (p: V3): P => this.local(new THREE.Vector3(...p));
     const seg = (g: SketchSeg): Seg => {
       if (g.kind === "line") return { kind: "line", a: p2(g.a), b: p2(g.b) };
@@ -1285,8 +1289,43 @@ export class SketchTool implements Tool {
     };
     for (const l of loops) this.loops.push(l.kind === "circle" ? { kind: "circle", c: p2(l.c), r: l.r } : { kind: "path", segs: l.segs.map(seg) });
     for (const segs of opens) this.opens.push(segs.map(seg));
+    if (own !== undefined) this.cameIn.set(own, [...this.loops.slice(n0).map(loopKey), ...this.opens.slice(m0).map(openKey)]);
     this.version++;
     return this;
+  }
+
+  /** Each object taken in (see taken): its outlines / paths as they came in (loopKey / openKey) — to give it back unchanged. */
+  private cameIn = new Map<number, string[]>();
+
+  /**
+   * An object taken in, handed back to the model (hidden or locked in the Bodies panel meanwhile): its outlines / paths
+   * out of the sketch (one undo step) — Exit Sketch leaves the object as it is. false: some of them were changed here
+   * (moved, joined, deleted...): now part of the drawing — nothing done.
+   */
+  giveBack(id: number): boolean {
+    const keys = this.cameIn.get(id);
+    if (!keys || !this.taken.includes(id)) return false;
+    const lk = this.loops.map(loopKey), ok = this.opens.map(openKey), dropL = new Set<number>(), dropO = new Set<number>();
+    for (const k of keys) {
+      const i = lk.findIndex((x, j) => x === k && !dropL.has(j));
+      if (i >= 0) {
+        dropL.add(i);
+        continue;
+      }
+      const j = ok.findIndex((x, n) => x === k && !dropO.has(n));
+      if (j < 0) return false;
+      dropO.add(j);
+    }
+    if (this.first || this.arcEnd || this.anchor) this.endLines();
+    this.pushUndo(JSON.stringify(this.state()));
+    this.loops = this.loops.filter((_, i) => !dropL.has(i));
+    this.opens = this.opens.filter((_, i) => !dropO.has(i));
+    this.taken = this.taken.filter((x) => x !== id);
+    this.host.sketchTakenChanged?.(this.taken);
+    this.selected = [];
+    this.version++;
+    this.update();
+    return true;
   }
 
   /** The model's face objects / paths in the sketch to edit (K on them, or dragged in from the Bodies panel): Exit Sketch replaces them. */
@@ -1306,7 +1345,7 @@ export class SketchTool implements Tool {
     if (this.first || this.arcEnd || this.anchor) this.endLines();
     this.pushUndo(JSON.stringify(this.state()));
     const n0 = this.loops.length, m0 = this.opens.length;
-    this.load(loops, opens);
+    this.load(loops, opens, id);
     this.taken = [...this.taken, id];
     this.host.sketchTakenChanged?.(this.taken);
     this.setMode("select");

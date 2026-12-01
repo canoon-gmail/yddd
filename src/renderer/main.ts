@@ -50,6 +50,7 @@ import {
   shellSteps,
   curveFacesOnto,
   flatFaceBoolean,
+  sewFaces,
   booleanOp,
   tessellate,
   translateShape,
@@ -191,7 +192,7 @@ import {
   sphereOf,
   type ShapePrint,
 } from "./kernel";
-import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type ShapeBody, type TextRecord } from "./document";
+import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
 import { Viewport, sameItem, type Pick as VpPick, type SelItem, type SelMode, type TransformResult, type GizmoFrame, type SnapKind } from "./viewport";
 import { DrawTool, BoxTool, CylinderTool, SphereTool, ConeTool, PolygonTool, TextTool, PointMoveTool, GuideTool, DivideFaceTool, type EdgeSides, type GuideState, type TextSettings, type TextJob, type Tool, type ToolHost, type PropField } from "./tools";
 import { KeyCast } from "./keycast";
@@ -417,7 +418,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, pushpullNew: false, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0 };
+  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -1553,9 +1554,9 @@ export class App implements ToolHost {
       }
       if (this.viewport.gizmoHot || this.op) return;
       this.downAt = { x: e.clientX, y: e.clientY };
-      // (a drag from here: a selection box — in Solid mode, not a view-moving drag such as Shift + drag)
+      // (a drag from here: a selection box — in Solid mode, or Edge mode for paths; not a view-moving drag such as Shift + drag)
       const g = dragGesture(e);
-      this.boxFrom = this.mode === "body" && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
+      this.boxFrom = (this.mode === "body" || this.mode === "edge") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
     });
     // (let go anywhere — off the view too: the box selects)
     window.addEventListener("pointerup", (e) => {
@@ -1848,12 +1849,13 @@ export class App implements ToolHost {
     window.addEventListener("pointerdown", onDown, true);
   }
 
-  /** A left drag in Solid mode from empty space or an object (no tool / panel): the selection box being dragged. */
+  /** A left drag in Solid / Edge mode from empty space or an object (no tool / panel): the selection box being dragged. */
   private boxFrom: { x: number; y: number; add: boolean; el: HTMLElement | null } | null = null;
 
   /**
    * Box selection: left to right — a window (blue, solid): what's wholly inside; right to left — a crossing (green,
-   * dashed): what it touches. Shown once the drag is 5 px long (shorter: a click).
+   * dashed): what it touches. Shown once the drag is 5 px long (shorter: a click). Solid mode: solids and paths; Edge
+   * mode: only paths, each with all its lines (as a click on one of them).
    */
   private dragBox(e: PointerEvent): void {
     const b = this.boxFrom!;
@@ -1871,7 +1873,8 @@ export class App implements ToolHost {
       left: `${Math.min(b.x, e.clientX) - r.left}px`, top: `${Math.min(b.y, e.clientY) - r.top}px`,
       width: `${Math.abs(e.clientX - b.x)}px`, height: `${Math.abs(e.clientY - b.y)}px`,
     });
-    this.hint(crossing ? "Box select (right to left): what it touches · Ctrl: add to the selection" : "Box select (left to right): what's wholly inside · Ctrl: add to the selection");
+    const what = this.mode === "edge" ? "paths " : "";
+    this.hint(crossing ? `Box select (right to left): ${what}what it touches · Ctrl: add to the selection` : `Box select (left to right): ${what}what's wholly inside · Ctrl: add to the selection`);
   }
 
   private endBox(e: PointerEvent): void {
@@ -1882,8 +1885,15 @@ export class App implements ToolHost {
     this.downAt = null;
     const r = this.viewport.canvas.getBoundingClientRect();
     const ids = this.viewport.bodiesInRect(Math.min(b.x, e.clientX) - r.left, Math.min(b.y, e.clientY) - r.top, Math.max(b.x, e.clientX) - r.left, Math.max(b.y, e.clientY) - r.top, e.clientX < b.x);
-    const items: SelItem[] = ids.map((id) => ({ kind: "body", body: id, id: 0 }));
-    this.setSelection(b.add ? [...this.selection, ...items.filter((it) => !this.selection.some((s) => s.body === it.body && s.kind === "body"))] : items);
+    let items: SelItem[];
+    if (this.mode === "edge") {
+      const paths = ids.map((id) => this.doc.get(id)).filter((x): x is PathBody => x?.kind === "path");
+      items = paths.flatMap((p) => p.shape.edges.map((x): SelItem => ({ kind: "edge", body: p.id, id: x.hashCode })));
+      this.setSelection(b.add ? [...this.selection.filter((s) => !paths.some((p) => p.id === s.body)), ...items] : items);
+    } else {
+      items = ids.map((id) => ({ kind: "body", body: id, id: 0 }));
+      this.setSelection(b.add ? [...this.selection, ...items.filter((it) => !this.selection.some((s) => s.body === it.body && s.kind === "body"))] : items);
+    }
     this.hint(this.modeHint());
   }
 
@@ -2571,7 +2581,7 @@ export class App implements ToolHost {
       label: "Push/Pull",
       fields: [
         { key: "d", label: "Distance (mm)", value: 0.2, step: 1 },
-        { key: "newBody", label: "New solid", value: this.defaults.pushpullNew ? 1 : 0, type: "checkbox" },
+        { key: "newBody", label: "New solid", value: 0, type: "checkbox" }, // (unticked each time: not remembered)
       ],
       computeAsync: freeForm ? async (values) => {
         const { d, newBody } = values;
@@ -2628,9 +2638,6 @@ export class App implements ToolHost {
         const ghost = new Map([[bodyId, asPreview(() => pushPull(solid, faceId, d))]]);
         exactMs = performance.now() - t0;
         return { ghost, commit, commitAsync: heavy() ? inBackground : undefined };
-      },
-      remember: ({ d, newBody }) => {
-        this.defaults.pushpullNew = !!newBody;
       },
       fastDrag: ({ d, newBody }) => {
         if (!newBody) this.pushPullDims(new Map([[bodyId, [faceId]]]), d);
@@ -5066,6 +5073,7 @@ export class App implements ToolHost {
   private applyFaceBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): number[] | null {
     const mixed = [target, ...tools].find((b) => b.kind !== "face");
     if (mixed) throw new Error(`Booleans: all solids or all flat faces — "${mixed.name}" isn't a flat face`);
+    if (op === "union" && [target, ...tools].some((b) => (b.shape as Shape).faces.some((f) => f.geomType !== "PLANE"))) return this.sewFaceObjects(target, tools, label, keep);
     const faces = flatFaceBoolean(op, this.brep(target.id), tools.map((b) => this.brep(b.id)));
     if (op === "union" && faces.length > 1) {
       this.toast(`"${target.name}" and ${tools.length === 1 ? `"${tools[0].name}"` : "the others"} don't touch — nothing to join`, "error");
@@ -5083,6 +5091,21 @@ export class App implements ToolHost {
     );
     this.toast(extra.length ? `${label}: "${name}" split into ${parts.length} faces` : `${label}: ${name}`);
     return [target.id, ...extra.map((b) => b.id)];
+  }
+
+  /**
+   * Union of face objects with curved ones among them: sewn into one surface (sewFaces — a sphere and a cone stay two
+   * faces of it, their edge shared), the target's id and the joined name; the tools used up (unless `keep`). Shift+H
+   * then closes it into a solid.
+   */
+  private sewFaceObjects(target: Body, tools: Body[], label: string, keep: boolean): number[] {
+    const shell = sewFaces([target, ...tools].map((b) => this.brep(b.id)));
+    const joined = [target, ...tools].map((b) => b.name).join("+");
+    const name = joined.length <= 60 ? joined : `${target.name} + ${tools.length} more`;
+    const removed = new Set(keep ? [] : tools.map((b) => b.id));
+    this.doc.commit(this.doc.bodies.filter((b) => !removed.has(b.id)).map((b) => (b.id === target.id ? { ...withShape(b, shell), name } : b)), label);
+    this.toast(`${label}: "${name}" — sewn into one surface (${shell.faces.length} faces, their edges shared) · Shift+H closes it into a solid`);
+    return [target.id];
   }
 
   /** A + key + B (+ C ...): each click on another solid applies the operation to A right away. */
@@ -5855,7 +5878,8 @@ export class App implements ToolHost {
 
   /**
    * Sketch (K) on the selected flat face (or flat face object) — a curved face: on the plane touching
-   * it under the cursor (or at its middle) — or, with nothing like that selected, on the ground. Done adds the closed outlines as flat faces.
+   * it under the cursor (or at its middle) — or, with nothing like that selected, on the ground; in the Front / Right view
+   * (or Back / Left: keys 1 / 3, V): on the upright plane through the origin facing the view. Done adds the closed outlines as flat faces.
    */
   private startSketch(): void {
     // Face objects / paths selected (whole objects): edit them in the sketch.
@@ -5869,6 +5893,15 @@ export class App implements ToolHost {
     const b = s ? this.doc.get(s.body) : undefined;
     const faceId = s?.kind === "face" ? s.id : s?.kind === "body" && b?.kind === "face" ? b.shape.faces[0].hashCode : null;
     let curved = false, viewRadius = 0;
+    const look = this.viewport.axisView;
+    if (!(b && faceId !== null) && look && Math.abs(look.z) < 1e-6) {
+      // Front / Back / Right / Left view: the plane square to it through the origin (XZ / YZ), facing the camera, Z up
+      const z = look.clone().negate().normalize(), up = new THREE.Vector3(0, 0, 1);
+      frame = { origin: new THREE.Vector3(), x: up.clone().cross(z).normalize(), y: up, z };
+      const t = this.viewport.cameraState().target;
+      center = t.clone().addScaledVector(z, -t.dot(z)); // (where the view is, on the plane: no jump)
+      what = `the ${z.x > 0.5 ? "right" : z.x < -0.5 ? "left" : z.y < -0.5 ? "front" : "back"} plane (${Math.abs(z.x) > 0.5 ? "YZ" : "XZ"})`;
+    }
     if (b && faceId !== null) {
       if (!isBrep(b)) return this.toast("Sketch: select a flat face — or nothing, to sketch on the ground", "error");
       let f = planarFaceFrame(b.shape, faceId), at: V3 | undefined;
@@ -5949,13 +5982,9 @@ export class App implements ToolHost {
     if (pts.some((p) => Math.abs(p.clone().sub(fo).dot(fz)) > tol * 10)) {
       return this.toast(`Sketch: ${names} aren't on one flat plane — select ones that lie on the same plane`, "error");
     }
-    const loops: SketchLoop[] = [], opens: SketchSeg[][] = [];
+    const parts: { id: number; loops: SketchLoop[]; opens: SketchSeg[][] }[] = [];
     try {
-      for (const b of bodies) {
-        const got = sketchOfShape(b.shape as Shape | Wire, b.name);
-        loops.push(...got.loops);
-        opens.push(...got.opens);
-      }
+      for (const b of bodies) parts.push({ id: b.id, ...sketchOfShape(b.shape as Shape | Wire, b.name) });
     } catch (e) {
       return this.toast(errorMessage(e), "error");
     }
@@ -5980,7 +6009,8 @@ export class App implements ToolHost {
     });
     tool.viewRadius = box.getBoundingSphere(new THREE.Sphere()).radius * 1.25; // (the outlines and a little round them)
     tool.taken = [...ids];
-    this.openSketch(tool.load(loops, opens).loadGuides(this.doc.guides));
+    for (const p of parts) tool.load(p.loops, p.opens, p.id); // (each object's own: see giveBack)
+    this.openSketch(tool.loadGuides(this.doc.guides));
   }
 
   /**
@@ -6276,7 +6306,7 @@ export class App implements ToolHost {
     this.endTool();
     if (this.sketchBodies.size) {
       this.sketchBodies = new Set();
-      this.viewport.setHidden(this.hidden);
+      this.showHidden();
     }
     if (!this.sketchTaken.size) return;
     this.sketchTaken = new Set();
@@ -6288,8 +6318,42 @@ export class App implements ToolHost {
 
   sketchTakenChanged(ids: readonly number[]): void {
     this.sketchBodies = new Set(ids);
-    this.viewport.setHidden(new Set([...this.hidden, ...ids]));
+    this.showHidden();
     this.renderOutliner();
+  }
+
+  /** ToolHost: a shown path's end at `p` — the way out of the path there (see DrawTool.frameUnder). */
+  pathEndAt(p: THREE.Vector3): THREE.Vector3 | null {
+    const tol = 1e-6 * Math.max(1, p.length());
+    for (const b of this.doc.bodies) {
+      if (b.kind !== "path" || this.hidden.has(b.id)) continue;
+      let ends = this.pathEndsOf.get(b.shape);
+      if (!ends) this.pathEndsOf.set(b.shape, (ends = pathEnds(b.shape)));
+      const e = ends.find((x) => Math.hypot(x.point[0] - p.x, x.point[1] - p.y, x.point[2] - p.z) < tol);
+      if (e) return new THREE.Vector3(...e.dir).negate(); // (pathEnds: into the path)
+    }
+    return null;
+  }
+  private pathEndsOf = new WeakMap<Wire, { point: V3; dir: V3 }[]>();
+
+  /** The hidden objects off in the viewport — and those an open sketch edits (it draws them itself). */
+  private showHidden(): void {
+    this.viewport.setHidden(this.sketchBodies.size ? new Set([...this.hidden, ...this.sketchBodies]) : this.hidden);
+  }
+
+  /**
+   * The Bodies panel's eye / lock on objects while sketching: one the sketch edits is handed back to the model first
+   * (giveBack — its outlines out of the sketch, Exit Sketch leaves it as it is). false: one was changed in the sketch
+   * (a toast says so) — leave the eye / lock as it is.
+   */
+  private sketchGiveBack(ids: number[], why: string): boolean {
+    const tool = this.tool;
+    if (!(tool instanceof SketchTool)) return true;
+    const changed = ids.filter((id) => tool.taken.includes(id) && !tool.giveBack(id));
+    if (!changed.length) return true;
+    const names = changed.map((id) => `"${this.doc.get(id)?.name ?? ""}"`).join(", ");
+    this.toast(`Sketch: ${names} ${changed.length > 1 ? "were" : "was"} changed in this sketch — part of the drawing now, it can't be ${why} (Exit Sketch first, or Ctrl+Z back to before the change)`, "error");
+    return false;
   }
 
   /** Face objects / paths dragged from the Bodies panel onto the sketch: taken in to edit (on its plane only). */
@@ -6300,6 +6364,10 @@ export class App implements ToolHost {
     for (const id of ids) {
       const b = this.doc.get(id);
       if (!b || (b.kind !== "face" && b.kind !== "path") || tool.taken.includes(id)) continue;
+      if (b.locked || this.hidden.has(id)) { // (the eye / lock: left out of the sketch — see sketchGiveBack)
+        this.toast(`Sketch: "${b.name}" is ${b.locked ? "locked — unlock it" : "hidden — show it"} first to edit it here`, "error");
+        continue;
+      }
       if (b.picture) { // (Exit Sketch would replace it: its image lost)
         this.toast(`Sketch: "${b.name}" is a picture — it stays as it is (draw over it)`, "error");
         continue;
@@ -6330,40 +6398,75 @@ export class App implements ToolHost {
 
   /**
    * Shift+G / Shift+R: more marks to start from — each selected face's centre (a round face's: its circle's) and, on
-   * each full circle round it, its 4 quarter points (along the circle's plane, from X — Y for a circle across X); a
-   * whole solid selected: the quarter points of its full circles (up to CIRCLE_MARKS of them — a plate of holes: none).
+   * each full circle round it, its 4 quarter points (along the circle's plane, from X — Y for a circle across X); on any
+   * other flat closed outline round it (a spline's, a loft's end), its 4 farthest points those ways. A whole solid
+   * selected: those of its closed outlines (up to CIRCLE_MARKS of them — a plate of holes: none).
    */
   private selectedFaceMarks(): { point: THREE.Vector3; kind: SnapKind }[] {
     const CIRCLE_MARKS = 12;
     const out: { point: THREE.Vector3; kind: SnapKind }[] = [];
-    const fullCircles = (b: Body & { shape: Shape }, edgeIds: Iterable<number>) => [...edgeIds].flatMap((id) => {
-      const e = b.shape.edges.find((x) => x.hashCode === id), c = e && e.geomType === "CIRCLE" ? circleOfEdge(b.shape, id) : null;
-      if (!e || !c) return [];
+    type Loop = { circle: { center: V3; normal: V3; r: number } | null; edge: Shape["edges"][number] };
+    const closedLoops = (b: Body & { shape: Shape }, edgeIds: Iterable<number>): Loop[] => [...edgeIds].flatMap((id) => {
+      const e = b.shape.edges.find((x) => x.hashCode === id);
+      if (!e) return [];
       const p = e.startPoint.toTuple(), q = e.endPoint.toTuple();
-      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 1e-6 ? [c] : [];
+      if (Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) >= 1e-6) return [];
+      const circle = e.geomType === "CIRCLE" ? circleOfEdge(b.shape, id) : null;
+      return e.geomType === "CIRCLE" && !circle ? [] : [{ circle, edge: e }];
     });
-    const quarters = (c: { center: V3; normal: V3; r: number }) => {
-      const n = new THREE.Vector3(...c.normal), u = new THREE.Vector3(1, 0, 0);
+    // (X along the plane — Y for a plane across X — and the way square to it in the plane)
+    const planeAxes = (normal: THREE.Vector3) => {
+      const n = normal.clone().normalize(), u = new THREE.Vector3(1, 0, 0);
       if (Math.abs(n.x) > 0.9) u.set(0, 1, 0);
       u.addScaledVector(n, -u.dot(n)).normalize();
-      const v = n.clone().cross(u);
+      return [u, n.clone().cross(u)];
+    };
+    const quarters = (c: { center: V3; normal: V3; r: number }) => {
+      const [u, v] = planeAxes(new THREE.Vector3(...c.normal));
       for (const d of [u, v, u.clone().negate(), v.clone().negate()]) out.push({ point: new THREE.Vector3(...c.center).addScaledVector(d, c.r), kind: "vertex" });
     };
+    // A closed outline that isn't a circle (flat): its farthest points along ±X / ±Y of its plane — from 256 points along
+    // it, each then narrowed down on the curve itself
+    const extremes = (e: Loop["edge"]) => {
+      const N = 256, at = (t: number) => new THREE.Vector3(...(e.pointAt(((t % 1) + 1) % 1).toTuple() as V3));
+      const pts = Array.from({ length: N }, (_, k) => at(k / N));
+      const n = new THREE.Vector3(); // (Newell: the plane's normal)
+      pts.forEach((a, k) => {
+        const b = pts[(k + 1) % N];
+        n.x += (a.y - b.y) * (a.z + b.z); n.y += (a.z - b.z) * (a.x + b.x); n.z += (a.x - b.x) * (a.y + b.y);
+      });
+      if (n.lengthSq() < 1e-18) return;
+      n.normalize();
+      if (pts.some((p) => Math.abs(p.clone().sub(pts[0]).dot(n)) > 1e-4 * (1 + p.distanceTo(pts[0])))) return; // (not flat)
+      const [u, v] = planeAxes(n);
+      for (const d of [u, v, u.clone().negate(), v.clone().negate()]) {
+        let k = 0;
+        pts.forEach((p, i) => { if (p.dot(d) > pts[k].dot(d)) k = i; });
+        let lo = (k - 1) / N, hi = (k + 1) / N;
+        for (let i = 0; i < 40; i++) {
+          const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3;
+          if (at(m1).dot(d) < at(m2).dot(d)) lo = m1;
+          else hi = m2;
+        }
+        out.push({ point: at((lo + hi) / 2), kind: "vertex" });
+      }
+    };
+    const marksOf = (loops: Loop[]) => loops.forEach((l) => (l.circle ? quarters(l.circle) : extremes(l.edge)));
     for (const s of this.selection) {
       const b = this.doc.get(s.body);
       if (!b || !isBrep(b)) continue;
       if (s.kind === "body") {
-        const circles = fullCircles(b, b.shape.edges.map((e) => e.hashCode));
-        if (circles.length <= CIRCLE_MARKS) circles.forEach(quarters);
+        const loops = closedLoops(b, b.shape.edges.map((e) => e.hashCode));
+        if (loops.length <= CIRCLE_MARKS) marksOf(loops);
         continue;
       }
       if (s.kind !== "face") continue;
-      const circles = fullCircles(b, facesBorderEdgeIds(b.shape, new Set([s.id])));
+      const loops = closedLoops(b, facesBorderEdgeIds(b.shape, new Set([s.id])));
       // (the biggest circle round it: its rim — a ring's outer one)
-      const rim = circles.reduce<(typeof circles)[number] | null>((m, c) => (!m || c.r > m.r ? c : m), null);
+      const rim = loops.reduce<{ center: V3; normal: V3; r: number } | null>((m, l) => (l.circle && (!m || l.circle.r > m.r) ? l.circle : m), null);
       const centre = rim?.center ?? faceAxis(b.shape, s.id)?.center;
       if (centre) out.push({ point: new THREE.Vector3(...centre), kind: "center" });
-      circles.forEach(quarters);
+      marksOf(loops);
     }
     return out;
   }
@@ -8113,7 +8216,7 @@ export class App implements ToolHost {
     // anything: a body back by Redo (same id) would otherwise come back hidden while its eye says shown.
     const live = new Set(this.doc.bodies.map((b) => b.id));
     for (const id of [...this.hidden]) if (!live.has(id)) this.hidden.delete(id);
-    this.viewport.setHidden(this.hidden);
+    this.showHidden();
     this.viewport.sync(this.doc.bodies);
     this.viewport.setLooks(new Map(this.doc.bodies.map((b) => [b.id, this.doc.lookOf(b)])));
     this.showGuides();
@@ -8305,7 +8408,7 @@ export class App implements ToolHost {
     if (!ids.length) return this.toast("Hide: select the objects to hide — the Bodies panel's eye shows them again", "error");
     this.endInteractions();
     for (const id of ids) this.hidden.add(id);
-    this.viewport.setHidden(this.hidden);
+    this.showHidden();
     this.setSelection([]);
     this.renderOutliner();
     this.toast(ids.length > 1 ? `${ids.length} objects hidden — the eye in the Bodies panel shows them again` : `${this.doc.get(ids[0])?.name ?? "Object"} hidden — its eye in the Bodies panel shows it again`);
@@ -8354,7 +8457,8 @@ export class App implements ToolHost {
   /** Lock / unlock bodies (one undo step): a locked one can't be selected or changed, clicks go through it. */
   private lockBodies(ids: number[], on: boolean): void {
     const set = new Set(ids.filter((id) => !!this.doc.get(id)?.locked !== on));
-    if (!set.size) return;
+    if (!set.size || (on && !this.sketchGiveBack([...set], "locked"))) return;
+    const sketching = this.tool instanceof SketchTool;
     if (this.xf) this.stopTransform();
     this.doc.commit(this.doc.bodies.map((b) => {
       if (!set.has(b.id)) return b;
@@ -8363,6 +8467,7 @@ export class App implements ToolHost {
     }), on ? "Lock" : "Unlock");
     const names = [...set].map((id) => this.doc.get(id)?.name ?? "").join(", ");
     if (on) this.toast(`Locked ${names} — clicks go through it; the lock in the Bodies panel unlocks it`);
+    else if (sketching) this.toast(`Unlocked ${names} — drag it onto the sketch to edit it here`); // (not selected: the sketch is on)
     else {
       this.located = null;
       this.setMode("body");
@@ -8473,8 +8578,9 @@ export class App implements ToolHost {
           if (t.closest(".ol-eye")) {
             // Any shown → hide them all; all hidden → show them all.
             const hide = ms.some((b) => !this.hidden.has(b.id));
+            if (hide && !this.sketchGiveBack(ms.map((b) => b.id), "hidden")) return;
             for (const b of ms) hide ? this.hidden.add(b.id) : this.hidden.delete(b.id);
-            this.viewport.setHidden(this.hidden);
+            this.showHidden();
             return this.renderOutliner();
           }
           // The whole group (Shift / Ctrl: added to the selection, or taken out if it's all in) — its locked members left out.
@@ -8502,9 +8608,10 @@ export class App implements ToolHost {
         if (this.outlinerPick && !t.closest(".ol-eye")) return this.outlinerPick([b.id]);
         if (this.op?.spec.pickBody && !this.tool && !t.closest(".ol-eye")) return this.op.spec.pickBody(b.id);
         if (t.closest(".ol-eye")) {
+          if (!this.hidden.has(b.id) && !this.sketchGiveBack([b.id], "hidden")) return;
           if (this.hidden.has(b.id)) this.hidden.delete(b.id);
           else this.hidden.add(b.id);
-          this.viewport.setHidden(this.hidden);
+          this.showHidden();
           this.renderOutliner();
           return;
         }
@@ -9253,7 +9360,7 @@ export class App implements ToolHost {
       ["B B · B C · B S · B O", "Draw solid Box · Cylinder · Sphere · Cone (B O: base, then height — a sharp tip; Tab or height,top size + Enter: a flat top) (B alone starts a box; type numbers + Enter for exact sizes)"],
       ["A · A C · A P", "Draw flat Rectangle · Circle · Polygon face (A alone starts a rectangle; then P to push/pull into a solid)"],
       ["T · A T", "Text: click where it starts (on the ground or a flat face), type it in the panel (Shift+Enter: a new line) with its font (built in: Noto Sans, Noto Serif, Noto Sans Thai — Regular / Bold; on Linux also any TrueType / OpenType font on the system; remembered; letters a font hasn't got, e.g. Thai or ♥, come from the built-in ones, Noto Sans Symbols / Symbols 2 too), height (a capital letter, mm), symbols (the ☺▾ button by the text: ♥ ☺ ★ ✿ ♪ ✓… — a click puts one in, its Recent row remembers the last 8; typed / pasted ones work in any font), alignment, letter spacing (extra mm between letters) and line spacing — click elsewhere to move it · Enter / Create adds a flat face per letter, as one group: P pushes them all into raised letters (or into a solid, then Subtract, for engraved ones); S scales a text evenly only (the ring: its letters keep their shape) · the pencil by a Text group in the Bodies panel edits its text (flat or pushed) — the panel as it was made, the text where it is now (moved, turned, scaled, mirrored); Done replaces its letters, pushed ones pushed as far again (not after Subtract / fillet)"],
-      ["K", `Sketch on the selected flat face (a curved face: on the flat plane touching it under the cursor — the sketch stays flat; or the ground) — with face objects / paths selected: edit them in the sketch, on their plane (however they were moved or rotated; Exit Sketch replaces them): the view turns square to it with a 3D view in the corner · Tab: exact values (first point X,Y · line length, angle · arc radius, angle · rectangle width, height · circle radius · selection ΔX, ΔY, scale %) · L line · A arc · Shift+C curve (Shift+A too; pulled towards each control point clicked, starting and ending on the first and last — click the start point to close; in Select, its control lines show and its blue points drag) · R rectangle · C circle · F fillet (click the corners where two straight lines meet — an outline: all its corners; again: unpick — then the radius in the panel's box, typed, or dragged with the yellow handle along the line, too big: the largest that fits; Done / Enter rounds them, then pick more) · click the start point to close (Enter or double-click: done — the lines stay open, a path) · typed length / w,h / radius + Enter (arc: its radius, then click where it ends) · Esc drops the outline being drawn · Ctrl+Z undo · Esc again (nothing being drawn) or a right click (keeps what is being drawn): Select — click / Shift+click outlines and paths, drag to move (or type dx,dy), G the move gizmo (red arrow X, green Y, yellow square free; Enter / click elsewhere: done, Esc: back), S scales about the centre — a gizmo: red square X, green Y, yellow ring both (X / Y unevenly: arcs / circles become freeform curves), ${this.viewport.stepTip("round steps")}, Tab: Scale / X / Y %, Enter applies (or type a % + Enter), J joins (outlines into one face, paths end to end), Del deletes · Exit Sketch keeps the closed outlines as flat faces (inside ones become holes) and open lines as paths · bottom-left icons: turn the view a quarter · a picture to trace (only shown while sketching, remembered for the same face): drag moves it, a % + Enter scales it, Match: click 2 points on it, then where they belong on the model · Del removes it`],
+      ["K", `Sketch on the selected flat face (a curved face: on the flat plane touching it under the cursor — the sketch stays flat; or the ground — in the Front / Right view, 1 / 3: the upright plane through the origin facing you) — with face objects / paths selected: edit them in the sketch, on their plane (however they were moved or rotated; Exit Sketch replaces them): the view turns square to it with a 3D view in the corner · Tab: exact values (first point X,Y · line length, angle · arc radius, angle · rectangle width, height · circle radius · selection ΔX, ΔY, scale %) · L line · A arc · Shift+C curve (Shift+A too; pulled towards each control point clicked, starting and ending on the first and last — click the start point to close; in Select, its control lines show and its blue points drag) · R rectangle · C circle · F fillet (click the corners where two straight lines meet — an outline: all its corners; again: unpick — then the radius in the panel's box, typed, or dragged with the yellow handle along the line, too big: the largest that fits; Done / Enter rounds them, then pick more) · click the start point to close (Enter or double-click: done — the lines stay open, a path) · typed length / w,h / radius + Enter (arc: its radius, then click where it ends) · Esc drops the outline being drawn · Ctrl+Z undo · Esc again (nothing being drawn) or a right click (keeps what is being drawn): Select — click / Shift+click outlines and paths, drag to move (or type dx,dy), G the move gizmo (red arrow X, green Y, yellow square free; Enter / click elsewhere: done, Esc: back), S scales about the centre — a gizmo: red square X, green Y, yellow ring both (X / Y unevenly: arcs / circles become freeform curves), ${this.viewport.stepTip("round steps")}, Tab: Scale / X / Y %, Enter applies (or type a % + Enter), J joins (outlines into one face, paths end to end), Del deletes · Exit Sketch keeps the closed outlines as flat faces (inside ones become holes) and open lines as paths · bottom-left icons: turn the view a quarter · a picture to trace (only shown while sketching, remembered for the same face): drag moves it, a % + Enter scales it, Match: click 2 points on it, then where they belong on the model · Del removes it`],
       ["Tab (while drawing)", "Property dialog: type exact size, then Create"],
       [". (Box / Rectangle)", "The first click is the centre instead of a corner — press again for a corner (remembered while YDDD runs); while typing a size it's the decimal point"],
       ["Enter (Move G / Rotate R)", "Done — finish the move and hide the gizmo"],
