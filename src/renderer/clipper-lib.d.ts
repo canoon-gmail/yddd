@@ -16,10 +16,12 @@ declare module "clipper-lib" {
       Orientation(path: Path): boolean;
       Area(path: Path): number;
       PointInPolygon(pt: IntPoint, path: Path): number;
+      SimplifyPolygons(paths: Path[], fill: number): Path[];
+      CleanPolygons(paths: Path[], distance: number): Path[];
     };
-    ClipType: { ctDifference: number; ctUnion: number };
+    ClipType: { ctDifference: number; ctUnion: number; ctIntersection: number };
     PolyType: { ptSubject: number; ptClip: number };
-    PolyFillType: { pftNonZero: number; pftPositive: number };
+    PolyFillType: { pftNonZero: number; pftPositive: number; pftEvenOdd: number };
     JoinType: { jtRound: number; jtMiter: number };
     EndType: { etClosedPolygon: number };
   };

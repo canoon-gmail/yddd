@@ -4333,7 +4333,7 @@ function segDist(p: V3, a: V3, b: V3): number {
 }
 
 /** How far a point is from a face (0 inside it), or Infinity if that can't be worked out. */
-function distToFace(face: Face, p: V3): number {
+export function distToFace(face: Face, p: V3): number {
   const v = makeVertex(p);
   const d = new oc.BRepExtrema_DistShapeShape(v.wrapped, face.wrapped);
   try {
