@@ -366,6 +366,8 @@ export class App implements ToolHost {
     /** How long the last preview took (ms); slow previews are only redone once the drag pauses. */
     previewMs?: number;
     dragTimer?: number;
+    /** Apply failed and another way is offered: a button under the error (Shell's exact way → as a mesh). */
+    offer?: { label: string; run: () => Promise<{ select: number[] } | null> };
     /** Its background job (computeAsync) under way, for the values `key`; `wanted`: the values changed meanwhile. */
     job?: { key: string; done: Promise<void>; started: number };
     wanted?: boolean;
@@ -2416,7 +2418,34 @@ export class App implements ToolHost {
     } catch (e) {
       if (e instanceof JobCancelled) return void (this.op === op && this.toast("Stopped — nothing changed"));
       const err = this.opPanel.querySelector(".op-error");
-      if (err && this.op === op) err.textContent = errorMessage(e);
+      if (err && this.op === op) {
+        err.textContent = errorMessage(e);
+        const offer = op.offer;
+        if (offer) {
+          // (another way offered: its button under the error — the panel's values kept)
+          const b = document.createElement("button");
+          b.className = "btn primary op-offer";
+          b.textContent = offer.label;
+          b.addEventListener("click", async () => {
+            if (this.op !== op) return;
+            let made: { select: number[] } | null;
+            try {
+              made = await this.whileBusy(`${offer.label}…`, offer.run);
+            } catch (e2) {
+              if (e2 instanceof JobCancelled) return void this.toast("Stopped — nothing changed");
+              err.textContent = errorMessage(e2);
+              return void this.toast(errorMessage(e2), "error");
+            }
+            if (!made) return void this.toast(`${op.spec.label}: the model changed meanwhile — nothing changed`, "error");
+            op.spec.remember?.(this.opValues().values);
+            if (this.op === op) this.closeOpPanel();
+            this.setMode("body");
+            this.setSelection(made.select.map((id) => ({ kind: "body", body: id, id: 0 })));
+          });
+          err.appendChild(document.createElement("br"));
+          err.appendChild(b);
+        }
+      }
       this.toast(errorMessage(e), "error");
       return;
     }
@@ -3266,24 +3295,39 @@ export class App implements ToolHost {
       fields: [{ key: "t", label: "Thickness (mm)", value: this.defaults.shell, step: 0.5, min: 0 }],
       compute: ({ t }) => {
         if (t <= 0) throw new Error("thickness must be greater than 0");
-        const exact = () => shellSolid(this.solidOf(bodyId, name), ids, t);
+        // (can be made as a mesh — one flat opening, or a Tube's: then not the slow slab way last — its failing cost minutes
+        // before the offer came; see offerMesh)
+        const solid0 = this.solidOf(bodyId, name);
+        const meshable = (name === "Tube" || ids.size === 1) && solid0.faces.some((f) => ids.has(f.hashCode) && f.geomType === "PLANE");
+        const exact = () => shellSolid(this.solidOf(bodyId, name), ids, t, !meshable);
         // (not on screen: the exact one as the preview)
         if (!this.viewport.showGhostShell(bodyId, ids, t)) return this.replaceOutcome(new Map([[bodyId, exact()]]), name);
         const put = (s: Solid) => {
           this.doc.replaceShapes(new Map([[bodyId, s]]), name);
           return { select: [bodyId] };
         };
-        // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
-        // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
-        // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
-        const asMesh = (e: unknown) => {
-          const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
-          const b = this.doc.get(bodyId);
-          if (!mesh || !b) throw e;
-          const m = { ...this.doc.makeBody(mesh, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) };
-          this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), `${name} (mesh)`);
-          this.toast(`${name}: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)`);
-          return { select: [m.id] };
+        // The exact shell failed every way: offered as a mesh (see meshShell — open at the opening's plane, a Tube at both
+        // ends; one flat opening, or a Tube's two): the solid's place taken by the mesh — moved, rotated, scaled, exported
+        // like an imported STL, not edited. A button under the error: the user's choice, not done behind their back
+        const op = this.op;
+        const offerMesh = (e: unknown) => {
+          const b = this.doc.get(bodyId), shape = b && isBrep(b) ? (b.shape as Solid) : null;
+          const open = shape?.faces.find((f) => ids.has(f.hashCode) && f.geomType === "PLANE");
+          if (e instanceof JobCancelled || !b || !shape || !open || (name === "Shell" && ids.size !== 1) || this.op !== op || !op) throw e;
+          const before = b;
+          op.offer = {
+            label: `Make it as a mesh`,
+            run: async () => {
+              const res = await this.bgKernel.run({ op: "meshShell", brep: serializeShape(shape), origin: open.center.toTuple() as V3, normal: open.normalAt(open.center).toTuple() as V3, thickness: t, openBottom: name === "Tube" });
+              if (this.doc.get(bodyId) !== before || res.op !== "meshShell") return null;
+              const m = { ...this.doc.makeBody(new TriMesh(res.positions), "Mesh", "mesh"), name: before.name, ...(before.group ? { group: before.group } : {}), ...(before.look ? { look: before.look } : {}) };
+              this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), `${name} (mesh)`);
+              this.toast(`${name}: made as a mesh — move, rotate, scale, export; not editable as a solid`);
+              return { select: [m.id] };
+            },
+          };
+          // (the last way's own error — "Thicken: …" — not shown: it isn't what the user asked for)
+          throw new Error(`${name}: no exact ${name.toLowerCase()} for this solid at ${t} mm — it can be made as a mesh: the walls ${t} mm everywhere, the inside in 0.2 mm steps; moved, scaled and exported, no longer edited as a solid`);
         };
         return {
           ghost: new Map(),
@@ -3292,7 +3336,7 @@ export class App implements ToolHost {
             try {
               return put(exact());
             } catch (e) {
-              return asMesh(e);
+              return offerMesh(e);
             }
           },
           commitAsync: async () => {
@@ -3300,9 +3344,9 @@ export class App implements ToolHost {
             const { places, prints } = this.placesFor(shape.faces, ids);
             let res;
             try {
-              res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t });
+              res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t, slabs: !meshable });
             } catch (e) {
-              return this.doc.get(bodyId) === before ? asMesh(e) : null;
+              return this.doc.get(bodyId) === before ? offerMesh(e) : null;
             }
             if (this.timing && res.op === "shell") console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
             return this.doc.get(bodyId) === before ? put(solidFrom(res)) : null;
@@ -8190,8 +8234,6 @@ export class App implements ToolHost {
 
   /** YDDD_TIMING=1 (development): each Apply's steps timed, shown in a toast — see applyOpWhenReady. */
   private readonly timing = new URLSearchParams(location.search).get("timing") === "1";
-  /** YDDD_MESH_FALLBACK=1: a failed exact Shell made as a mesh — the draft (see opShell); off by default for now. */
-  private readonly meshFallback = new URLSearchParams(location.search).get("meshFallback") === "1";
   /** The time the last model change took to show (onDocChange: the view's meshes, panels, dimensions), ms. */
   private docChangeMs = 0;
 

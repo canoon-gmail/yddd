@@ -41,9 +41,10 @@ export interface MeshShellInfo {
 
 /**
  * `open`: the opening's plane — a point on it and its normal pointing out of the solid; the solid lies on its inner side.
- * `layer`: the slices' spacing (mm; default by the thickness, 0.1–0.2).
+ * `layer`: the slices' spacing (mm; default 0.2). `openBottom`: open at the far end too (Tube — its far end flat, the other
+ * way: the inside runs out through it).
  */
-export async function meshShell(shape: Solid, open: { origin: V3; normal: V3 }, thickness: number, layer?: number): Promise<{ mesh: TriMesh; info: MeshShellInfo }> {
+export async function meshShell(shape: Solid, open: { origin: V3; normal: V3 }, thickness: number, layer?: number, openBottom = false): Promise<{ mesh: TriMesh; info: MeshShellInfo }> {
   const M = await loadManifold();
   const t0 = performance.now();
   const n = unit(open.normal), o = open.origin;
@@ -93,6 +94,7 @@ export async function meshShell(shape: Solid, open: { origin: V3; normal: V3 }, 
       for (const s of j ? [-1, 1] : [1]) {
         const at = k + s * j;
         if (at >= L) continue; // (above the opening: open)
+        if (at < 0 && openBottom) continue; // (below a Tube's far end: open too)
         const p = at < 0 ? [] : shrink(at, j); // (below the bottom: nothing — the floor)
         cur = cur === null ? p : intersect(cur, p);
         if (!cur.length) break;
@@ -130,7 +132,7 @@ export async function meshShell(shape: Solid, open: { origin: V3; normal: V3 }, 
     let e = k;
     while (e + 1 < L && same(inside[k], inside[e + 1])) e++;
     if (inside[k].length) {
-      const z0 = zmin + k * h, z1 = e === L - 1 ? 1 : zmin + (e + 1) * h;
+      const z0 = k === 0 && openBottom ? zmin - 1 : zmin + k * h, z1 = e === L - 1 ? 1 : zmin + (e + 1) * h;
       const cs = new M.CrossSection(inside[k].map((path) => path.map((q) => [q.X / S, q.Y / S] as [number, number])), "Positive");
       slabs.push(cs.extrude(z1 - z0).translate([0, 0, z0]));
       cs.delete();

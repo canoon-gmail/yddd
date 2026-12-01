@@ -4492,7 +4492,11 @@ export function guideSpans(shape: Solid, a: V3, b: V3): [V3, V3, V3][] {
 export let shellSteps: string[] = [];
 
 /** Hollow the solid inward, removing the given (open) faces, walls of `thickness`. */
-export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number): Solid {
+/**
+ * `slabs`: last of all the slab way — slow, and when it fails minutes lost (~/test.yddd's bottle at 4 mm: 211 s, then
+ * refused); left out where the shell can be made as a mesh instead (see meshShell: offered when this fails).
+ */
+export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number, slabs = true): Solid {
   // OpenCascade's shell offsets every wall surface. It fails on some walls (e.g. a stretched cylinder's
   // B-splines) — and on others (a cylinder cut by a plane) it "succeeds" giving the solid back
   // unchanged. A straight extrusion can be hollowed without it; otherwise its intersection mode, slower
@@ -4546,7 +4550,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
       if (r2) return r2;
     }
   }
-  const r3 = run(shape, faceIds, true);
+  const r3 = slabs ? run(shape, faceIds, true) : null;
   if (r3) return r3;
   // (OpenCascade's own exception — "NCollection_DataMap::Find" on a ruled loft joined to a cone — says nothing useful)
   throw first instanceof Error ? first : new Error("Shell: the geometry kernel could not hollow this solid — try a smaller thickness; for a print, the slicer's 0% infill gives the same hollow walls");

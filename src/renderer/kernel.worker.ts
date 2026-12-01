@@ -58,6 +58,7 @@ import {
   type Tessellation,
 } from "./kernel";
 import { write3mf } from "./threemf";
+import { meshShell } from "./meshShell";
 
 /** A shape for a job: a B-rep as BREP text, or a triangle mesh (an imported STL) as its corners. */
 export type JobShape = { brep: string } | { mesh: Float32Array };
@@ -65,7 +66,7 @@ export type JobShape = { brep: string } | { mesh: Float32Array };
 export type KernelJob =
   // (faces / edges by place in the shape's lists, with their descriptions — `prints` / `print` — to check the place: see placeOf)
   | { op: "round"; kind: "fillet" | "chamfer"; brep: string; /** by place in `shape.edges` (null: every real edge) */ edges: number[] | null; prints?: ShapePrint[]; size: number }
-  | { op: "shell"; brep: string; /** open faces, by place in `shape.faces` */ faces: number[]; prints?: ShapePrint[]; thickness: number }
+  | { op: "shell"; brep: string; /** open faces, by place in `shape.faces` */ faces: number[]; prints?: ShapePrint[]; thickness: number; /** the slow slab way last (see shellSolid) */ slabs?: boolean }
   /** Offset of several flat faces on one plane (see offsetFaces): the faces as BREP text. */
   | { op: "offsetFaces"; faces: string[]; distance: number; round: boolean; fill: boolean; ring: boolean; join: boolean }
   /** Offset of selected edges (see offsetEdges): by place in `shape.edges`, on the face at place `face` in `shape.faces`. */
@@ -96,6 +97,8 @@ export type KernelJob =
    * a font file's bytes, sent the first time that font is used here (it's kept loaded).
    */
   | { op: "text"; text: string; o: TextOptions; frame?: Frame; anchor?: V3; wrap?: { brep: string; face: number; print?: ShapePrint; at: V3 }; fontData?: Uint8Array }
+  /** Shell as a mesh (see meshShell): open at the plane through `origin` facing `normal`; `openBottom`: a Tube. */
+  | { op: "meshShell"; brep: string; origin: V3; normal: V3; thickness: number; openBottom: boolean }
   /** Tests: keep it busy this long (a stand-in for OpenCascade stuck on a job — see kernelWorker.ts's watchdog). */
   | { op: "spin"; ms: number }
   /** A shape's display mesh (faces / edges by place: see meshByPlace) — a heavy one read from a file, meshed here so the window stays live. */
@@ -125,7 +128,8 @@ export type KernelJobResult =
   | { op: "file"; data: Uint8Array }
   | { op: "importStep"; solids: JobSolid[] }
   | ({ op: "gridfinity" } & JobSolid)
-  | { op: "nutbolt"; solids: JobSolid[] };
+  | { op: "nutbolt"; solids: JobSolid[] }
+  | { op: "meshShell"; positions: Float32Array };
 
 const ready = initKernel();
 ready.then(
@@ -139,7 +143,7 @@ self.onmessage = async (e: MessageEvent<{ id: number; job: KernelJob }>) => {
     await ready;
     const result = await run(job);
     // (file bytes are handed over, not copied)
-    postMessage({ id, result }, { transfer: result.op === "file" ? [result.data.buffer as ArrayBuffer] : [] });
+    postMessage({ id, result }, { transfer: result.op === "file" ? [result.data.buffer as ArrayBuffer] : result.op === "meshShell" ? [result.positions.buffer as ArrayBuffer] : [] });
   } catch (err) {
     postMessage({ id, error: errorMessage(err) });
   }
@@ -156,9 +160,13 @@ async function run(job: KernelJob): Promise<KernelJobResult> {
       const r = roundSome(job.kind, shape, job.edges ? new Set(job.edges.map((i, k) => placeOf(shape.edges, i, job.prints?.[k], "edge").hashCode)) : null, job.size);
       return { op: "round", ...made(r.shape), skipped: r.skipped.map((h) => all.indexOf(h)), asked: r.asked, largest: r.largest };
     }
+    case "meshShell": {
+      const r = await meshShell(solidOf(job.brep), { origin: job.origin, normal: job.normal }, job.thickness, undefined, job.openBottom);
+      return { op: "meshShell", positions: r.mesh.positions };
+    }
     case "shell": {
       const shape = solidOf(job.brep);
-      const r = shellSolid(shape, new Set(job.faces.map((i, k) => placeOf(shape.faces, i, job.prints?.[k], "face").hashCode)), job.thickness);
+      const r = shellSolid(shape, new Set(job.faces.map((i, k) => placeOf(shape.faces, i, job.prints?.[k], "face").hashCode)), job.thickness, job.slabs ?? true);
       return { op: "shell", ...made(r), steps: shellSteps };
     }
     case "offsetEdges": {
