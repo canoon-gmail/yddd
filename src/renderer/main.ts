@@ -323,7 +323,7 @@ const STL_QUALITY_KEY = "yddd.stlQuality";
 
 
 /** A body as saved in a .yddd file (see App.savedBody). */
-type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"] };
+type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[] };
 
 /** What Ctrl+C leaves for every YDDD window (see App.copySelection). */
 type CopiedObjects = { format: "yddd-copy"; version: number; from: string; bodies: SavedBody[]; looks?: GroupLooks; images?: Record<string, string> };
@@ -1856,7 +1856,8 @@ export class App implements ToolHost {
   /**
    * Box selection: left to right — a window (blue, solid): what's wholly inside; right to left — a crossing (green,
    * dashed): what it touches. Shown once the drag is 5 px long (shorter: a click). Solid mode: solids and paths; Edge
-   * mode: only paths, each with all its lines (as a click on one of them); Face mode: faces (those facing away too).
+   * mode: edges (behind others too) — a path's, all its lines (as a click on one of them); Face mode: faces (those facing
+   * away too).
    */
   private dragBox(e: PointerEvent): void {
     const b = this.boxFrom!;
@@ -1874,7 +1875,7 @@ export class App implements ToolHost {
       left: `${Math.min(b.x, e.clientX) - r.left}px`, top: `${Math.min(b.y, e.clientY) - r.top}px`,
       width: `${Math.abs(e.clientX - b.x)}px`, height: `${Math.abs(e.clientY - b.y)}px`,
     });
-    const what = this.mode === "edge" ? "paths " : this.mode === "face" ? "faces " : "";
+    const what = this.mode === "edge" ? "edges " : this.mode === "face" ? "faces " : "";
     this.hint(crossing ? `Box select (right to left): ${what}what it touches · Ctrl: add to the selection` : `Box select (left to right): ${what}what's wholly inside · Ctrl: add to the selection`);
   }
 
@@ -1895,9 +1896,10 @@ export class App implements ToolHost {
     const ids = this.viewport.bodiesInRect(...rect, e.clientX < b.x);
     let items: SelItem[];
     if (this.mode === "edge") {
+      // (paths whole, each with all its lines; solids' and flat faces' edges one by one)
       const paths = ids.map((id) => this.doc.get(id)).filter((x): x is PathBody => x?.kind === "path");
-      items = paths.flatMap((p) => p.shape.edges.map((x): SelItem => ({ kind: "edge", body: p.id, id: x.hashCode })));
-      this.setSelection(b.add ? [...this.selection.filter((s) => !paths.some((p) => p.id === s.body)), ...items] : items);
+      items = [...paths.flatMap((p) => p.shape.edges.map((x): SelItem => ({ kind: "edge", body: p.id, id: x.hashCode }))), ...this.viewport.edgesInRect(...rect, e.clientX < b.x)];
+      this.setSelection(b.add ? [...this.selection.filter((s) => !paths.some((p) => p.id === s.body) && !items.some((it) => sameItem(s, it))), ...items] : items);
     } else {
       items = ids.map((id) => ({ kind: "body", body: id, id: 0 }));
       this.setSelection(b.add ? [...this.selection, ...items.filter((it) => !this.selection.some((s) => s.body === it.body && s.kind === "body"))] : items);
@@ -8435,8 +8437,14 @@ export class App implements ToolHost {
     this.toast(`${name}: ${ids.size} objects — double-click its name in the Bodies panel to rename`);
   }
 
-  /** Ctrl+H: the selected objects are hidden (as the Bodies panel's eye; not an undo step). */
+  /**
+   * Ctrl+H: the selected objects are hidden (as the Bodies panel's eye; not an undo step). Edges of solids selected: made
+   * soft — drawn in the solid's colour a little lighter, not dark (a seam, a sliver's lines) —, or, all soft already,
+   * drawn dark again (one undo step; kept while the solid keeps its edges, see withShape).
+   */
   private hideSelected(): void {
+    const edges = this.selection.filter((s) => s.kind === "edge" && this.doc.get(s.body)?.kind === "solid");
+    if (edges.length) return this.softenEdges(edges);
     const ids = this.selectedBodyIds();
     if (!ids.length) return this.toast("Hide: select the objects to hide — the Bodies panel's eye shows them again", "error");
     this.endInteractions();
@@ -8445,6 +8453,25 @@ export class App implements ToolHost {
     this.setSelection([]);
     this.renderOutliner();
     this.toast(ids.length > 1 ? `${ids.length} objects hidden — the eye in the Bodies panel shows them again` : `${this.doc.get(ids[0])?.name ?? "Object"} hidden — its eye in the Bodies panel shows it again`);
+  }
+
+  private softenEdges(edges: SelItem[]): void {
+    const per = new Map<number, number[]>();
+    for (const e of edges) {
+      const b = this.doc.get(e.body)!, i = (b.shape as Shape).edges.findIndex((x) => x.hashCode === e.id);
+      if (i >= 0) per.set(b.id, [...(per.get(b.id) ?? []), i]);
+    }
+    const allSoft = [...per].every(([id, is]) => is.every((i) => this.doc.get(id)!.soft?.includes(i)));
+    this.doc.commit(this.doc.bodies.map((b) => {
+      const is = per.get(b.id);
+      if (!is) return b;
+      const next = allSoft ? (b.soft ?? []).filter((i) => !is.includes(i)) : [...new Set([...(b.soft ?? []), ...is])].sort((x, y) => x - y);
+      const { soft: _s, ...rest } = b;
+      return (next.length ? { ...rest, soft: next } : rest) as Body;
+    }), allSoft ? "Edges drawn dark" : "Soft edges");
+    this.setSelection([]);
+    const n = edges.length;
+    this.toast(allSoft ? `${n} edge${n > 1 ? "s" : ""} drawn dark again` : `${n} edge${n > 1 ? "s" : ""} made soft — drawn in the solid's colour · select them and Ctrl+H again: dark`);
   }
 
   /** Ctrl+Shift+G: the groups of the selected objects are taken apart (the objects stay). */
@@ -9440,7 +9467,7 @@ export class App implements ToolHost {
       ["Shift+D / Ctrl+D (or Ctrl+C, Ctrl+V)", "Duplicate solids, copy selected faces (then move), on a closed loop of edges (a circle, or edges round a face): copy it as a flat face (then move, P), on other edges (one, or several end to end): copy them as a path (then move; S W sweeps along it)"],
       ["M", "Mirror the selected objects: click a ±X / ±Y / ±Z mark — a mirrored copy beyond that side of them, touching it (a whole group's copies: a new group) · Join: a solid and its copy become one where they touch (a half dome on its flat side, −Z: a ball) · to flip instead: delete the original"],
       ["Del / X", "Delete selected objects — with hole rims selected (Edge mode, one edge of each; any shape): fill the holes; round pins' rims: take off the pins"],
-      ["Ctrl+H", "Hide the selected objects (the Bodies panel's eye shows them again)"],
+      ["Ctrl+H", "Hide the selected objects (the Bodies panel's eye shows them again) · selected edges: soft (in the solid's colour), again: dark"],
       ["Ctrl+Z · Ctrl+R (or Ctrl+Shift+Z)", "Undo · Redo"],
       ["Home · .", "Fit all · Fit selection"],
       ["5 · 7 · Num 1 · Num 3", "Iso · Top · Front · Right view"],
@@ -9525,6 +9552,7 @@ export class App implements ToolHost {
       ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}),
       // (path ids: only read back with the history, where ids are kept)
       ...(b.fit ? { fit: b.fit } : {}),
+      ...(b.soft ? { soft: b.soft } : {}),
     };
   }
 
@@ -9548,7 +9576,7 @@ export class App implements ToolHost {
     // History: body / shape references — negative: the model's own bodies[-r - 1]; else the history's lists.
     const bodyRef = new Map<Body, number>(cur.map((b, i) => [b, -(i + 1)]));
     const shapeRef = new Map<object, number>(cur.map((b, i) => [b.shape, -(i + 1)]));
-    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; s: number }[] = [];
+    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; s: number }[] = [];
     const shapes: string[] = [];
     let size = 0;
     const refBody = (b: Body): number => {
@@ -9562,7 +9590,7 @@ export class App implements ToolHost {
         shapeRef.set(b.shape, sr);
       }
       r = pool.length;
-      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), s: sr });
+      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), ...(b.soft ? { soft: b.soft } : {}), s: sr });
       bodyRef.set(b, r);
       return r;
     };
@@ -9634,7 +9662,7 @@ export class App implements ToolHost {
   private loadModel(text: string, filePath: string | null): void {
     const json = JSON.parse(text) as {
       format: string;
-      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"] }[];
+      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[] }[];
       looks?: GroupLooks;
       images?: Record<string, string>;
       guides?: Guide[];
@@ -9647,9 +9675,9 @@ export class App implements ToolHost {
     this.justLoaded = true; // (cleared by the change it makes — see onDocChange)
     const geom = (kind: string | undefined, text: string): BodyGeom => this.geomOf(kind, text);
     loadImages(json.images);
-    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord } => {
+    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[] } => {
       const group = typeof b.group === "string" && b.group ? { group: b.group } : {};
-      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}) };
+      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.soft ? { soft: b.soft } : {}) };
     });
     const looks = json.looks ?? {};
     this.endInteractions();
@@ -9668,7 +9696,7 @@ export class App implements ToolHost {
             const p = h.bodies[r];
             let shape = p.s < 0 ? current[-p.s - 1].shape : shapeOf.get(p.s);
             if (!shape) shapeOf.set(p.s, (shape = geom(p.kind, h.shapes[p.s]).shape));
-            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}) } as Body;
+            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}), ...(p.soft ? { soft: p.soft } : {}) } as Body;
             made.set(r, b);
           }
           return b;

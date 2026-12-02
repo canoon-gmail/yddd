@@ -97,6 +97,8 @@ interface BodyBase {
   readonly picture?: PictureRecord;
   /** Made by Macro → Gear (flat, or pushed into a solid): its numbers — a mating gear is made from them. */
   readonly gear?: GearRecord;
+  /** Soft edges (Ctrl+H on edges): by place in its shape's edges — drawn in its own colour a little lighter, not dark. */
+  readonly soft?: readonly number[];
   /** A circle sized by Fit to paths: the two paths (ids) it touches — changing one sizes it again (see Doc.followFits). */
   readonly fit?: { readonly paths: readonly [number, number] };
 }
@@ -389,7 +391,7 @@ export class Doc {
    * Start over with the given bodies (used by New / Open). Clears history. A dimension's `body` here
    * is an index into `bodies` (as saved in a file), turned into that body's new id.
    */
-  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
+  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[] })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
     this.guideList = guides;
     this.counters.clear();
     this.nextId = 1;
@@ -456,5 +458,10 @@ function liveLooks(looks: GroupLooks, bodies: Snapshot): GroupLooks {
 /** `b` with new geometry (same id / name). A face body may become a solid (push/pull); a mesh stays a mesh. */
 export function withShape(b: Body, shape: Geom): Body {
   if ((b.kind === "mesh") !== isMesh(shape)) throw new Error(`${b.name}: a mesh and a solid cannot replace each other`);
+  // (its soft edges, by place: kept while the shape keeps its edges — moved, turned, scaled —, else dropped)
+  if (b.soft && (isMesh(shape) || isMesh(b.shape) || (shape as Shape).edges.length !== (b.shape as Shape).edges.length)) {
+    const { soft: _s, ...rest } = b;
+    return { ...rest, shape } as Body;
+  }
   return { ...b, shape } as Body;
 }

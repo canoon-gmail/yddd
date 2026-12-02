@@ -43,7 +43,7 @@ export const COMMANDS: Command[] = [
     ["edit.selectAll", "Select all"],
     ["edit.group", "Group"],
     ["edit.ungroup", "Ungroup"],
-    ["edit.hide", "Hide the selected objects"],
+    ["edit.hide", "Hide the selected objects (selected edges: soft / dark)"],
     ["edit.clearGuides", "Clear all guides"],
   ]),
   ...grp("Select", [

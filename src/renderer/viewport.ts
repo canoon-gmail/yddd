@@ -71,6 +71,9 @@ interface BodyView {
   /** Edges that coil (a thread's helixes, see coiled): not picked in Edge mode — nothing works on them yet. */
   coils: Set<number>;
   edgePos: Float32Array;
+  /** The edges drawn dark: edgePos without the soft ones (Body.soft) — those in softPos, drawn in its colour lighter. */
+  drawPos: Float32Array;
+  softPos: Float32Array | null;
   proj: Float32Array | null;
   projStamp: number;
   /** [firstVertex, endVertex) per face group, used to recolour faces inside a batch. */
@@ -509,7 +512,7 @@ export class Viewport {
     this.renderer.setSize(this.width, this.height);
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
-    for (const m of [this.mats.edge, this.mats.regionEdge, this.mats.pathEdge, this.mats.axisFront, this.mats.axisSide, this.mats.edgeHover, this.mats.edgeSelected, this.mats.outlineHover, this.mats.outlineSelected, this.mats.snapMarker, ...this.glowMats.values()]) m.resolution.set(this.width, this.height);
+    for (const m of [this.mats.edge, this.mats.regionEdge, this.mats.pathEdge, this.mats.axisFront, this.mats.axisSide, this.mats.edgeHover, this.mats.edgeSelected, this.mats.outlineHover, this.mats.outlineSelected, this.mats.snapMarker, ...this.glowMats.values(), ...this.softMats.values()]) m.resolution.set(this.width, this.height);
     this.stamp++;
     this.render();
   }
@@ -798,6 +801,35 @@ export class Viewport {
     return ms;
   }
 
+  /** A body's edge lines split: the soft ones (Body.soft, by place in its shape's edges) apart from the rest. */
+  private softSplit(body: Body, edgePos: Float32Array, groups: readonly { start: number; count: number; edgeId: number }[]): { drawPos: Float32Array; softPos: Float32Array | null } {
+    if (!body.soft?.length || body.kind !== "solid") return { drawPos: edgePos, softPos: null };
+    const all = (body.shape as Shape).edges;
+    const ids = new Set(body.soft.filter((i) => i >= 0 && i < all.length).map((i) => all[i].hashCode));
+    if (!ids.size) return { drawPos: edgePos, softPos: null };
+    const draw: number[] = [], soft: number[] = [];
+    for (const g of groups) {
+      const to = ids.has(g.edgeId) ? soft : draw;
+      for (let k = g.start * 3; k < (g.start + g.count) * 3; k++) to.push(edgePos[k]);
+    }
+    return { drawPos: Float32Array.from(draw), softPos: soft.length >= 6 ? Float32Array.from(soft) : null };
+  }
+
+  /**
+   * Soft edges' line material: the body's colour as it looks shaded, a little lighter (one per colour) — lines aren't
+   * shaded, so its own colour (#9aa5b1 for a solid) stood out nearly white against the surface.
+   */
+  private softEdgeMat(color: number): LineMaterial {
+    let m = this.softMats.get(color);
+    if (!m) {
+      m = new LineMaterial({ color: new THREE.Color(color).multiplyScalar(0.72).getHex(), linewidth: 1 });
+      m.resolution.copy(this.mats.edge.resolution);
+      this.softMats.set(color, m);
+    }
+    return m;
+  }
+  private softMats = new Map<number, LineMaterial>();
+
   private buildView(body: Body, preview = false, given?: Tessellation): BodyView {
     const t0 = performance.now();
     const { faces, edges } = given ?? (body.kind === "mesh" ? meshTessellation(body.shape) : tessellate(body.shape, preview));
@@ -838,12 +870,20 @@ export class Viewport {
     const mesh = new THREE.Mesh(geom, uv && body.picture ? this.pictureMats(body.picture.img, this.opacityOf(body.id)) : this.viewMats(body));
 
     const edgePos = Float32Array.from(edges.lines);
+    const { drawPos, softPos } = this.softSplit(body, edgePos, edges.edgeGroups);
     let lines: LineSegments2 | null = null;
-    if (edgePos.length >= 6) {
+    if (drawPos.length >= 6) {
       const eg = new LineSegmentsGeometry();
-      eg.setPositions(edgePos);
+      eg.setPositions(drawPos);
       lines = new LineSegments2(eg, body.kind === "path" ? this.mats.pathEdge : body.kind === "face" ? this.mats.regionEdge : this.mats.edge);
       lines.raycast = () => {};
+    }
+    let soft: LineSegments2 | null = null;
+    if (softPos) {
+      const sg = new LineSegmentsGeometry();
+      sg.setPositions(softPos);
+      soft = new LineSegments2(sg, this.softEdgeMat(this.baseColor(body)));
+      soft.raycast = () => {};
     }
     const edgeIds: number[] = [];
     const edgeStarts: number[] = [];
@@ -861,9 +901,10 @@ export class Viewport {
     const group = new THREE.Group();
     group.add(mesh);
     if (lines) group.add(lines);
+    if (soft) group.add(soft);
     group.visible = !this.hidden.has(body.id);
     return {
-      body, group, mesh, edges: lines, faceIds, faceStarts, faceIndex, faceAreas, edgeIds, edgeStarts, edgeCounts, edgeIndex, coils, edgePos,
+      body, group, mesh, edges: lines, faceIds, faceStarts, faceIndex, faceAreas, edgeIds, edgeStarts, edgeCounts, edgeIndex, coils, edgePos, drawPos, softPos,
       proj: null, projStamp: -1, faceV, vertexCount: P.length / 3, chunk: null, slot: null,
     };
   }
@@ -1158,17 +1199,33 @@ export class Viewport {
     for (const kind of ["solid", "face", "path"] as const) {
       const list = members.filter((v) => (v.body.kind === "path" || v.body.kind === "face" ? v.body.kind : "solid") === kind);
       let ne = 0;
-      for (const v of list) ne += v.edgePos.length;
+      for (const v of list) ne += v.drawPos.length;
       if (ne < 6) continue;
       const ep = new Float32Array(ne);
       let o = 0;
       for (const v of list) {
-        ep.set(v.edgePos, o);
-        o += v.edgePos.length;
+        ep.set(v.drawPos, o);
+        o += v.drawPos.length;
       }
       const eg = new LineSegmentsGeometry();
       eg.setPositions(ep);
       const lines = new LineSegments2(eg, kind === "path" ? this.mats.pathEdge : kind === "face" ? this.mats.regionEdge : this.mats.edge);
+      lines.raycast = () => {};
+      c.root.add(lines);
+    }
+    // Soft edges: a batch per body colour
+    const byColor = new Map<number, Float32Array[]>();
+    for (const v of members) if (v.softPos) byColor.set(this.baseColor(v.body), [...(byColor.get(this.baseColor(v.body)) ?? []), v.softPos]);
+    for (const [color, parts] of byColor) {
+      const ep = new Float32Array(parts.reduce((a, x) => a + x.length, 0));
+      let o = 0;
+      for (const x of parts) {
+        ep.set(x, o);
+        o += x.length;
+      }
+      const eg = new LineSegmentsGeometry();
+      eg.setPositions(ep);
+      const lines = new LineSegments2(eg, this.softEdgeMat(color));
       lines.raycast = () => {};
       c.root.add(lines);
     }
@@ -1198,6 +1255,8 @@ export class Viewport {
       this.markDirty(id);
       // (a picture: its image, just its opacity — no colour)
       v.mesh.material = this.isPicture(v) && v.body.picture ? this.pictureMats(v.body.picture.img, this.opacityOf(id)) : this.viewMats(v.body);
+      // (its soft edges: in the new colour, lighter)
+      for (const o of v.group.children) if (o !== v.mesh && o !== v.edges && o instanceof LineSegments2) o.material = this.softEdgeMat(this.baseColor(v.body));
     }
     if (changed) this.requestRender();
   }
@@ -1471,6 +1530,44 @@ export class Viewport {
           }
         }
         if (hit) out.push({ kind: "face", body: v.body.id, id: v.faceIds[f] });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Box selection in Edge mode: the edges of shown, unlocked solids and flat faces (paths: see bodiesInRect) whose line on
+   * screen is wholly inside the rectangle (canvas px) — or, with `crossing`, touches it. Edges behind others count too; a
+   * thread's helixes are left out (as a click leaves them, see coiled), so is an edge partly behind the camera.
+   */
+  edgesInRect(x0: number, y0: number, x1: number, y1: number, crossing: boolean): SelItem[] {
+    const out: SelItem[] = [];
+    for (const v of this.views.values()) {
+      if (!v.group.visible || this.locked.has(v.body.id) || v.body.kind === "path" || !v.edgeIds.length) continue;
+      const r = this.screenRect(v);
+      if (r === "behind" || (r && (r[2] < x0 || r[0] > x1 || r[3] < y0 || r[1] > y1))) continue;
+      const proj = this.projected(v);
+      for (let e = 0; e < v.edgeIds.length; e++) {
+        if (v.coils.has(v.edgeIds[e])) continue;
+        const start = v.edgeStarts[e], end = start + v.edgeCounts[e];
+        let hit = !crossing;
+        for (let k = start; k < end; k++) {
+          const x = proj[k * 3], y = proj[k * 3 + 1], z = proj[k * 3 + 2];
+          if (z < -1 || z > 1) {
+            hit = false;
+            break;
+          }
+          if (!crossing) {
+            if (x < x0 || x > x1 || y < y0 || y > y1) {
+              hit = false;
+              break;
+            }
+          } else if (k + 1 < end && (k - start) % 2 === 0 && segTouchesRect(x, y, proj[k * 3 + 3], proj[k * 3 + 4], x0, y0, x1, y1)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) out.push({ kind: "edge", body: v.body.id, id: v.edgeIds[e] });
       }
     }
     return out;
@@ -4110,4 +4207,14 @@ function triTouchesRect(ax: number, ay: number, bx: number, by: number, cx: numb
     if (o >= 0 ? Math.max(d0, d1, d2, d3) < e : Math.min(d0, d1, d2, d3) > e) return false;
   }
   return true;
+}
+
+/** A screen segment touches the rectangle [x0, x1] × [y0, y1] (an end inside, or it crosses one of its sides). */
+function segTouchesRect(ax: number, ay: number, bx: number, by: number, x0: number, y0: number, x1: number, y1: number): boolean {
+  if (Math.max(ax, bx) < x0 || Math.min(ax, bx) > x1 || Math.max(ay, by) < y0 || Math.min(ay, by) > y1) return false;
+  if ((ax >= x0 && ax <= x1 && ay >= y0 && ay <= y1) || (bx >= x0 && bx <= x1 && by >= y0 && by <= y1)) return true;
+  // (the rectangle's corners on both sides of the segment's line: it crosses; the boxes overlap — checked above)
+  const side = (x: number, y: number) => (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+  const s = [side(x0, y0), side(x1, y0), side(x1, y1), side(x0, y1)];
+  return Math.min(...s) <= 0 && Math.max(...s) >= 0;
 }
