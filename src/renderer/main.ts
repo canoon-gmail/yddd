@@ -45,6 +45,7 @@ import {
   pushPull,
   pushPullMany,
   shellSolid,
+  shellSharpEdges,
   shellWallReport,
   sectionShell,
   shellSteps,
@@ -187,7 +188,7 @@ import {
   isBeltFace,
   tubeOtherEnd,
   beltFace,
-  thickenFace,
+  thickenFaces,
   hullSpheres,
   sphereOf,
   type ShapePrint,
@@ -1554,9 +1555,9 @@ export class App implements ToolHost {
       }
       if (this.viewport.gizmoHot || this.op) return;
       this.downAt = { x: e.clientX, y: e.clientY };
-      // (a drag from here: a selection box — in Solid mode, or Edge mode for paths; not a view-moving drag such as Shift + drag)
+      // (a drag from here: a selection box — in Solid mode, Edge mode for paths, Face mode for faces; not a view-moving drag such as Shift + drag)
       const g = dragGesture(e);
-      this.boxFrom = (this.mode === "body" || this.mode === "edge") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
+      this.boxFrom = (this.mode === "body" || this.mode === "edge" || this.mode === "face") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
     });
     // (let go anywhere — off the view too: the box selects)
     window.addEventListener("pointerup", (e) => {
@@ -1855,7 +1856,7 @@ export class App implements ToolHost {
   /**
    * Box selection: left to right — a window (blue, solid): what's wholly inside; right to left — a crossing (green,
    * dashed): what it touches. Shown once the drag is 5 px long (shorter: a click). Solid mode: solids and paths; Edge
-   * mode: only paths, each with all its lines (as a click on one of them).
+   * mode: only paths, each with all its lines (as a click on one of them); Face mode: faces (those facing away too).
    */
   private dragBox(e: PointerEvent): void {
     const b = this.boxFrom!;
@@ -1873,7 +1874,7 @@ export class App implements ToolHost {
       left: `${Math.min(b.x, e.clientX) - r.left}px`, top: `${Math.min(b.y, e.clientY) - r.top}px`,
       width: `${Math.abs(e.clientX - b.x)}px`, height: `${Math.abs(e.clientY - b.y)}px`,
     });
-    const what = this.mode === "edge" ? "paths " : "";
+    const what = this.mode === "edge" ? "paths " : this.mode === "face" ? "faces " : "";
     this.hint(crossing ? `Box select (right to left): ${what}what it touches · Ctrl: add to the selection` : `Box select (left to right): ${what}what's wholly inside · Ctrl: add to the selection`);
   }
 
@@ -1884,7 +1885,14 @@ export class App implements ToolHost {
     b.el.remove();
     this.downAt = null;
     const r = this.viewport.canvas.getBoundingClientRect();
-    const ids = this.viewport.bodiesInRect(Math.min(b.x, e.clientX) - r.left, Math.min(b.y, e.clientY) - r.top, Math.max(b.x, e.clientX) - r.left, Math.max(b.y, e.clientY) - r.top, e.clientX < b.x);
+    const rect = [Math.min(b.x, e.clientX) - r.left, Math.min(b.y, e.clientY) - r.top, Math.max(b.x, e.clientX) - r.left, Math.max(b.y, e.clientY) - r.top] as const;
+    if (this.mode === "face") {
+      const items = this.viewport.facesInRect(...rect, e.clientX < b.x);
+      this.setSelection(b.add ? [...this.selection, ...items.filter((it) => !this.selection.some((s) => sameItem(s, it)))] : items);
+      this.hint(this.modeHint());
+      return;
+    }
+    const ids = this.viewport.bodiesInRect(...rect, e.clientX < b.x);
     let items: SelItem[];
     if (this.mode === "edge") {
       const paths = ids.map((id) => this.doc.get(id)).filter((x): x is PathBody => x?.kind === "path");
@@ -3094,7 +3102,10 @@ export class App implements ToolHost {
       this.toast(`${title} works on solids — "${flat[0].name}" is a flat face. Push/Pull it first.`, "error");
       return;
     }
-    const startR = isFillet ? this.defaults.fillet : this.defaults.chamfer;
+    // (right after Shell asked for rounds on this solid: its smallest R — once, the remembered one left as it was)
+    const hint = isFillet && this.shellRoundR && perBody.has(this.shellRoundR.body) ? this.shellRoundR.r : null;
+    this.shellRoundR = null;
+    const startR = hint ?? (isFillet ? this.defaults.fillet : this.defaults.chamfer);
     const fields: OpField[] = [{ key: "r", label: isFillet ? "Radius (mm)" : "Distance (mm)", value: startR, step: 0.1, min: 0 }];
     // The last size used (remembered) too big for these edges: the first preview switches to the largest that does
     // them all, and says so — once (a size typed or dragged afterwards is left as it is, with the usual note).
@@ -3276,6 +3287,7 @@ export class App implements ToolHost {
         // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
         // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
         const asMesh = (e: unknown) => {
+          this.sharpForShell(e, bodyId, ids, t);
           const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
           const b = this.doc.get(bodyId);
           if (!mesh || !b) throw e;
@@ -3312,6 +3324,27 @@ export class App implements ToolHost {
     });
   }
 
+
+  /**
+   * Shell / Tube refused for sharp edges between the walls (see shellSolid): those edges selected (Edge mode — F rounds
+   * them) and the smallest round said — a ridge (a rim) more than the thickness, a valley any. Throws the message.
+   */
+  /** The R Shell asked for (see sharpForShell): the next fillet on that solid starts with it. */
+  private shellRoundR: { body: number; r: number } | null = null;
+
+  private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number): void {
+    if (!/round its sharp edges/.test(errorMessage(e)) || !this.doc.get(bodyId)) return;
+    const edges = shellSharpEdges(this.solidOf(bodyId, "Shell"), ids);
+    if (!edges.length) return;
+    const ridges = edges.filter((x) => x.convex).length, valleys = edges.length - ridges;
+    const r = ridges ? Math.floor(t) + 1 : 1;
+    this.cancelOp();
+    this.setMode("edge");
+    this.setSelection(edges.map((x) => ({ kind: "edge", body: bodyId, id: x.id })));
+    this.shellRoundR = { body: bodyId, r };
+    const parts = [ridges ? `${ridges} ridge${ridges > 1 ? "s" : ""} (outer corners): R more than ${fmt(t)} mm, the wall thickness` : "", valleys ? `${valleys} valle${valleys > 1 ? "ys" : "y"} (inner corners): any R` : ""].filter(Boolean);
+    throw new Error(`Shell: round the ${edges.length} sharp edge${edges.length > 1 ? "s" : ""} selected first — ${parts.join("; ")}. Press F (set to R${fmt(r)}), then Shell again`);
+  }
 
   /**
    * Curve face: the selected flat face objects (a scanned logo) put onto a face clicked on a solid — round a cup's side
@@ -4054,7 +4087,7 @@ export class App implements ToolHost {
   /**
    * Thicken (from the / list — no button, no key): the selected faces — face objects, or a solid's faces (Face mode: a
    * loft's curved side) — each made a solid that thick, square to the surface: out (the way the face points), in, or
-   * half each side. An armour plate: Fit to paths, Loft, Cut, its outer face thickened. The faces stay as they were.
+   * half each side; faces sharing edges one solid, their slabs meeting exactly (see thickenFaces). An armour plate: Fit to paths, Loft, Cut, its outer face thickened. The faces stay as they were.
    */
   private opThicken(): void {
     const faces: Shape["faces"][number][] = [];
@@ -4082,7 +4115,7 @@ export class App implements ToolHost {
         { key: "side", label: "Side", type: "select", options: SIDES, value: this.defaults.thickenSide },
       ],
       compute: ({ t, side }) => {
-        const solids = faces.map((f) => thickenFace(f, t, side as 0 | 1 | 2));
+        const solids = thickenFaces(faces, t, side as 0 | 1 | 2);
         return {
           ghost: new Map(solids.map((x, i) => [-(i + 1), x])),
           commit: () => {
@@ -10219,7 +10252,7 @@ async function boot(): Promise<void> {
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
-    (window as unknown as { ydddKernel: object }).ydddKernel = { loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
+    (window as unknown as { ydddKernel: object }).ydddKernel = { shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));
     if (stress > 0) app.loadStressScene(Math.min(stress, 50000));

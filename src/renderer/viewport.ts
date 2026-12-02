@@ -1427,6 +1427,55 @@ export class Viewport {
     return out;
   }
 
+  /**
+   * Box selection in Face mode: the faces of shown, unlocked bodies whose mesh on screen is wholly inside the rectangle
+   * (canvas px) — or, with `crossing`, has a triangle touching it. Faces facing away / behind others count too (all
+   * inside the box); a face partly behind the camera is left out.
+   */
+  facesInRect(x0: number, y0: number, x1: number, y1: number, crossing: boolean): SelItem[] {
+    const out: SelItem[] = [];
+    const p = new THREE.Vector3();
+    for (const v of this.views.values()) {
+      if (!v.group.visible || this.locked.has(v.body.id) || !v.faceIds.length) continue;
+      const r = this.screenRect(v);
+      if (r === "behind" || (r && (r[2] < x0 || r[0] > x1 || r[3] < y0 || r[1] > y1))) continue;
+      const g = v.mesh.geometry;
+      const P = g.attributes.position.array as Float32Array, T = g.index!.array;
+      const m = v.mesh.matrixWorld;
+      // Its points on screen (NaN: behind the camera).
+      const xy = new Float32Array(v.vertexCount * 2);
+      for (let i = 0; i < v.vertexCount; i++) {
+        p.fromArray(P, i * 3).applyMatrix4(m).project(this.camera);
+        const ok = p.z >= -1 && p.z <= 1;
+        xy[i * 2] = ok ? ((p.x + 1) / 2) * this.width : NaN;
+        xy[i * 2 + 1] = ok ? ((1 - p.y) / 2) * this.height : NaN;
+      }
+      for (let f = 0; f < v.faceIds.length; f++) {
+        const start = v.faceStarts[f], end = f + 1 < v.faceStarts.length ? v.faceStarts[f + 1] : T.length;
+        if (end <= start) continue;
+        let hit = !crossing;
+        for (let k = start; k + 2 < end; k += 3) {
+          const ax = xy[T[k] * 2], ay = xy[T[k] * 2 + 1], bx = xy[T[k + 1] * 2], by = xy[T[k + 1] * 2 + 1], cx = xy[T[k + 2] * 2], cy = xy[T[k + 2] * 2 + 1];
+          if (Number.isNaN(ax + bx + cx)) {
+            hit = false;
+            break;
+          }
+          if (!crossing) {
+            if (Math.min(ax, bx, cx) < x0 || Math.max(ax, bx, cx) > x1 || Math.min(ay, by, cy) < y0 || Math.max(ay, by, cy) > y1) {
+              hit = false;
+              break;
+            }
+          } else if (triTouchesRect(ax, ay, bx, by, cx, cy, x0, y0, x1, y1)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) out.push({ kind: "face", body: v.body.id, id: v.faceIds[f] });
+      }
+    }
+    return out;
+  }
+
   private projected(v: BodyView): Float32Array {
     if (v.proj && v.projStamp === this.stamp) return v.proj;
     const n = v.edgePos.length / 3;
@@ -4047,4 +4096,18 @@ function coiled(pos: ArrayLike<number>, start: number, count: number): boolean {
     prev = ang;
   }
   return Math.abs(turned) >= 0.9 * 2 * Math.PI;
+}
+
+/** A screen triangle overlaps the rectangle [x0, x1] × [y0, y1] (separating axes: the rectangle's two, the triangle's three). */
+function triTouchesRect(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, x0: number, y0: number, x1: number, y1: number): boolean {
+  if (Math.max(ax, bx, cx) < x0 || Math.min(ax, bx, cx) > x1 || Math.max(ay, by, cy) < y0 || Math.min(ay, by, cy) > y1) return false;
+  const tri = [ax, ay, bx, by, cx, cy];
+  for (let i = 0; i < 3; i++) {
+    const px = tri[i * 2], py = tri[i * 2 + 1], qx = tri[((i + 1) % 3) * 2], qy = tri[((i + 1) % 3) * 2 + 1];
+    const nx = qy - py, ny = px - qx; // (the edge's normal)
+    const o = tri[((i + 2) % 3) * 2] * nx + tri[((i + 2) % 3) * 2 + 1] * ny - (px * nx + py * ny); // the third point's side
+    const d0 = x0 * nx + y0 * ny, d1 = x1 * nx + y0 * ny, d2 = x1 * nx + y1 * ny, d3 = x0 * nx + y1 * ny, e = px * nx + py * ny;
+    if (o >= 0 ? Math.max(d0, d1, d2, d3) < e : Math.min(d0, d1, d2, d3) > e) return false;
+  }
+  return true;
 }

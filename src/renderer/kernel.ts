@@ -41,6 +41,7 @@ import {
   makeFace,
   makeLine,
   makeThreePointArc,
+  makeEllipseArc,
   makeBSplineApproximation,
   makeSolid,
   makeVertex,
@@ -4488,6 +4489,9 @@ export function guideSpans(shape: Solid, a: V3, b: V3): [V3, V3, V3][] {
   return spans;
 }
 
+/** Most walls (faces kept) Shell's slabs are tried on when two of them meet at a sharp edge (see shellSolid). */
+const SLAB_SHELL_MAX_WALLS = 16;
+
 /** The last shellSolid's tries, each with its time (shown with YDDD_TIMING). */
 export let shellSteps: string[] = [];
 
@@ -4506,6 +4510,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
       ["shell", () => thickSolid(shape, faceIds, thickness, false)],
       ["extrusion", () => prismShell(shape, faceIds, thickness)],
       ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
+      ["sewn walls", () => sewnShell(shape, faceIds, thickness)],
       ["sections", () => sectionShell(shape, faceIds, thickness)],
       ["shell (sharp joins)", () => thickSolid(shape, faceIds, thickness, false, true)],
     ];
@@ -4546,10 +4551,117 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
       if (r2) return r2;
     }
   }
-  const r3 = run(shape, faceIds, true);
+  // Sharp edges between the walls: rounded, the walls can be thickened as one (see sewnShell) — said so. With many walls
+  // the slabs aren't tried: their union takes minutes (~/test.yddd's bottle, 33 faces: over 2.5 min, the app looking
+  // frozen; a bottle loft, its slabs' union 25 s then refused) — the few walls of a loft between rounded rectangles or a
+  // capsule cut flat, which only the slabs hollow, still are
+  const sharp = hasSharpWallEdges(shape, faceIds);
+  const r3 = sharp && shape.faces.length - faceIds.size > SLAB_SHELL_MAX_WALLS ? (shellSteps.push(`slabs skipped (sharp edges, over ${SLAB_SHELL_MAX_WALLS} walls)`), null) : run(shape, faceIds, true);
   if (r3) return r3;
+  if (sharp) throw new Error("Shell: the geometry kernel could not hollow this solid — round its sharp edges first (F, e.g. R3 — not the open face's rim), then Shell again: its walls are then thickened as one; or try a smaller thickness");
   // (OpenCascade's own exception — "NCollection_DataMap::Find" on a ruled loft joined to a cone — says nothing useful)
   throw first instanceof Error ? first : new Error("Shell: the geometry kernel could not hollow this solid — try a smaller thickness; for a print, the slicer's 0% infill gives the same hollow walls");
+}
+
+/**
+ * Shell by thickening the kept faces inward as one surface (OpenCascade's simple thicken of their shell — as Thicken of
+ * faces sharing edges, see thickenFaces): exact walls where every join between them is smooth. ~/test.yddd's bottle (an
+ * 8-sided body, a loft shoulder into a neck) with its neck and bottom rim rounded R3: walls 2.000 mm everywhere, ~4 s —
+ * every other way failed. At a sharp join its offset faces run through each other unchecked — "valid", walls the right
+ * thickness where measured, but part of it inside out (bottom rim left sharp: 69104 mm³ of 97485, slices of it
+ * nonsense): kept only if one closed solid whose volume is within 2 % of each face thickened apart (each that face's
+ * exact offset: at smooth joins they add up to it), then — trimmed at the openings — inside the solid's box.
+ */
+function sewnShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid | null {
+  const kept = shape.faces.filter((f) => !faceIds.has(f.hashCode));
+  if (kept.length < 2 || kept.length === shape.faces.length) return null;
+  const b = new oc.TopoDS_Builder(), shell = new oc.TopoDS_Shell();
+  let r: Solid;
+  try {
+    b.MakeShell(shell);
+    for (const f of kept) b.Add(shell, f.wrapped);
+    r = thickenFace(cast(shell) as Shape, thickness, 1);
+  } catch {
+    return null;
+  } finally {
+    b.delete();
+  }
+  const v = solidVolume(r);
+  if (solidPieces(r).length !== 1 || hasOpenEdges(r) || !(v < solidVolume(shape))) return null;
+  let want = 0;
+  try {
+    for (const f of kept) want += solidVolume(thickenFace(f, thickness, 1));
+  } catch {
+    return null;
+  }
+  if (Math.abs(v - want) > 0.02 * want) return null;
+  // Trimmed at the openings: a wall leaning there pokes out past it — as the slabs are (see slabShell). (A Tube through a
+  // loft from a stretched circle, ~/b5.yddd: 0.83 mm below its base — every cut there, split, subtract or intersect,
+  // lost the walls' piece: refused, the sections hollow it.)
+  // (only where it does poke out: the cut along a wall's rim lying in the opening's plane — a bottle's upright neck — is
+  // slow, and nothing to take)
+  const whole = (x: Solid | null): x is Solid => !!x && isValidShape(x) && !hasOpenEdges(x) && solidPieces(x).length === 1;
+  const pokes = shape.faces.some((f) => {
+    if (!faceIds.has(f.hashCode)) return false;
+    if (f.geomType !== "PLANE") return true;
+    const n = norm3(f.normalAt().toTuple() as V3), p = f.center.toTuple() as V3;
+    return r.edges.some((e) => [0, 0.25, 0.5, 0.75, 1].some((t) => dot3(sub3(e.pointAt(t).toTuple() as V3, p), n) > 1e-6));
+  });
+  if (pokes) {
+    try {
+      const cut = trimAtOpenPlanes(r, shape, faceIds);
+      r = whole(cut) ? cut : booleanOp("intersect", r, [shape]);
+    } catch {
+      return null;
+    }
+    if (!whole(r)) return null;
+  }
+  // (inside the solid: thickened the wrong way it pokes out of its box by the thickness)
+  const [lo, hi] = shape.boundingBox.bounds, [a, c] = r.boundingBox.bounds, tol = Math.max(1e-3, thickness * 0.05);
+  if ([0, 1, 2].some((k) => a[k] < lo[k] - tol || c[k] > hi[k] + tol)) return null;
+  // (and one later booleans can work on — see cutsCleanly)
+  return cutsCleanly(r) ? r : null;
+}
+
+/**
+ * The sharp edges between a solid's walls (faces not in `openIds`) a Shell needs rounded first (see sewnShell): over
+ * `minAngle` degrees between the faces (the bottle's 8.5° / 19.6° shoulder joins hollowed fine left sharp — its neck,
+ * 55°, and bottom rim, 90°, didn't); none so sharp: every one over 2°. `convex`: a ridge (a box's rim) — its round, the
+ * walls thickened inward, has to be bigger than the thickness (inside it r − thickness); a valley: any round.
+ */
+export function shellSharpEdges(shape: Solid, openIds: Set<number>, minAngle = 30): { id: number; angle: number; convex: boolean }[] {
+  const seams = seamEdgeIds(shape), byId = new Map(shape.faces.map((f) => [f.hashCode, f]));
+  const all: { id: number; angle: number; convex: boolean }[] = [];
+  for (const e of shape.edges) {
+    if (seams.has(e.hashCode)) continue;
+    const fs = edgeFaceIds(shape, e.hashCode).map((id) => byId.get(id));
+    if (fs.length !== 2 || fs.some((f) => !f || openIds.has(f.hashCode))) continue;
+    const [a, b] = fs as Face[];
+    try {
+      const p = e.pointAt(0.5).toTuple() as V3, na = normalOnEdge(e, a, 0.5) ?? normalNear(a, p), nb = normalOnEdge(e, b, 0.5) ?? normalNear(b, p);
+      const angle = (Math.acos(Math.max(-1, Math.min(1, dot3(na, nb)))) * 180) / Math.PI;
+      if (!(angle > 2)) continue;
+      // Into face b from the edge (square to it, along b): a ridge if that runs away from a's outside
+      const into = norm3(cross3(nb, norm3(e.tangentAt(0.5).toTuple() as V3)));
+      const step = (k: number): V3 => [p[0] + k * into[0], p[1] + k * into[1], p[2] + k * into[2]];
+      const d = Math.min(0.05, 0.01 * Math.max(1e-3, e.length));
+      const sign = distToFace(b, step(d)) <= distToFace(b, step(-d)) ? 1 : -1;
+      all.push({ id: e.hashCode, angle, convex: sign * dot3(into, na) < 0 });
+    } catch {
+      // (left out)
+    }
+  }
+  const sharp = all.filter((x) => x.angle > minAngle);
+  return sharp.length ? sharp : all;
+}
+
+/** Whether two of the walls (faces not in `openIds`) meet at a sharp edge — the ones Shell then shows (shellSharpEdges). */
+function hasSharpWallEdges(shape: Solid, openIds: Set<number>): boolean {
+  try {
+    return shellSharpEdges(shape, openIds).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** A whole sphere (one spherical face): its centre and radius, else null. */
@@ -4597,7 +4709,7 @@ export function hullSpheres(a: { center: V3; r: number }, b: { center: V3; r: nu
  * surface everywhere: out (the way the face points), in, or half each side (`side` 0 / 1 / 2). OpenCascade's simple
  * thicken (as Curve face's): it fails where the surface curves tighter than the thickness on the inside of the bend.
  */
-export function thickenFace(face: Face, thickness: number, side: 0 | 1 | 2 = 0): Solid {
+export function thickenFace(face: Face | Shape, thickness: number, side: 0 | 1 | 2 = 0): Solid {
   if (!(thickness > 0)) throw new Error("Thicken: the thickness must be more than 0");
   const tmp: { delete(): void }[] = [];
   const keep = <T extends { delete(): void }>(o: T): T => (tmp.push(o), o);
@@ -4631,6 +4743,81 @@ export function thickenFace(face: Face, thickness: number, side: 0 | 1 | 2 = 0):
       }
     }
   }
+}
+
+/**
+ * Whether OpenCascade can cut a solid: split across its longest side near the middle, the pieces adding up to it. Faces sharing edges thickened as one (MakeThickSolidBySimple) can come out passing every check
+ * yet not so: a loft from an oval with a cylinder joined on top, its sides thickened in — any cut through it kept only
+ * the bit on one side, a hole through its wall left nothing (whatever its base: a circle too); ~/test.yddd's bottle
+ * shelled so cuts fine.
+ */
+function cutsCleanly(s: Solid): boolean {
+  const [lo, hi] = s.boundingBox.bounds, v = solidVolume(s);
+  // Square to its longest side (a tube: across), a little off the middle (a revolved face's seam lies in a world plane
+  // through it), at one of two places — one cut through ~90 faces takes a second or two (the bottle); the loft with a
+  // cylinder, across: one piece back, ~half of it, wherever
+  const k = [0, 1, 2].reduce((m, i) => (hi[i] - lo[i] > hi[m] - lo[m] ? i : m), 0), n: V3 = [0, 0, 0];
+  n[k] = 1;
+  const clean = (t: number) => {
+    try {
+      const r = splitByPlaneOnce(s, [0, 1, 2].map((i) => lo[i] + (hi[i] - lo[i]) * t) as V3, n);
+      return !!r?.above && !!r.below && Math.abs(solidVolume(r.above) + solidVolume(r.below) - v) <= 0.01 * v;
+    } catch {
+      return false;
+    }
+  };
+  return clean(0.537) || clean(0.413);
+}
+
+/**
+ * Thicken several faces out / in: those sharing edges sewn into one surface and thickened as one solid — their slabs meet
+ * exactly at the shared edges (two slabs thickened apart meet there only almost: a flat side and a dome rising from its
+ * top edge nearly square, ~/b4.yddd — their end caps a hair apart, 0.0004 mm³ overlap, and every union refused). Kept
+ * only if it's one valid solid within 5 % of the separate slabs' volume that can be cut (see cutsCleanly), each face
+ * thickened the side asked (sewing can turn faces over: all turned — the other side asked of the sewn surface; some —
+ * apart); else each face apart, as do faces sharing no edge. (Sewn faces thickened at a sharp edge can lose a wall and
+ * stay "valid": the volume check.)
+ */
+export function thickenFaces(faces: Face[], thickness: number, side: 0 | 1 | 2 = 0): Solid[] {
+  const apart = (fs: Face[]) => fs.map((f) => thickenFace(f, thickness, side));
+  // (both sides: apart — its slabs join fine; the sewn surface offset half back came out ~3 % short on b4.yddd)
+  if (faces.length < 2 || side === 2) return apart(faces);
+  const sewing = new oc.BRepBuilderAPI_Sewing(1e-4, true, true, true, false);
+  let shells: Shape[];
+  try {
+    for (const f of faces) sewing.Add(f.wrapped);
+    sewing.Perform(new oc.Message_ProgressRange());
+    shells = [...iterTopo(sewing.SewedShape(), "shell")].map((x) => cast(x) as Shape);
+  } catch {
+    return apart(faces);
+  } finally {
+    sewing.delete();
+  }
+  const out: Solid[] = [], used = new Set<Face>();
+  const normal = (f: Face) => norm3(f.normalAt().toTuple() as V3);
+  for (const shell of shells) {
+    const sewn = shell.faces;
+    if (sewn.length < 2) continue;
+    // (each sewn face's original: the one with its centre)
+    const orig = sewn.map((g) => {
+      const c = g.center.toTuple() as V3;
+      return faces.find((f) => !used.has(f) && Math.hypot(...sub3(f.center.toTuple() as V3, c)) <= 1e-3);
+    });
+    if (orig.some((f) => !f) || new Set(orig).size !== orig.length) continue;
+    const turned = sewn.map((g, i) => dot3(normal(g), normal(orig[i]!)) < 0);
+    if (turned.some((x) => x !== turned[0])) continue;
+    const ofs = orig as Face[];
+    try {
+      const solid = thickenFace(shell, thickness, turned[0] ? ((1 - side) as 0 | 1) : side);
+      const want = apart(ofs).reduce((a, x) => a + solidVolume(x), 0);
+      if (solidPieces(solid).length !== 1 || Math.abs(solidVolume(solid) - want) > 0.05 * want || !cutsCleanly(solid)) continue;
+      out.push(solid);
+      for (const f of ofs) used.add(f);
+    } catch {
+      // (apart below)
+    }
+  }
+  return [...out, ...apart(faces.filter((f) => !used.has(f)))];
 }
 
 /**
@@ -5539,7 +5726,8 @@ export function sectionShell(shape: Solid, faceIds: Set<number>, thickness: numb
       }
     }
     if (!isValidShape(r) || hasOpenEdges(r) || solidPieces(r).length !== 1) return no("result not one valid closed solid");
-    return Math.abs(v0 - v - inside) < 1e-4 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
+    // (within 0.1 %: a Tube through a loft from a stretched circle, ~/b5.yddd, 3 mm: took 28215.84 of 28209.93 — whole)
+    return Math.abs(v0 - v - inside) < 1e-3 * Math.max(1, inside) && v > 1e-9 ? r : no(`took ${(v0 - v).toFixed(2)} of the inside's ${inside.toFixed(2)} mm³`);
   } finally {
     cache?.free();
   }
@@ -9635,6 +9823,31 @@ function ruledCircularSurface(face: Face, keep: <T>(o: T) => T) {
   return new oc.Geom_BSplineSurface(poles, weights, uk, vk, um, vm, 2, 1, false, false);
 }
 
+/**
+ * A whole sphere scaled by `f` about `center` with two of the factors the same (Scale Z only — an egg; X and Y alike — a
+ * lentil): the ellipsoid round the other axis, made as a half ellipse revolved — its surface exact, as the Sphere tool's.
+ * Null if it isn't a whole sphere or the three factors all differ (no axis it's round about: stretched as anything else).
+ */
+function stretchedSphere(shape: Solid, f: V3, center: V3): Solid | null {
+  const sph = sphereOf(shape);
+  if (!sph) return null;
+  const same = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(a, b);
+  const odd = same(f[1], f[2]) ? 0 : same(f[0], f[2]) ? 1 : same(f[0], f[1]) ? 2 : -1;
+  if (odd < 0) return null;
+  const k = odd as 0 | 1 | 2, j = ((k + 1) % 3) as 0 | 1 | 2;
+  const A: V3 = [0, 0, 0], B: V3 = [0, 0, 0];
+  A[k] = 1;
+  B[j] = 1;
+  const c = [0, 1, 2].map((i) => center[i] + (sph.center[i] - center[i]) * f[i]) as V3;
+  const ra = sph.r * f[k], rb = sph.r * f[j];
+  // (from the pole at −A round the +B side to +A; the ellipse's major axis the longer of the two)
+  const arc = ra >= rb ? makeEllipseArc(ra, rb, 0, Math.PI, c, cross3(A, B), A) : makeEllipseArc(rb, ra, -Math.PI / 2, Math.PI / 2, c, cross3(B, A), B);
+  const pole = (s: number) => new Vector([c[0] + s * ra * A[0], c[1] + s * ra * A[1], c[2] + s * ra * A[2]]);
+  const solid = revolution(makeFace(assembleWire([arc, makeLine(pole(1), pole(-1))])), c, A, 360) as Solid;
+  const want = (4 / 3) * Math.PI * ra * rb * rb;
+  return isValidShape(solid) && Math.abs(solidVolume(solid) - want) <= 1e-6 * want ? solid : null;
+}
+
 export function scaleShape<T extends Geom>(shape: T, f: V3, center: V3): T;
 export function scaleShape(shape: Geom, f: V3, center: V3): Geom {
   if (f.some((k) => !(k > 1e-6))) throw new Error("Scale must be greater than 0");
@@ -9650,6 +9863,10 @@ export function scaleShape(shape: Geom, f: V3, center: V3): Geom {
     const map = (p: V3): V3 => [center[0] + (p[0] - center[0]) * f[0], center[1] + (p[1] - center[1]) * f[1], center[2] + (p[2] - center[2]) * f[2]];
     return assembleWire(shape.edges.map((e) => makeLine(map(e.startPoint.toTuple() as V3), map(e.endPoint.toTuple() as V3))));
   }
+  // A whole sphere stretched the same in two directions: an ellipsoid round the third — a half ellipse revolved, exact
+  // (stretched as below its surface comes back refitted as B-splines)
+  const spheroid = isFaceShape(shape) ? null : stretchedSphere(shape as Solid, f, center);
+  if (spheroid) return spheroid;
   if (!isPolyhedral(shape)) {
     // A whole sphere turned about its centre first (the same sphere): stretched as it was made, its seams lay in the
     // world planes through its centre — the planes a Cut along the red / green / blue axis line uses, where the split
@@ -10770,6 +10987,8 @@ export function wrappedTextFaces(shape: Shape, faceId: number, at: V3, text: str
     return toFrame(f.clone().translate([-c.x, -c.y, 0]) as Face, { origin: q.p, x: right, y: up, z: q.n });
   });
 }
+
+
 
 
 
