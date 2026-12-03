@@ -196,7 +196,9 @@ import {
   extendPath,
   scrapeSurface,
   scrapeSplit,
+  extendStraight,
 } from "./kernel";
+import { selectByName } from "./selectors";
 import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
 import { Viewport, sameItem, type Pick as VpPick, type SelItem, type SelMode, type TransformResult, type GizmoFrame, type SnapKind } from "./viewport";
 import { DrawTool, BoxTool, CylinderTool, SphereTool, ConeTool, PolygonTool, TextTool, PointMoveTool, GuideTool, DivideFaceTool, type EdgeSides, type GuideState, type TextSettings, type TextJob, type Tool, type ToolHost, type PropField } from "./tools";
@@ -4144,11 +4146,22 @@ export class App implements ToolHost {
           if (v.ra) ghost.set(route.id, rw as unknown as Shape);
           return { ghost, commit: () => spec.compute({ ...v, draft: 0 }).commit() };
         }
-        const cut = new Map<number, Geom>();
-        for (const b of this.doc.bodies) {
-          if (b.kind !== "solid" || !isBrep(b) || b.locked || this.hidden.has(b.id)) continue;
-          const pieces = scrapeSplit(b.shape as Solid, surface);
-          if (pieces.length > 1) cut.set(b.id, pieces[0]);
+        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
+        const cutBy = (sf: Shape) => {
+          const m = new Map<number, Geom>();
+          for (const b of solids) {
+            const pieces = scrapeSplit(b.shape as Solid, sf);
+            if (pieces.length > 1) m.set(b.id, pieces[0]);
+          }
+          return m;
+        };
+        let cut = cutBy(surface), carried = false;
+        if (!cut.size && solids.length) {
+          // Not right through: once more with the route's and the blade's ends carried on straight — 5 mm, or 5 % of the
+          // biggest solid's size (~/test13: the route drawn to the box's back, the blade 0.55 mm short of it)
+          const d = Math.max(5, 0.05 * Math.max(...solids.map((b) => { const [lo, hi] = b.shape.boundingBox.bounds; return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
+          cut = cutBy(scrapeSurface(extendStraight(bw, d), extendStraight(rw, d)));
+          carried = cut.size > 0;
         }
         if (!cut.size) throw new Error("Scrape: the blade doesn't cut right through a solid — slide it across one completely (move or turn the blade / route)");
         const shapes = new Map<number, Geom>(cut);
@@ -4156,6 +4169,7 @@ export class App implements ToolHost {
         if (v.ra) shapes.set(route.id, rw);
         return {
           ghost: new Map([...shapes].filter((e): e is [number, Shape] => !isMesh(e[1]))),
+          ...(carried ? { warn: { text: "The ends were carried on straight a little to cut right through" } } : {}),
           commit: () => {
             this.doc.replaceShapes(shapes, "Scrape");
             return { select: [...cut.keys()], solidMode: true };
@@ -10418,7 +10432,7 @@ async function boot(): Promise<void> {
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
-    (window as unknown as { ydddKernel: object }).ydddKernel = { scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
+    (window as unknown as { ydddKernel: object }).ydddKernel = { selectByName, scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));
     if (stress > 0) app.loadStressScene(Math.min(stress, 50000));

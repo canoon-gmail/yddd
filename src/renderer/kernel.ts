@@ -1895,7 +1895,7 @@ function normalAtParams(face: Face, u: number, v: number): V3 {
 }
 
 /** Unit normal of a face at (s, t), each 0..1 across its parameter range — no point projection involved. */
-function normalAtUV(face: Face, s: number, t: number): V3 {
+export function normalAtUV(face: Face, s: number, t: number): V3 {
   const ad = new oc.BRepAdaptor_Surface(face.wrapped, true);
   try {
     const u0 = ad.FirstUParameter(), u1 = ad.LastUParameter(), v0 = ad.FirstVParameter(), v1 = ad.LastVParameter();
@@ -7634,6 +7634,15 @@ export function scrapeSurface(blade: Wire, route: Wire): Shape {
       }
     }
   }
+}
+
+/** An open path with a straight line `d` mm long added at each end, the way it heads out (Scrape: a route / blade ending just short of the solid's side); closed, or a curve the sketch can't hold: as it is. */
+export function extendStraight(path: Wire, d: number): Wire {
+  const ends = extendEnds(path);
+  if (!ends) return path;
+  const segs = sketchOfShape(path, "Path").opens[0];
+  const out = (e: { point: V3; out: V3 }): V3 => add3(e.point, e.out.map((x) => x * d) as V3);
+  return sketchPath([{ kind: "line", a: out(ends[0]), b: ends[0].point }, ...segs, { kind: "line", a: ends[1].point, b: out(ends[1]) }]);
 }
 
 /** `shape` split by Scrape's surface: its pieces, largest first (one: the surface doesn't cut right through it). */
