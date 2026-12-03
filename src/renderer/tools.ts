@@ -85,6 +85,10 @@ export interface Tool {
   key(e: KeyboardEvent): boolean;
   /** Optional: a right click (no drag) in the viewport. */
   rightClick?(e: PointerEvent): void;
+  /** Optional: the right button pressed in the viewport (a drag may follow — see rightUp). */
+  rightDown?(e: PointerEvent): void;
+  /** Optional: the right button let go — true: it was a drag the tool used (then no right click). */
+  rightUp?(e: PointerEvent): boolean;
   /** Optional: mouse wheel in the viewport. Return true to consume it (no zoom). */
   wheel?(e: WheelEvent): boolean;
   dispose(): void;

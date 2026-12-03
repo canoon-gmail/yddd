@@ -442,6 +442,7 @@ export class Viewport {
     window.addEventListener("pointermove", (e) => {
       this.xfPointer = { x: e.clientX, y: e.clientY, ctrl: e.ctrlKey };
       this.updateXfSnap(e.ctrlKey);
+      for (const t of this.turnGizmos) t.tc.setRotationSnap(e.ctrlKey !== this.autoSnap ? THREE.MathUtils.degToRad(5) : null);
       this.setFineTurn(e.shiftKey);
     }, { capture: true });
     window.addEventListener("pointerdown", (e) => { this.updateXfSnap(e.ctrlKey); this.setFineTurn(e.shiftKey); }, { capture: true });
@@ -3765,7 +3766,47 @@ export class Viewport {
   // ------------------------------------------------------------ transform gizmo
 
   get gizmoHot(): boolean {
-    return this.tc.object !== undefined && this.tc.axis !== null;
+    return (this.tc.object !== undefined && this.tc.axis !== null) || this.turnGizmos.some((t) => t.tc.axis !== null);
+  }
+
+  /** Rotate-only gizmos besides the move / rotate one (Scrape: one on the blade, one on the route) — see setTurnGizmos. */
+  private turnGizmos: { tc: TransformControls; obj: THREE.Object3D }[] = [];
+
+  /**
+   * Rotate-only gizmos, each at its point: `onTurn` while one is dragged, with its whole turn so far (axis, degrees — from
+   * when it was put up); 5° steps while snapping (Ctrl: the other way, as the rotate gizmo); `onDrag` when a drag starts /
+   * ends. [] takes them away.
+   */
+  setTurnGizmos(list: { at: V3; onTurn: (axis: V3, deg: number) => void; onDrag?: (dragging: boolean) => void }[]): void {
+    for (const t of this.turnGizmos) {
+      t.tc.detach();
+      this.scene.remove(t.tc.getHelper(), t.obj);
+      t.tc.dispose();
+    }
+    this.turnGizmos = list.map(({ at, onTurn, onDrag }) => {
+      const obj = new THREE.Object3D();
+      obj.position.set(...at);
+      this.scene.add(obj);
+      const tc = new TransformControls(this.camera, this.canvas);
+      tc.setMode("rotate");
+      tc.setSpace("world");
+      tc.setSize(0.5);
+      tc.setRotationSnap(this.autoSnap ? THREE.MathUtils.degToRad(5) : null);
+      tc.addEventListener("change", () => this.requestRender());
+      tc.addEventListener("dragging-changed", (e) => {
+        const dragging = (e as unknown as { value: boolean }).value;
+        this.controls.enabled = !dragging;
+        onDrag?.(dragging);
+      });
+      tc.addEventListener("objectChange", () => {
+        const q = obj.quaternion, a = 2 * Math.acos(Math.min(1, Math.max(-1, q.w))), sn = Math.sin(a / 2);
+        onTurn(sn > 1e-9 ? [q.x / sn, q.y / sn, q.z / sn] : [0, 0, 1], sn > 1e-9 ? THREE.MathUtils.radToDeg(a) : 0);
+      });
+      tc.attach(obj);
+      this.scene.add(tc.getHelper());
+      return { tc, obj };
+    });
+    this.requestRender();
   }
 
   get transforming(): boolean {

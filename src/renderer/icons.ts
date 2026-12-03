@@ -48,6 +48,8 @@ export const ICONS: Record<string, string> = {
   offset: svg(`<rect x="3.5" y="5" width="17" height="14" rx="1.5" ${DASH} ${SOFT}/><rect x="7.5" y="8.5" width="9" height="7" rx="0.8" ${FILL}/><path d="M16.5 12h4M19 10.3l1.7 1.7-1.7 1.7"/>`),
   revolve: svg(`<path d="M6 2.5v19" ${DASH} ${SOFT}/><rect x="10.5" y="5" width="6.5" height="8.5" rx="0.8" ${FILL}/><path d="M19.5 15c0 2.2-4 3.8-9 3.8-2.2 0-4.2-.3-5.6-.8"/><path d="M6.8 16l-2.2 1.8 1.8 2.2"/>`),
   sweep: svg(`<path d="M4 19c0-7.5 5.5-12 14-12" ${DASH}/><path d="M1.5 19C1.5 9.5 8 4 18 4M6.5 19c0-5.5 4.2-9 11.5-9" ${SOFT}/><ellipse cx="4" cy="19" rx="2.8" ry="1.6" ${FILL}/><ellipse cx="18" cy="7" rx="1.6" ry="3" ${FILL}/>`),
+  // Scrape: a clay loop tool — a wire loop on a handle, dragged along (the dashed route)
+  scrape: svg(`<path d="M3 20c4-1 9-1 18-4" ${DASH} ${SOFT}/><path d="M9 14.5c-2.6-1.6-3.4-5.2-1.6-7.6 1.6-2.2 4.8-2.4 6.6-.4 1.6 1.8 1.4 4.6-.6 6.2z" ${FILL}/><path d="M13.4 12.7l6.6-8.2"/>`),
   // Loft: a circle below turning into a slot above, the sides between
   loft: svg(`<ellipse cx="12" cy="18.5" rx="8" ry="2.6" ${FILL}/><rect x="6.5" y="3.4" width="11" height="3.2" rx="1.6" ${FILL}/><path d="M4 18.5L6.8 5M20 18.5L17.2 5"/><path d="M8.5 20.8L10.2 6.6M15.5 20.8L13.8 6.6" ${SOFT}/>`),
   cut: svg(`<path d="M3.5 14v5a1 1 0 0 0 1 1h15a1 1 0 0 0 1-1v-8z" ${FILL}/><path d="M3.5 11.2V6a1 1 0 0 1 1-1h15a1 1 0 0 1 1 1v2.2" ${SOFT}/><path d="M2 13L22 9.5" stroke-width="2" ${DASH}/>`),

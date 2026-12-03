@@ -17,6 +17,8 @@
  * F Fillet: click corners where two straight lines meet (or an outline: all its corners; again: unpicked)
  * — they're shown rounded; the radius in the panel's box, typed (+ Enter, or Tab) or dragged with the yellow
  * handle along the line (too big: the largest that fits); the box's Done rounds them (one undo step), then more.
+ * Right drag (any tool): a red cut line — the lines / arcs / circles / curves it crosses are deleted when let go
+ * (one undo step; an outline cut open: its other sides left as paths). A right click without dragging: as before.
  * Ctrl+Z / Backspace undo a step.
  */
 import { PICTURE_TYPES } from "./picture";
@@ -26,6 +28,7 @@ import { flatFaceBoolean, joinFlatFaces, sketchFaces, sketchOfShape, sketchPath,
 import { circleSize, num, parseLen, typedUnit } from "./format";
 import { FILLET_CURSOR, ICONS, SCAN_CURSOR, TAPE_CURSOR } from "./icons";
 import { scanGrid, type GP, type ScanOptions } from "./scan";
+import { dragGesture, navAction } from "./keymap";
 
 /** A point in the sketch plane: [u, v] along the frame's x / y. */
 type P = [number, number];
@@ -90,7 +93,8 @@ const MIRROR_SIDES: MirrorSide[] = ["+x", "-x", "+y", "-y"];
 /** Mirror marks: how far out from the selection's side (px), their size (px), how near a click must be (px). */
 const MIRROR_OUT_PX = 30, MIRROR_MARK_PX = 9, MIRROR_PICK_PX = 14;
 /** Scale / rotate gizmo handles: X (red square), Y (green square), XY (yellow ring, even), rotate (blue ring, top left). */
-type Handle = "x" | "y" | "xy" | "rot";
+/** (e0 / e1: a lone path's start / end — dragged, it extends there) */
+type Handle = "x" | "y" | "xy" | "rot" | "e0" | "e1";
 /** How near (px) the cursor must be to grab a handle; how far (px) the handles sit outside the selection. */
 const HANDLE_PX = 10, HANDLE_PAD_PX = 16;
 /** Move gizmo (G) parts: X arrow (red), Y arrow (green), XY square (yellow, free) — its sizes (px). */
@@ -221,6 +225,30 @@ function segPoints(g: Seg): P[] {
     const t = k.a0 + (k.sweep * i) / n;
     return [k.c[0] + k.r * Math.cos(t), k.c[1] + k.r * Math.sin(t)] as P;
   });
+}
+
+/** Shortest a line / arc is left when a path end is pulled back (mm). */
+const EXTEND_MIN = 0.01;
+
+/** A path's end lengthened by d (mm; < 0: shortened): a line straight on, an arc round its circle, a curve by a straight line off its end (not shortened). */
+function extendEnd(segs: Seg[], d: number): Seg[] {
+  const g = segs[segs.length - 1], rest = segs.slice(0, -1);
+  if (g.kind === "line") return [...rest, { kind: "line", a: g.a, b: add(g.a, mul(norm(sub(g.b, g.a)), Math.max(dist(g.a, g.b) + d, EXTEND_MIN))) }];
+  if (g.kind === "arc") {
+    const k = arcGeom(g);
+    if (!k) return segs;
+    const sw = Math.sign(k.sweep) * Math.min(Math.max(Math.abs(k.sweep) + d / k.r, EXTEND_MIN / k.r), TAU - 1e-3);
+    const at = (a: number): P => [k.c[0] + k.r * Math.cos(a), k.c[1] + k.r * Math.sin(a)];
+    return [...rest, { kind: "arc", a: g.a, m: at(k.a0 + sw / 2), b: at(k.a0 + sw) }];
+  }
+  return d > 0 ? [...segs, { kind: "line", a: g.b, b: add(g.b, mul(endDir(g), d)) }] : segs;
+}
+
+/** A path lengthened by d0 at its start and d1 at its end (see extendEnd). */
+function extendPath(o: Seg[], d0: number, d1: number): Seg[] {
+  let segs = d1 ? extendEnd(o, d1) : o;
+  if (d0) segs = extendEnd(segs.map(revSeg).reverse(), d0).map(revSeg).reverse();
+  return segs;
 }
 
 /** Direction of travel at the end of a segment. */
@@ -760,6 +788,13 @@ export class SketchTool implements Tool {
     k0: P;
     a0: number;
     hover: Handle | null;
+    /** A lone open path selected: its ends can be dragged (e0 / e1) — lengthened by e[0] at its start, e[1] at its end (mm, after the scale / turn); eGrab: e when grabbed; last: the end last dragged (Shift: both). */
+    ends: boolean;
+    e: P;
+    eGrab: P;
+    last: { k: 0 | 1; both: boolean } | null;
+    /** The grabbed end's outward direction (when grabbed). */
+    eDir?: P;
   } | null = null;
   /** Moving the selection with the gizmo (G): from where it was (c0, loops, opens) by d; the part being dragged (from `grab`, the offset then `d0`), or under the cursor. */
   /** Mirror (M): the selection's box, the sketch before (hovering a mark previews the copy in it), the side under the cursor. */
@@ -771,6 +806,8 @@ export class SketchTool implements Tool {
    * Select: a box dragged from empty space (client px) — left → right picks what's wholly inside, right → left what it
    * touches; `add` (Shift / Ctrl): to what was selected (`base`). `el`: the box on screen.
    */
+  /** Right drag: the cut line (from `a` to `b` in the plane; sx / sy: where it was pressed, on screen) and the segments it crosses (j: the segment; -1: a whole circle). */
+  private slash: { sx: number; sy: number; a: P; b: P; moved: boolean; hits: { item: Item; j: number }[] } | null = null;
   private boxSel: { x: number; y: number; x2: number; y2: number; add: boolean; base: Item[]; el: HTMLDivElement | null } | null = null;
   /** Finished open lines (Enter / double-click): paths. */
   private opens: Seg[][] = [];
@@ -899,6 +936,8 @@ export class SketchTool implements Tool {
     guideLine: new THREE.LineDashedMaterial({ color: 0xff6fb5, dashSize: 1, gapSize: 1, depthTest: false, transparent: true }),
     guideHover: new THREE.LineDashedMaterial({ color: 0xffffff, dashSize: 1, gapSize: 1, depthTest: false, transparent: true }),
     guideSel: new THREE.LineDashedMaterial({ color: 0xffd166, dashSize: 1, gapSize: 1, depthTest: false, transparent: true }),
+    /** Right drag's cut line and the segments it would delete. */
+    slash: new THREE.LineBasicMaterial({ color: 0xff4d4d, depthTest: false, transparent: true }),
   };
 
   constructor(
@@ -1690,6 +1729,7 @@ export class SketchTool implements Tool {
 
   move(e: PointerEvent): void {
     this.last = e;
+    if (this.slash) return this.dragSlash(e);
     if (this.boxSel) return this.dragBox(e);
     if (this.mode === "scan") {
       const q = this.planeAt(e), dr = this.scanDrag;
@@ -1765,6 +1805,16 @@ export class SketchTool implements Tool {
         }
         const q = this.planeAt(e), g = sc.grab!;
         if (!q) return;
+        if (sc.handle === "e0" || sc.handle === "e1") {
+          // A path end: lengthened by how far the cursor has gone along the way it heads out (Shift: both ends alike); in grid steps when snapping
+          const k = sc.handle === "e0" ? 0 : 1, step = this.host.snapStep(e);
+          let v = sc.eGrab[k] + dot(sub(q, g), sc.eDir!);
+          if (step > 0) v = Math.round(v / step) * step;
+          sc.e = e.shiftKey ? [v, v] : k ? [sc.eGrab[0], v] : [v, sc.eGrab[1]];
+          sc.last = { k, both: e.shiftKey };
+          this.reshape();
+          return;
+        }
         if (sc.handle === "rot") {
           // Rotate: by the cursor's turn about the centre; when snapping, 15° steps
           let deg = ((sc.a0 + Math.atan2(q[1] - sc.c[1], q[0] - sc.c[0]) - Math.atan2(g[1] - sc.c[1], g[0] - sc.c[0])) * 180) / Math.PI;
@@ -2043,22 +2093,34 @@ export class SketchTool implements Tool {
     const pts = this.selected.flatMap((it) => (it.kind === "loop" ? loopPolygon(this.loops[it.i]) : this.opens[it.i].flatMap((g) => [...segPoints(g), g.b])));
     const ext: P = [Math.max(...pts.map((p) => Math.abs(p[0] - c[0]))), Math.max(...pts.map((p) => Math.abs(p[1] - c[1])))];
     const curves = this.selected.some((it) => (it.kind === "loop" ? this.loops[it.i].kind === "circle" || (this.loops[it.i] as { segs: Seg[] }).segs.some((g) => g.kind === "arc") : this.opens[it.i].some((g) => g.kind === "arc")));
-    this.scaling = { c, ext, kx: 1, ky: 1, ang: 0, curves, loops: this.loops, opens: this.opens, snap: JSON.stringify(this.state()), handle: null, grab: null, k0: [1, 1], a0: 0, hover: null };
+    const lone = this.selected.length === 1 && this.selected[0].kind === "open" ? this.opens[this.selected[0].i] : null;
+    const ends = !!lone && !same(lone[0].a, lone[lone.length - 1].b);
+    this.scaling = { c, ext, kx: 1, ky: 1, ang: 0, curves, loops: this.loops, opens: this.opens, snap: JSON.stringify(this.state()), handle: null, grab: null, k0: [1, 1], a0: 0, hover: null, ends, e: [0, 0], eGrab: [0, 0], last: null };
     this.update();
   }
 
   /** Where a handle of the scale / rotate gizmo is (in the plane) — turned with the selection. */
   handlePos(h: Handle): P {
+    if (h === "e0" || h === "e1") {
+      const o = this.opens[this.selected[0].i];
+      return h === "e0" ? o[0].a : o[o.length - 1].b;
+    }
     const sc = this.scaling!, pad = HANDLE_PAD_PX * this.host.viewport.worldPerPixel(this.world(sc.c));
     const x = sc.ext[0] * sc.kx + pad, y = sc.ext[1] * sc.ky + pad;
     const d: P = h === "x" ? [x, 0] : h === "y" ? [0, y] : h === "rot" ? [-x, y] : [x, y];
     return rotP(add(sc.c, d), sc.c, sc.ang);
   }
 
+  /** Where a lone path's end (0: start, 1: end) heads out, along its last segment. */
+  private endOut(k: 0 | 1): P {
+    const o = this.opens[this.selected[0].i];
+    return k ? endDir(o[o.length - 1]) : endDir(revSeg(o[0]));
+  }
+
   /** The handle under the cursor. */
   private handleAt(e: PointerEvent): Handle | null {
     const vp = this.host.viewport;
-    for (const h of ["xy", "rot", "x", "y"] as Handle[]) {
+    for (const h of [...(this.scaling?.ends ? ["e1", "e0"] : []), "xy", "rot", "x", "y"] as Handle[]) {
       const s = vp.toScreen(this.world(this.handlePos(h)));
       if (Math.hypot(s.x - e.clientX, s.y - e.clientY) <= HANDLE_PX) return h;
     }
@@ -2086,6 +2148,10 @@ export class SketchTool implements Tool {
     const seg = (g: Seg) => (ang ? mapSeg(scaleSeg(g, c, kx, ky), (p) => rotP(p, c, ang)) : scaleSeg(g, c, kx, ky));
     this.loops = sc.loops.map((l, i) => (sel("loop", i) ? (ang ? rotLoop(scaleLoop(l, c, kx, ky), c, ang) : scaleLoop(l, c, kx, ky)) : l));
     this.opens = sc.opens.map((o, i) => (sel("open", i) ? o.map(seg) : o));
+    if (sc.ends && (sc.e[0] || sc.e[1])) {
+      const i = this.selected[0].i;
+      this.opens[i] = extendPath(this.opens[i], sc.e[0], sc.e[1]);
+    }
     this.version++;
     this.update();
     return true;
@@ -2095,7 +2161,7 @@ export class SketchTool implements Tool {
     const sc = this.scaling;
     if (!sc) return;
     this.scaling = null;
-    if (apply && (Math.abs(sc.kx - 1) > 1e-12 || Math.abs(sc.ky - 1) > 1e-12 || Math.abs(sc.ang) > 1e-12)) this.pushUndo(sc.snap);
+    if (apply && (Math.abs(sc.kx - 1) > 1e-12 || Math.abs(sc.ky - 1) > 1e-12 || Math.abs(sc.ang) > 1e-12 || sc.e[0] || sc.e[1])) this.pushUndo(sc.snap);
     else {
       this.loops = sc.loops;
       this.opens = sc.opens;
@@ -2903,6 +2969,94 @@ export class SketchTool implements Tool {
     this.update();
   }
 
+  /** Right press: a cut line may start (not while mirroring / scaling, nor when a right drag moves the view — Settings → Keys). */
+  rightDown(e: PointerEvent): void {
+    this.slash = null;
+    const g = dragGesture(e), a = this.planeAt(e);
+    if (!a || this.mirroring || this.scaling || (g && navAction(this.host.viewport.nav, g))) return;
+    this.slash = { sx: e.clientX, sy: e.clientY, a, b: a, moved: false, hits: [] };
+  }
+
+  private dragSlash(e: PointerEvent): void {
+    const sl = this.slash!;
+    if (!(e.buttons & 2)) {
+      // (let go off the view: dropped)
+      this.slash = null;
+      return this.update();
+    }
+    const b = this.planeAt(e);
+    if (!b) return;
+    if (!sl.moved && Math.hypot(e.clientX - sl.sx, e.clientY - sl.sy) < DRAG_PX) return;
+    sl.moved = true;
+    sl.b = b;
+    sl.hits = this.slashHits(sl.a, b);
+    this.update();
+  }
+
+  /** Right let go: after a drag, the segments the cut line crossed deleted (true: no right click). */
+  rightUp(): boolean {
+    const sl = this.slash;
+    this.slash = null;
+    if (!sl?.moved) return false;
+    if (sl.hits.length) this.slashDelete(sl.hits);
+    else this.update();
+    return true;
+  }
+
+  /** The outlines' / paths' segments the line a–b crosses or touches (a circle: whole, j = -1). */
+  private slashHits(a: P, b: P): { item: Item; j: number }[] {
+    const cut: Curve = { kind: "line", a, b }, out: { item: Item; j: number }[] = [];
+    const hit = (c: Curve | undefined) => !!c && crossings(cut, c).length > 0;
+    this.loops.forEach((l, i) => {
+      if (l.kind === "circle") {
+        if (hit(curvesOf([l], [])[0])) out.push({ item: { kind: "loop", i }, j: -1 });
+      } else l.segs.forEach((g, j) => hit(curvesOf([], [g])[0]) && out.push({ item: { kind: "loop", i }, j }));
+    });
+    this.opens.forEach((o, i) => o.forEach((g, j) => hit(curvesOf([], [g])[0]) && out.push({ item: { kind: "open", i }, j })));
+    return out;
+  }
+
+  /** Delete these segments (one undo step): an outline cut open leaves its other sides as paths, a path cut in the middle two paths. */
+  private slashDelete(hits: { item: Item; j: number }[]): void {
+    if (this.moving) this.endMove(true);
+    this.pushUndo(JSON.stringify(this.state()));
+    this.version++;
+    const cutAt = (kind: Item["kind"], i: number) => new Set(hits.filter((h) => h.item.kind === kind && h.item.i === i).map((h) => h.j));
+    /** The runs of segments between the cut ones (closed: round past the end). */
+    const runs = (segs: Seg[], cut: Set<number>, closed: boolean): Seg[][] => {
+      const n = segs.length, start = closed ? [...cut][0] + 1 : 0, out: Seg[][] = [];
+      let run: Seg[] = [];
+      for (let k = 0; k < n; k++) {
+        const j = (start + k) % n;
+        if (cut.has(j)) {
+          if (run.length) out.push(run);
+          run = [];
+        } else run.push(segs[j]);
+      }
+      if (run.length) out.push(run);
+      return out;
+    };
+    const loops: Loop[] = [], opens: Seg[][] = [];
+    this.loops.forEach((l, i) => {
+      const cut = cutAt("loop", i);
+      if (!cut.size) loops.push(l);
+      else if (l.kind === "path") opens.push(...runs(l.segs, cut, true));
+    });
+    this.opens.forEach((o, i) => {
+      const cut = cutAt("open", i);
+      if (!cut.size) opens.push(o);
+      else opens.push(...runs(o, cut, false));
+    });
+    this.loops = loops;
+    this.opens = opens;
+    this.selected = [];
+    this.hoverItem = null;
+    this.roundPicks = [];
+    this.bridge = [];
+    this.host.toast(`Deleted ${hits.length} ${hits.length > 1 ? "lines" : "line"} — Ctrl+Z: undo`);
+    this.update();
+  }
+
   down(e: PointerEvent): void {
     if (e.button !== 0) return;
     if (this.mode === "guide") return this.guideClick(e);
@@ -2943,7 +3097,7 @@ export class SketchTool implements Tool {
       if (this.scaling) {
         const h = this.handleAt(e), q = this.planeAt(e);
         if (!h || !q) return this.endScale(true); // (a click away from the handles: done)
-        Object.assign(this.scaling, { handle: h, grab: q, k0: [this.scaling.kx, this.scaling.ky], a0: this.scaling.ang });
+        Object.assign(this.scaling, { handle: h, grab: q, k0: [this.scaling.kx, this.scaling.ky], a0: this.scaling.ang, eGrab: [...this.scaling.e], eDir: h === "e0" ? this.endOut(0) : h === "e1" ? this.endOut(1) : undefined });
         return this.update();
       }
       const pt = this.splineHandleAt(e);
@@ -3457,6 +3611,14 @@ export class SketchTool implements Tool {
     }
     if (this.mode === "select") {
       // Select: a % scales the selection about its centre (also without S); dx,dy moves it exactly.
+      const lastEnd = this.scaling?.last;
+      if (lastEnd && vals.length === 1) {
+        // (after dragging a path end: how far to extend it — Shift-dragged: both ends)
+        const sc = this.scaling!;
+        sc.e = lastEnd.both ? [vals[0], vals[0]] : lastEnd.k ? [sc.e[0], vals[0]] : [vals[0], sc.e[1]];
+        this.reshape();
+        return this.endScale(true);
+      }
       if (this.selected.length && vals.length === 1) {
         if (!(vals[0] > 0)) return this.update();
         if (!this.scaling) this.startScale();
@@ -3552,10 +3714,12 @@ export class SketchTool implements Tool {
     if (this.scaling) {
       // While scaling / rotating: the overall % times X % / Y % (from the size before S), the turn.
       const sc = this.scaling;
-      return ask("Scale / rotate", [...scaleFields(sc.kx * 100, sc.ky * 100), { label: "Rotate (°)", value: (sc.ang * 180) / Math.PI }], ([s, x, y, a]) => {
+      const endFields = sc.ends ? [{ label: "Extend start (mm)", value: r4(sc.e[0]), focus: sc.last?.k === 0 }, { label: "Extend end (mm)", value: r4(sc.e[1]), focus: sc.last?.k === 1 }] : [];
+      return ask(sc.ends ? "Scale / rotate / extend" : "Scale / rotate", [...scaleFields(sc.kx * 100, sc.ky * 100), { label: "Rotate (°)", value: (sc.ang * 180) / Math.PI }, ...endFields], ([s, x, y, a, e0, e1]) => {
         const k = factors([s, x, y]);
         if (!k || !this.scaling) return;
         this.scaling.ang = rad(a || 0);
+        if (this.scaling.ends) this.scaling.e = [e0 || 0, e1 || 0];
         if (this.scaleTo(k[0], k[1])) this.endScale(true);
       });
     }
@@ -4048,6 +4212,18 @@ export class SketchTool implements Tool {
     for (const p of [this.first, this.arcEnd, this.anchor, ...this.thru]) if (p) dot(p);
     for (const it of this.selected) itemLines(it, this.mats.sel, this.mats.selPath);
     if (hoverOnly) itemLines(hoverOnly, this.mats.hover, this.mats.hoverPath);
+    // Right drag: the cut line and what it would delete, in red.
+    if (this.slash?.moved) {
+      for (const { item, j } of this.slash.hits) {
+        const l = item.kind === "loop" ? this.loops[item.i] : null;
+        if (l?.kind === "circle") pathLine([...loopPolygon(l), loopPolygon(l)[0]], this.mats.slash, PATH_SEL_WIDTH);
+        else {
+          const g = l?.kind === "path" ? l.segs[j] : this.opens[item.i][j];
+          pathLine([...segPoints(g), g.b], this.mats.slash, PATH_SEL_WIDTH);
+        }
+      }
+      pathLine([this.slash.a, this.slash.b], this.mats.slash, 1.5);
+    }
     // Select: the selected Curves' control points, to drag (the one under the cursor / dragged bigger); a Curve's control lines.
     if (this.mode === "select") {
       for (const it of this.selected) {
@@ -4247,9 +4423,22 @@ export class SketchTool implements Tool {
           objs.push(m);
         }
       }
+      // A lone path's ends (orange): drag one to extend it, Shift: both
+      if (sc.ends) {
+        for (const h of ["e0", "e1"] as Handle[]) {
+          const p = this.handlePos(h), size = w * (sc.hover === h || sc.handle === h ? 8 : 6);
+          const shape = ([[0, -size], [size, 0], [0, size], [-size, 0]] as P[]).map((d) => add(p, d));
+          const m = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(shape.map(([u, v]) => new THREE.Vector2(u, v)))), this.gizmoMat(0xff9f40, "fill"));
+          m.matrixAutoUpdate = false;
+          m.matrix.makeBasis(this.frame.x, this.frame.y, this.frame.z).setPosition(this.frame.origin);
+          objs.push(m);
+        }
+      }
       const deg = (sc.ang * 180) / Math.PI, turn = `Rotate ${num(Math.abs(deg) < 1e-9 ? 0 : deg)}°`;
       const size = Math.abs(sc.kx - sc.ky) < 1e-9 ? `Scale ${num(sc.kx * 100)}%` : `Scale X ${num(sc.kx * 100)}% · Y ${num(sc.ky * 100)}%`;
-      hud = (sc.handle ?? sc.hover) === "rot" ? `${turn}${sc.handle ? ` · ${vp.stepTip("15° steps")}` : ""}` : Math.abs(deg) > 1e-9 ? `${size} · ${turn}` : size;
+      const onEnd = (sc.handle ?? sc.hover) === "e0" || (sc.handle ?? sc.hover) === "e1";
+      const ext = Math.abs(sc.e[0] - sc.e[1]) < 1e-9 ? `Extend both ends ${num(sc.e[0])} mm` : `Extend start ${num(sc.e[0])} · end ${num(sc.e[1])} mm`;
+      hud = onEnd ? (sc.handle ? ext : "Drag: extend this end · Shift+drag: both ends") : (sc.handle ?? sc.hover) === "rot" ? `${turn}${sc.handle ? ` · ${vp.stepTip("15° steps")}` : ""}` : Math.abs(deg) > 1e-9 ? `${size} · ${turn}` : size;
     }
     // Moving (G): the gizmo, as the app's — X (red) / Y (green) arrows, the XY square (yellow); the part under the cursor bigger.
     const mv = this.moving;
@@ -4340,7 +4529,9 @@ export class SketchTool implements Tool {
     }
     vp.setOverlay(objs);
     const atCursor = !sc && !moveAt && !gripAt && !!c;
-    this.host.hud(this.typed ? `⌨ ${this.typed}_` : hud, sc ? this.world(this.handlePos((sc.handle ?? sc.hover) === "rot" ? "rot" : "xy")) : moveAt ? this.world(moveAt) : gripAt ? this.world(gripAt) : c ? this.world(c) : rh ? this.world(rh.q) : undefined, atCursor && hudAway ? this.world(hudAway) : undefined);
+    const sl = this.slash?.moved ? this.slash : null;
+    if (sl) this.host.hud(sl.hits.length ? `Cut: ${sl.hits.length} ${sl.hits.length > 1 ? "lines" : "line"} — let go to delete` : "Cut: drag across lines to delete them", this.world(sl.b), this.world(sl.a));
+    else this.host.hud(this.typed ? `⌨ ${this.typed}_` : hud, sc ? this.world(this.handlePos((sc.handle ?? sc.hover) === "rot" ? "rot" : "xy")) : moveAt ? this.world(moveAt) : gripAt ? this.world(gripAt) : c ? this.world(c) : rh ? this.world(rh.q) : undefined, atCursor && hudAway ? this.world(hudAway) : undefined);
     // The 3D corner view frames the model and the sketch — again after each change (moved / scaled: once let go).
     if (this.insetVersion !== this.version && !this.drag?.moved && !this.scaling?.handle && !this.moving?.handle) {
       this.insetVersion = this.version;
@@ -4406,8 +4597,8 @@ export class SketchTool implements Tool {
     const tips: Record<Mode, string> = {
       select: this.mirroring ? "Mirror: point at a mark beyond a side (red ±X, green ±Y) to see the copy there, click to keep it · Esc / right click / a click elsewhere: cancel"
         : this.moving ? `Move: drag the red arrow (X), the green (Y) or the yellow square (free) — ${this.host.viewport.stepTip("grid steps, catches on points")} · Tab / type dx,dy + Enter: exact · Enter / click elsewhere: done · Esc / right click: cancel`
-        : this.scaling ? `Scale / rotate: drag the red square (X), green (Y), the yellow ring (even)${this.scaling.curves ? " — unevenly, arcs / circles become freeform curves" : ""} or the blue ring (rotate) — ${this.host.viewport.stepTip("round steps, 15°")} · Tab: exact %, ° · Enter / click elsewhere: apply · Esc / right click: cancel`
-        : nSel ? `${nSel} selected${this.splineHandles().length ? " · drag the blue points (Curves, arcs) to reshape" : ""} · drag to move (${this.host.viewport.stepTip("grid steps, catches on points")}), G: move gizmo, or type dx,dy + Enter · S: scale / rotate (or type a % + Enter) · M: mirror · Shift+D: duplicate · J: join · Shift+click: add / remove · Del: delete` : this.selGuides.length ? `${this.selGuides.length > 1 ? `${this.selGuides.length} guide lines` : "Guide line"} selected · Del: remove · Shift+D: a copy, slid off it · Shift+click: add / remove` : "Click an outline, a path or a guide line to select it · Shift+click to add more · drag a face object / path from the Bodies panel onto the view to edit it here",
+        : this.scaling ? `Scale / rotate: drag the red square (X), green (Y), the yellow ring (even)${this.scaling.curves ? " — unevenly, arcs / circles become freeform curves" : ""} or the blue ring (rotate)${this.scaling.ends ? " · drag an orange path end: extend it (Shift: both ends)" : ""} — ${this.host.viewport.stepTip("round steps, 15°")} · Tab: exact %, °${this.scaling.ends ? ", mm" : ""} · Enter / click elsewhere: apply · Esc / right click: cancel`
+        : nSel ? `${nSel} selected${this.splineHandles().length ? " · drag the blue points (Curves, arcs) to reshape" : ""} · drag to move (${this.host.viewport.stepTip("grid steps, catches on points")}), G: move gizmo, or type dx,dy + Enter · S: scale / rotate (or type a % + Enter) · M: mirror · Shift+D: duplicate · J: join · Shift+click: add / remove · Del: delete` : this.selGuides.length ? `${this.selGuides.length > 1 ? `${this.selGuides.length} guide lines` : "Guide line"} selected · Del: remove · Shift+D: a copy, slid off it · Shift+click: add / remove` : "Click an outline, a path or a guide line to select it · Shift+click to add more · right drag across lines: delete them · drag a face object / path from the Bodies panel onto the view to edit it here",
       line: this.first ? "Click the next point (near a circle / arc: where the line just touches it) · click the start point to close · Enter / double-click: done (left open: a path) · type a length + Enter" : "Click the first point (corners, middles, crossings, centres snap) · type x,y + Enter",
       arc: !this.first ? "Click where the arc starts"
         : this.arcR ? `R ${num(this.arcR)} set — move the mouse to the side the arc should ${this.path.length ? "turn" : "bulge"}, then click (or Enter: place it, done) · Esc: clear R`

@@ -192,6 +192,10 @@ import {
   hullSpheres,
   sphereOf,
   type ShapePrint,
+  extendEnds,
+  extendPath,
+  scrapeSurface,
+  scrapeSplit,
 } from "./kernel";
 import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
 import { Viewport, sameItem, type Pick as VpPick, type SelItem, type SelMode, type TransformResult, type GizmoFrame, type SnapKind } from "./viewport";
@@ -853,6 +857,7 @@ export class App implements ToolHost {
       ["edit.circular", "circular", "Circular copy: copies round an axis — the X / Y / Z axis, a guide line or a circle edge"],
       ["op.sweep", "sweep", "Sweep a flat face along a path or guide line"],
       ["op.loft", "loft", "Loft: a solid through two or more closed outlines — paths or flat faces (a circle to a slot above it)"],
+      ["op.scrape", "scrape", "Scrape: like a clay loop tool — select a path (the blade), then click the path to slide it along (the route): the solid is cut there"],
       ["edit.array", "array", "Array copy: several copies in a row — copies, gap between them, direction (to change an array later: its icon in the Bodies panel); with a path selected too (or click a path in its panel): copies along the path"],
     ];
     for (const [cmd, icon, title] of items) {
@@ -1036,6 +1041,7 @@ export class App implements ToolHost {
       case "op.fitPaths": return this.fitToPaths();
       case "op.thicken": return this.opThicken();
       case "op.hull": return this.opHull();
+      case "op.scrape": return this.opScrape();
       case "op.cut": return this.startCut();
       case "op.splitFace": return this.startSplitFace();
       case "tool.guide": return this.startGuide();
@@ -1536,6 +1542,7 @@ export class App implements ToolHost {
     c.addEventListener("pointerdown", (e) => {
       if (e.button === 0 && !e.altKey) this.chord = null; // (a click in the viewport: drawing with the first key's tool)
       if (e.button === 2) {
+        this.tool?.rightDown?.(e);
         const toolTakes = !!this.tool?.rightClick;
         this.rightDownAt = (this.tool && !toolTakes) || this.op || this.viewport.gizmoHot ? null : { x: e.clientX, y: e.clientY };
         return;
@@ -1545,7 +1552,7 @@ export class App implements ToolHost {
         this.tool.down(e);
         return;
       }
-      if (this.op?.spec.pick) {
+      if (this.op?.spec.pick && !this.viewport.gizmoHot) {
         this.downAt = { x: e.clientX, y: e.clientY }; // a click picks (see pointerup)
         return;
       }
@@ -1567,6 +1574,7 @@ export class App implements ToolHost {
       if (e.button === 2) {
         const d = this.rightDownAt;
         this.rightDownAt = null;
+        if (this.tool?.rightUp?.(e)) return; // (a drag the tool used: Sketch's cut line)
         if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5) {
           if (this.tool?.rightClick) this.tool.rightClick(e);
           else this.rightClick(e);
@@ -2464,6 +2472,7 @@ export class App implements ToolHost {
 
   private closeOpPanel(): void {
     clearTimeout(this.op?.dragTimer);
+    this.viewport.setTurnGizmos([]); // (Scrape's)
     if (this.op?.job) this.bgKernel.cancel(); // (stops what it's working on at once)
     this.op = null;
     this.hud(null);
@@ -4087,6 +4096,107 @@ export class App implements ToolHost {
   }
 
   /**
+   * Scrape (no key yet — the corner tools, the / list): like a clay loop tool. The selected path is the blade; the panel
+   * waits for a click on another path, the route (two paths selected: the first the blade, the second the route). The
+   * blade is slid along the route without turning, from where it lies, and each solid it cuts right through is split
+   * there — the largest piece kept, the rest taken away. Before Apply each path turns with its own rotate gizmo (about its
+   * middle), the cut following — while a gizmo is dragged, a draft: the paths turned and the blade's surface shown, no
+   * cut (a big solid's split can take seconds); the exact cut once let go, and always on Apply. Apply: one undo step — the
+   * paths stay, turned as shown.
+   */
+  private opScrape(bladeId?: number, routeId: number | null = null): void {
+    if (bladeId === undefined) {
+      const paths = [...new Set(this.selection.map((x) => x.body))].filter((id) => this.doc.get(id)?.kind === "path");
+      if (!paths.length) return this.toast("Scrape: select the blade first — a path (then click the path to slide it along)", "error");
+      bladeId = paths[0];
+      routeId = paths[1] ?? null;
+    }
+    const blade = this.doc.get(bladeId), route = routeId === null ? undefined : this.doc.get(routeId);
+    if (!blade || blade.kind !== "path") return;
+    const middle = (w: Wire): V3 => { const [lo, hi] = w.boundingBox.bounds; return [0, 1, 2].map((i) => (lo[i] + hi[i]) / 2) as V3; };
+    const bladeAt = middle(blade.shape as Wire), routeAt = route ? middle(route.shape as Wire) : null;
+    /** A path turned by its gizmo (hidden fields: axis x / y / z, degrees). */
+    const turned = (w: Wire, at: V3, v: Record<string, number>, k: "b" | "r"): Wire =>
+      v[k + "a"] ? rotateShape(w, v[k + "a"], at, [v[k + "x"], v[k + "y"], v[k + "z"]]) : w;
+    const todo = "click the path to slide the blade along (the route)";
+    const take = (id: number | undefined) => {
+      const b = id === undefined ? undefined : this.doc.get(id);
+      if (!b) return;
+      if (b.kind !== "path") return this.toast("Scrape: the route must be a path", "error");
+      if (b.id === bladeId) return this.toast("Scrape: that's the blade — click the other path, the route", "error");
+      this.opScrape(bladeId, b.id);
+    };
+    const turnFields = (k: string): OpField[] => ["x", "y", "z", "a"].map((c) => ({ key: k + c, label: "", value: c === "z" ? 1 : 0, type: "hidden" as const }));
+    const spec: OpSpec = {
+      title: "Scrape",
+      label: "Scrape",
+      note: `Blade: ${blade.name}<br>Route: ${route ? route.name : "— click a path"}${route ? `<br><span class="op-help">Turn either with its gizmo — the cut follows</span>` : ""}`,
+      hint: `Scrape: ${route ? "drag a gizmo's ring to turn the blade or the route (Ctrl: free / 5° steps) · click another path to change the route · Enter apply · " : `${todo} · `}Esc cancel`,
+      fields: [...turnFields("b"), ...turnFields("r"), { key: "draft", label: "", value: 0, type: "hidden" }],
+      compute: (v) => {
+        if (!route) throw new OpWaiting(todo);
+        const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
+        const surface = scrapeSurface(bw, rw);
+        if (v.draft) {
+          // (a gizmo being dragged: the turned paths and the blade's surface — the cut once it's let go; Apply: exact)
+          const ghost = new Map<number, Shape>([[-1, surface]]);
+          if (v.ba) ghost.set(blade.id, bw as unknown as Shape);
+          if (v.ra) ghost.set(route.id, rw as unknown as Shape);
+          return { ghost, commit: () => spec.compute({ ...v, draft: 0 }).commit() };
+        }
+        const cut = new Map<number, Geom>();
+        for (const b of this.doc.bodies) {
+          if (b.kind !== "solid" || !isBrep(b) || b.locked || this.hidden.has(b.id)) continue;
+          const pieces = scrapeSplit(b.shape as Solid, surface);
+          if (pieces.length > 1) cut.set(b.id, pieces[0]);
+        }
+        if (!cut.size) throw new Error("Scrape: the blade doesn't cut right through a solid — slide it across one completely (move or turn the blade / route)");
+        const shapes = new Map<number, Geom>(cut);
+        if (v.ba) shapes.set(blade.id, bw);
+        if (v.ra) shapes.set(route.id, rw);
+        return {
+          ghost: new Map([...shapes].filter((e): e is [number, Shape] => !isMesh(e[1]))),
+          commit: () => {
+            this.doc.replaceShapes(shapes, "Scrape");
+            return { select: [...cut.keys()], solidMode: true };
+          },
+        };
+      },
+      pick: (e) => take(this.viewport.pick(e.clientX, e.clientY, "face")?.body),
+      pickBody: (id) => take(id),
+      hover: (e) => {
+        const hit = this.viewport.pick(e.clientX, e.clientY, "face"), b = hit && this.doc.get(hit.body);
+        const ok = b?.kind === "path" && b.id !== bladeId;
+        this.viewport.setHighlight(picked, ok ? { kind: "body", body: b!.id, id: 0 } : null);
+        this.viewport.canvas.style.cursor = ok ? "pointer" : b ? "not-allowed" : "crosshair";
+      },
+    };
+    const picked: SelItem[] = [{ kind: "body", body: blade.id, id: 0 }, ...(route ? [{ kind: "body" as const, body: route.id, id: 0 }] : [])];
+    this.startOp(spec);
+    this.viewport.setHighlight(picked, null);
+    if (!route) return;
+    // A rotate gizmo on each path: its turn into the hidden fields, the preview following
+    const op = this.op;
+    const onTurn = (k: "b" | "r") => (axis: V3, deg: number) => {
+      if (this.op !== op || !op) return;
+      for (const [c, x] of [["x", axis[0]], ["y", axis[1]], ["z", axis[2]], ["a", deg]] as const) {
+        const input = op.inputs.find((i) => i.dataset.key === k + c);
+        if (input) input.value = String(+x.toFixed(9));
+      }
+      this.hud(`${k === "b" ? "Blade" : "Route"} turned ${fmt(deg)}°`, new THREE.Vector3(...(k === "b" ? bladeAt : routeAt!)));
+      if (op.inputs.find((i) => i.dataset.key === "draft")?.value === "1") this.previewOp(); // (the draft: quick, at once)
+      else this.scheduleOpPreview();
+    };
+    const onDrag = (dragging: boolean) => {
+      const input = this.op === op && op ? op.inputs.find((i) => i.dataset.key === "draft") : undefined;
+      if (!input) return;
+      input.value = dragging ? "1" : "0";
+      if (!dragging) this.previewOp(); // (let go: the exact cut at once)
+    };
+    this.viewport.setTurnGizmos([{ at: bladeAt, onTurn: onTurn("b"), onDrag }, { at: routeAt!, onTurn: onTurn("r"), onDrag }]);
+  }
+
+  /**
    * Thicken (from the / list — no button, no key): the selected faces — face objects, or a solid's faces (Face mode: a
    * loft's curved side) — each made a solid that thick, square to the surface: out (the way the face points), in, or
    * half each side; faces sharing edges one solid, their slabs meeting exactly (see thickenFaces). An armour plate: Fit to paths, Loft, Cut, its outer face thickened. The faces stay as they were.
@@ -4186,6 +4296,11 @@ export class App implements ToolHost {
     const curved = ids.filter((id) => { const b = this.doc.get(id)!; return isBrep(b) && !isPolyhedral(b.shape as Shape); });
     // Text (its letters, flat or pushed) keeps its shape: only the ring, scaling evenly
     const text = ids.every((id) => !!this.doc.get(id)!.text);
+    // One open path: an orange grip on each end — dragged, that end lengthened (Shift: both ends alike), after the scale
+    const one = ids.length === 1 ? this.doc.get(ids[0])! : null;
+    const lone = one && one.kind === "path" ? extendEnds(one.shape as Wire) : null;
+    /** How far each end is lengthened (Shift-dragged: both as the end grabbed, ek). */
+    const ext = (v: Record<string, number>): [number, number] => (v.eboth ? [v[v.ek ? "e1" : "e0"], v[v.ek ? "e1" : "e0"]] : [v.e0 || 0, v.e1 || 0]);
     // Typed values: about the bottom centre (the base stays put). The grips (as in SketchUp) on the outline box: a corner
     // scales evenly, an edge's middle along its two axes, a face's middle along one — the grip opposite stays put;
     // Shift while dragging (or "From the centre"): about the middle. Fixed point per axis: px / py / pz, -1 low side · 0 middle · 1 high side.
@@ -4239,6 +4354,17 @@ export class App implements ToolHost {
         shift: { key: "center", origin: centre, dir, unit: Math.hypot(...half) / 100 },
       });
     }
+    lone?.forEach((end, k) => drags.push({
+      origin: end.point, dir: end.out, key: k ? "e1" : "e0", look: "grip", color: "#ff9f40",
+      sets: () => ({ ek: k }),
+      // (on the scaled path's end, out by its length — the way it heads, scaled)
+      at: (v) => {
+        const f = factors(v), d = end.out.map((x, i) => x * f[i]), l = Math.hypot(...d) || 1, p = moved(v, end.point), e = ext(v)[k];
+        return p.map((x, i) => x + (d[i] / l) * e) as V3;
+      },
+      title: "Drag to lengthen this end of the path (Shift: both ends alike)",
+      shift: { key: "eboth", origin: end.point, dir: end.out, unit: 1 },
+    }));
     const outline = (v: Record<string, number>): [V3, V3][] => {
       const segs: [V3, V3][] = [];
       for (const i of [0, 1, 2]) {
@@ -4264,6 +4390,12 @@ export class App implements ToolHost {
           { key: "z", label: "Z (% or ±mm)", value: 100, step: 5, min: 0, mm: size[2] },
         ]),
         { key: "center", label: "From the centre (Shift while dragging a grip)", value: 0, type: "checkbox" },
+        ...(lone ? [
+          { key: "e0", label: "Extend start (mm)", value: 0, step: 1 },
+          { key: "e1", label: "Extend end (mm)", value: 0, step: 1 },
+          { key: "eboth", label: "Both ends alike (Shift while dragging an end)", value: 0, type: "checkbox" as const },
+          { key: "ek", label: "", value: 1, type: "hidden" as const },
+        ] : []),
         { key: "px", label: "", value: 0, type: "hidden" },
         { key: "py", label: "", value: 0, type: "hidden" },
         { key: "pz", label: "", value: -1, type: "hidden" },
@@ -4283,6 +4415,12 @@ export class App implements ToolHost {
           .multiply(new THREE.Matrix4().makeScale(...f))
           .multiply(new THREE.Matrix4().makeTranslation(-pivot[0], -pivot[1], -pivot[2]));
         this.setDimMove(new Map(ids.map((id) => [id, { matrix }])));
+        const [e0, e1] = ext(v);
+        if (lone && (e0 || e1)) {
+          // A path end lengthened: the real path previewed (quick), after the scale
+          const id = ids[0], made = extendPath(scaled(this.doc.get(id)!.shape) as Wire, e0, e1);
+          return { ghost: new Map([[id, made as unknown as Shape]]), commit: () => this.replaceOutcome(new Map([[id, made]]), f.every((k) => Math.abs(k - 1) < 1e-9) && !shifted ? "Extend path" : "Scale").commit() };
+        }
         return {
           ghost: new Map(),
           xform: { ids, matrix },
@@ -10280,7 +10418,7 @@ async function boot(): Promise<void> {
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
-    (window as unknown as { ydddKernel: object }).ydddKernel = { shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
+    (window as unknown as { ydddKernel: object }).ydddKernel = { scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));
     if (stress > 0) app.loadStressScene(Math.min(stress, 50000));

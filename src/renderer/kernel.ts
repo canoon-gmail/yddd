@@ -7177,6 +7177,58 @@ export function pathEnds(path: Wire): { point: V3; dir: V3 }[] {
   return ends.filter((a) => ends.filter((b) => near(a.point, b.point)).length === 1);
 }
 
+/** Shortest a line / arc is left when a path end is pulled back (mm). */
+const EXTEND_MIN = 0.01;
+
+/** extendPath's two ends (its start, its end) — each point and the way it heads out; null: closed, or a curve it can't take. */
+export function extendEnds(path: Wire): { point: V3; out: V3 }[] | null {
+  try {
+    const sk = sketchOfShape(path, "Path"), ends = pathEnds(path);
+    if (sk.loops.length || sk.opens.length !== 1 || ends.length !== 2) return null;
+    const o = sk.opens[0];
+    return [segStart(o[0]), segEnd(o[o.length - 1])].map((p) => {
+      const e = ends.reduce((b, x) => (Math.hypot(...sub3(x.point, p)) < Math.hypot(...sub3(b.point, p)) ? x : b));
+      return { point: e.point, out: e.dir.map((x) => -x) as V3 };
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * An open path lengthened by d0 mm at its start and d1 at its end (Scale's orange end grips; < 0: shortened): a line
+ * straight on, an arc round its own circle, a freeform curve by a straight line off its end (curves aren't shortened).
+ */
+export function extendPath(path: Wire, d0: number, d1: number): Wire {
+  const sk = sketchOfShape(path, "Path");
+  if (sk.loops.length || sk.opens.length !== 1) throw new Error("Extend: the path is closed");
+  const lengthen = (segs: SketchSeg[], d: number): SketchSeg[] => {
+    const g = segs[segs.length - 1], rest = segs.slice(0, -1);
+    if (g.kind === "line") {
+      const ab = sub3(g.b, g.a), l = Math.hypot(...ab), k = Math.max(l + d, EXTEND_MIN) / l;
+      return [...rest, { kind: "line", a: g.a, b: add3(g.a, ab.map((x) => x * k) as V3) }];
+    }
+    if (g.kind === "arc") {
+      // (turned on about the arc's own axis, a → m → b)
+      const c = circumcentre(g.a, g.m, g.b), ua = sub3(g.a, c), r = Math.hypot(...ua);
+      const n = norm3(cross3(ua, sub3(g.m, c))), u = norm3(ua), v = cross3(n, u), ub = sub3(g.b, c);
+      let sweep = Math.atan2(dot3(cross3(ua, ub), n), dot3(ua, ub));
+      if (sweep <= 1e-9) sweep += 2 * Math.PI;
+      const sw = Math.min(Math.max(sweep + d / r, EXTEND_MIN / r), 2 * Math.PI - 1e-3);
+      const at = (t: number): V3 => add3(c, add3(u.map((x) => x * r * Math.cos(t)) as V3, v.map((x) => x * r * Math.sin(t)) as V3));
+      return [...rest, { kind: "arc", a: g.a, m: at(sw / 2), b: at(sw) }];
+    }
+    if (d <= 0) return segs;
+    const end = segEnd(g), from = [...g.pts].reverse().find((p) => Math.hypot(...sub3(p, end)) > 1e-9) ?? g.pts[0];
+    const t = norm3(sub3(end, from));
+    return [...segs, { kind: "line", a: end, b: add3(end, t.map((x) => x * d) as V3) }];
+  };
+  let segs = sk.opens[0];
+  if (d1) segs = lengthen(segs, d1);
+  if (d0) segs = lengthen(segs.map(revSketchSeg).reverse(), d0).map(revSketchSeg).reverse();
+  return sketchPath(segs);
+}
+
 /**
  * A path walked by length (Array along a path): its edges chained end to end from one end (a closed one: anywhere),
  * each sampled finely, so a distance along it — round arcs and curves too — gives a point and the way it runs there.
@@ -7555,6 +7607,63 @@ export function sweepFace(shape: Shape, faceId: number, path: Wire, toPath: bool
   const reversed = Math.hypot(...sub3(path.startPoint.toTuple() as V3, from.point)) > 1e-6;
   // outerWire / innerWires delete the face they are called on.
   return sweepLoops(face.clone().outerWire(), face.clone().innerWires(), path, round, endScale, reversed);
+}
+
+/**
+ * Scrape (like a clay loop tool): the open curve `blade` slid along `route` without turning — from where it lies, not
+ * moved onto the route (a fixed frame: turning with the route, a blade far from its start swung round and missed the
+ * solid; a tilted one crashed OpenCascade) — as one surface.
+ */
+export function scrapeSurface(blade: Wire, route: Wire): Shape {
+  if (!pathEnds(route).length) throw new Error("Scrape: the route must be an open path (it has no ends)");
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const b = keep(new oc.BRepOffsetAPI_MakePipeShell(route.wrapped));
+    b.SetMode(keep(new oc.gp_Ax2(keep(new oc.gp_Pnt(0, 0, 0)), keep(new oc.gp_Dir(0, 0, 1)))));
+    b.Add(blade.wrapped, false, false);
+    b.Build(keep(new oc.Message_ProgressRange()));
+    if (!b.IsDone()) throw new Error("Scrape: the blade could not be slid along the route");
+    return cast(b.Shape()) as Shape;
+  } finally {
+    for (const o of tmp) {
+      try {
+        o.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
+}
+
+/** `shape` split by Scrape's surface: its pieces, largest first (one: the surface doesn't cut right through it). */
+export function scrapeSplit(shape: Solid, surface: Shape): Solid[] {
+  const [lo, hi] = shape.boundingBox.bounds, [slo, shi] = surface.boundingBox.bounds;
+  if ([0, 1, 2].some((i) => shi[i] < lo[i] || slo[i] > hi[i])) return [shape];
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const split = keep(new oc.BRepAlgoAPI_Splitter());
+    const args = keep(new oc.NCollection_List_TopoDS_Shape()), tools = keep(new oc.NCollection_List_TopoDS_Shape());
+    args.Append(shape.wrapped);
+    tools.Append(surface.wrapped);
+    split.SetArguments(args);
+    split.SetTools(tools);
+    split.SetNonDestructive(true);
+    split.Build(keep(new oc.Message_ProgressRange()));
+    if (split.HasErrors()) throw new Error("Scrape: the geometry kernel could not cut the solid");
+    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid);
+    if (pieces.some((p) => !isValidShape(p))) throw new Error("Scrape: the cut is not a valid solid");
+    return pieces.map((p) => ({ p, v: solidVolume(p) })).sort((x, y) => y.v - x.v).map(({ p }) => p);
+  } finally {
+    for (const o of tmp) {
+      try {
+        o.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
 }
 
 /**

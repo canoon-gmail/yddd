@@ -80,6 +80,7 @@ export const COMMANDS: Command[] = [
     ["op.loft", "Loft: a solid through closed outlines (a circle to a slot)"],
     ["op.fitPaths", "Fit to paths: circles sized (belts made longer / shorter) to touch two paths — cross-sections between two outlines, then Loft"],
     ["op.thicken", "Thicken: a face (a loft's curved side, a face object) made a solid that thick — an armour plate"],
+    ["op.scrape", "Scrape: like a clay loop tool — a path (the blade) slid along another (the route) cuts the solid (sweep cut)"],
     ["op.hull", "Hull: two spheres wrapped in one skin — an ice-cream cone, a pill (a heart: Hull, Mirror, Union, Scale Y)"],
     ["op.cut", "Cut by guide or axis"],
     ["op.splitFace", "Split face by guide"],

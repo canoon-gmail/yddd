@@ -256,6 +256,7 @@ kbd {
 #op-panel h4 { margin: 0 0 8px; font-size: 13px; color: var(--accent-2); }
 #op-panel .op-note { font-size: 12px; line-height: 1.5; margin: -2px 0 6px; opacity: 0.85; }
 #op-panel label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+#op-panel label[hidden] { display: none; } /* (state kept with the values — Scale's fixed point, Scrape's turns: no empty rows) */
 #op-panel input {
   width: 110px; padding: 3px 6px; font: inherit; color: var(--text);
   background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
