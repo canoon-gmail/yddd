@@ -1615,6 +1615,16 @@ export class GuideTool implements Tool {
   private hoverAxis = -1;
   /** Guide from an axis: the solid under the cursor and its extent along the slide axis (for "· 50% across Box 1"). */
   private across: { name: string; lo: number; hi: number } | null = null;
+  /**
+   * Each solid's exact box, worked out once (for "· 50% across"): exact boxes aren't kept, and one on every pointer move over
+   * a big solid (~/test27.yddd, a 700 KB box union) kept the CPU busy while the guide slid.
+   */
+  private boxes = new WeakMap<object, [number[], number[]]>();
+  private boundsOf(shape: { boundingBox: { bounds: [number[], number[]] } }): [number[], number[]] {
+    let b = this.boxes.get(shape);
+    if (!b) this.boxes.set(shape, (b = shape.boundingBox.bounds));
+    return b;
+  }
   /** The reference is a world axis (not an edge): no face, so the guide may go either side. */
   private onAxis = false;
   /** Axis reference through this point: the origin for a world axis, a point on the guide for a guide parallel to one. */
@@ -1724,7 +1734,8 @@ export class GuideTool implements Tool {
   private axisHint(): string {
     const { k, slide } = this.axisOf(this.ref!);
     const name = (i: number) => `${"XYZ"[i]} (${["red", "green", "blue"][i]})`;
-    const other = k === 2 ? ` — press ${"XY"[1 - slide]} to move along ${"XY"[1 - slide]} instead` : "";
+    const other = k === 2 ? ` — press ${"XY"[1 - slide]} to move along ${"XY"[1 - slide]} instead`
+      : slide === 2 ? ` — ← / → to move along ${"XY"[1 - k]} instead` : " — ↑ / ↓ to move up along Z instead";
     return `Guide parallel to the ${"XYZ"[k]} ${this.fromGuide ? "guide" : "axis"}, moving along ${name(slide)}${other} · either side (${this.host.viewport.snapTip("points / grid")}) · type a distance or Tab for distance / count · Enter / click add · Esc cancel`;
   }
 
@@ -1790,8 +1801,8 @@ export class GuideTool implements Tool {
   /**
    * A world axis as a reference "edge": a long segment along it through the origin (or through `o`:
    * a guide parallel to that axis). X and Y guides slide on the ground (X along Y, Y along X — at the
-   * reference's height; G moves a guide anywhere else); a Z guide slides along X or Y, whichever faces
-   * the camera more. Either side, any distance.
+   * reference's height), or up along Z (↑ / ↓; ← / → back); a Z guide slides along X or Y, whichever faces
+   * the camera more (X / Y keys). Either side, any distance.
    */
   private axisRef(k: number, slideAxis?: number, o: THREE.Vector3 = this.axisO): RefEdge {
     const vp = this.host.viewport;
@@ -1913,7 +1924,7 @@ export class GuideTool implements Tool {
       inward[slide] = d < 0 ? -1 : 1;
       this.across = null;
       if (hit && hit.body.kind !== "mesh") {
-        const [lo, hi] = hit.body.shape.boundingBox.bounds;
+        const [lo, hi] = this.boundsOf(hit.body.shape);
         if (hi[slide] - lo[slide] > 1e-6) this.across = { name: hit.body.name, lo: lo[slide], hi: hi[slide] };
       }
       this.ref = { ...r, inward };
@@ -2031,6 +2042,16 @@ export class GuideTool implements Tool {
     if (pick >= 0 && this.axisOf(this.ref).k === 2) {
       // Guide from the Z axis: X / Y chooses which way it moves.
       this.ref = this.axisRef(2, pick);
+      if (this.lastEvent) this.move(this.lastEvent);
+      else this.draw();
+      this.updateHint();
+      return true;
+    }
+    const arrow = this.onAxis && /^Arrow(Up|Down|Left|Right)$/.test(e.key);
+    if (arrow && this.axisOf(this.ref).k !== 2) {
+      // Guide from the X / Y axis: ↑ / ↓ moves it up along Z, ← / → along the ground (an X guide along Y, a Y guide along X)
+      const k = this.axisOf(this.ref).k;
+      this.ref = this.axisRef(k, e.key === "ArrowUp" || e.key === "ArrowDown" ? 2 : 1 - k);
       if (this.lastEvent) this.move(this.lastEvent);
       else this.draw();
       this.updateHint();

@@ -30,6 +30,7 @@ import {
   offsetEdges,
   serializeShape,
   shellSolid,
+  splitByPlane,
   shellSteps,
   pushPullMany,
   scaleShape,
@@ -73,6 +74,8 @@ export type KernelJob =
   | { op: "boolean"; kind: BooleanOp; target: string; tools: string[] }
   /** Punch (see punchHoles): the solid and the flat faces drawn on it, as BREP text. */
   | { op: "punch"; target: string; flats: string[] }
+  /** Cut (by a guide / axis / path): the solid split by the plane through `point`, square to `normal` (see splitByPlane). */
+  | { op: "cut"; brep: string; point: V3; normal: V3 }
   | { op: "exportStep"; items: { brep: string; name: string }[] }
   | { op: "exportStl"; items: JobShape[]; quality: StlQuality }
   | { op: "export3mf"; items: (JobShape & { name: string })[]; quality: StlQuality }
@@ -113,6 +116,7 @@ export type KernelJobResult =
   | { op: "offsetEdges"; faces: JobSolid[] }
   | ({ op: "boolean" } & JobSolid)
   | ({ op: "punch" } & JobSolid)
+  | { op: "cut"; above: JobSolid | null; below: JobSolid | null }
   | ({ op: "pushpull" } & JobSolid)
   | { op: "scale"; shapes: JobSolid[] }
   | ({ op: "revolve" } & JobSolid)
@@ -178,6 +182,10 @@ async function run(job: KernelJob): Promise<KernelJobResult> {
       return { op: "boolean", ...made(booleanOp(job.kind, solidOf(job.target), job.tools.map(solidOf))) };
     case "punch":
       return { op: "punch", ...made(punchHoles(solidOf(job.target), job.flats.map(deserialize))) };
+    case "cut": {
+      const { above, below } = splitByPlane(solidOf(job.brep), job.point, job.normal);
+      return { op: "cut", above: above && made(above), below: below && made(below) };
+    }
     case "pushpull": {
       const shape = solidOf(job.brep);
       return { op: "pushpull", ...made(pushPullMany(shape, job.faces.map((i, k) => placeOf(shape.faces, i, job.prints?.[k], "face").hashCode), job.d)) };

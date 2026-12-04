@@ -4980,8 +4980,11 @@ export class App implements ToolHost {
   private opCut(ids: number[], line: CutLine, turn = 0): void {
     const bodies = ids.map((id) => this.doc.get(id)!);
     const many = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
-    // (many or heavy solids, e.g. a circular copy's 17 sweeps: ~3 s, behind the busy dialog counting them)
-    this.runBusy(this.heavy(bodies.filter((b) => b.kind !== "face")), `Cutting ${many(ids.length, "object")}…`, (say) => this.cutBodies(ids, line, say, turn));
+    // Solids cut in the background kernel (the window stays live, Stop ends it) behind the busy dialog — it shows only if
+    // it takes a moment; many or heavy solids (a circular copy's 17 sweeps: ~3 s) counted in it. Without the background
+    // kernel: heavy ones behind the dialog, the rest right here.
+    const solids = bodies.filter((b) => b.kind !== "face");
+    this.runBusy(solids.length > 0 && (this.bgKernel.ready || this.heavy(solids)), `Cutting ${many(ids.length, "object")}…`, (say) => this.cutBodies(ids, line, say, turn));
   }
 
   private async cutBodies(ids: number[], line: CutLine, say: ((text: string) => Promise<void>) | null, turn = 0): Promise<void> {
@@ -5004,7 +5007,10 @@ export class App implements ToolHost {
         const same = like.get(id);
         if (!same) {
           if (say && i) await say(`Cutting ${i + 1} of ${ids.length}…`);
-          halves.set(id, splitByPlane(this.solidOf(id, "Cut"), point, normal));
+          if (say && this.bgKernel.ready) {
+            const r = await this.bgKernel.run({ op: "cut", brep: serializeShape(this.solidOf(id, "Cut")), point, normal });
+            halves.set(id, { above: r.above && solidFrom(r.above), below: r.below && solidFrom(r.below) });
+          } else halves.set(id, splitByPlane(this.solidOf(id, "Cut"), point, normal));
           continue;
         }
         const src = halves.get(same.from)!;
@@ -5055,6 +5061,7 @@ export class App implements ToolHost {
       }
       cutOff.push(...uppers.values(), ...upperExtra.map((b) => (newGroup ? { ...b, group: newGroup } : b)));
     } catch (e) {
+      if (e instanceof JobCancelled) return this.toast("Stopped — nothing changed");
       this.toast(errorMessage(e), "error");
       return;
     }
