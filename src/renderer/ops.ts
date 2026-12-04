@@ -116,6 +116,8 @@ export interface OpSpec {
    */
   computeAsync?(values: Record<string, number>): Promise<OpOutcome>;
   remember?(values: Record<string, number>): void;
+  /** The panel closed, whichever way (Apply, Cancel, another tool): e.g. an extra kernel started for it ended. */
+  closed?(): void;
   /** One or more drag handles (see OpDrag). */
   drag?: OpDrag | OpDrag[];
   /**

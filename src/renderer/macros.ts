@@ -18,6 +18,7 @@ import {
   METRIC_SIZES,
   nutBoltParts,
   nutBoltPreview,
+  nutBoltCoil,
   loadTextFont,
   textFontReady,
   errorMessage,
@@ -43,7 +44,7 @@ import {
 import { scatter } from "./scatter";
 import { isBrep, withShape, type Body } from "./document";
 import { type SelItem, type ShownDimension } from "./viewport";
-import { JobCancelled, solidFrom } from "./kernelWorker";
+import { JobCancelled, KernelWorker, solidFrom } from "./kernelWorker";
 import { escapeHtml, fmt, isPro } from "./ui";
 import { OpWaiting, type OpField, type OpOutcome, type OpSpec } from "./ops";
 import { inGroupOf } from "./bodies";
@@ -336,7 +337,7 @@ export function openNutBolt(app: App): void {
   // Left to right, 5 mm apart (a big size: half its diameter), from beside what's there
   const places = (o: NutBolt): V3[] => {
     const corner = (2 * o.size.hex) / Math.sqrt(3) + 2 * o.clearance, gap = Math.max(5, o.size.d / 2);
-    const widths = [corner, corner, o.size.d + 2 * o.clearance, corner];
+    const widths = [corner, corner, o.size.d + 2 * o.clearance, corner, o.size.d];
     let x = right > -Infinity ? right + 10 : 0;
     return widths.map((w) => {
       const at: V3 = [x + w / 2, 0, 0];
@@ -345,32 +346,47 @@ export function openNutBolt(app: App): void {
     });
   };
   // The panel previews quick stand-ins (no thread: nutBoltPreview); Apply makes the real ones in the background
-  // kernel (~1.5 s) behind the busy dialog — Stop: nothing added
+  // kernel behind the busy dialog — Stop: nothing added. A second kernel, started as the panel opens (it loads in ~1–2 s,
+  // ready by Apply), makes the nut, thread cutter and trap while the first makes the bolt — the two big ones side by side
+  // (M8: bolt 3.3 s, cutter 2.8 s, nut 0.7 s one after another 6.8 s → ~3.5 s); ended when the panel closes / Apply's done.
+  let extra: KernelWorker | null = app.bgKernel.ready ? new KernelWorker(1) : null, applying = false;
+  const endExtra = () => {
+    extra?.dispose();
+    extra = null;
+  };
   const outcome = (o: NutBolt, solids: Shape[]): OpOutcome => ({
-    ghost: new Map(solids.map((s, i) => [-1 - i, s])),
-    commit: () => ({ select: [], then: () => make(o) }),
+    ghost: new Map([...solids, nutBoltCoil(o, places(o)[4]) as unknown as Shape].map((s, i) => [-1 - i, s])),
+    commit: () => ((applying = true), { select: [], then: () => make(o) }),
   });
   const make = (o: NutBolt) =>
     app.runBusy(true, `Making the ${o.size.name} nut and bolt…`, async () => {
       let solids: Solid[];
       try {
         if (!app.bgKernel.ready && !textFontReady()) await loadTextFont(); // (the thread cutter's size label)
-        solids = app.bgKernel.ready ? (await app.bgKernel.run({ op: "nutbolt", o, at: places(o) })).solids.map(solidFrom) : nutBoltParts(o, places(o));
+        const at = places(o);
+        if (app.bgKernel.ready && extra?.ready) {
+          const [bolt, rest] = await Promise.all([app.bgKernel.run({ op: "nutbolt", o, at, parts: [0] }), extra.run({ op: "nutbolt", o, at, parts: [1, 2, 3] })]);
+          solids = [...bolt.solids, ...rest.solids].map(solidFrom);
+        } else solids = app.bgKernel.ready ? (await app.bgKernel.run({ op: "nutbolt", o, at })).solids.map(solidFrom) : nutBoltParts(o, at);
       } catch (err) {
         return app.toast(err instanceof JobCancelled ? "Nut and bolt stopped — nothing added" : errorMessage(err), err instanceof JobCancelled ? undefined : "error");
+      } finally {
+        endExtra();
       }
       const { name } = o.size, group = app.uniqueGroupName(`Nut and bolt ${name}`);
       const names = [`Bolt ${name}×${fmt(o.length)}`, `Nut ${name}`, `Thread cutter ${name}`, `Nut trap ${name}`];
       const made = solids.map((s, i) => ({ ...app.doc.makeBody(s, names[i]), group }) as Body);
+      // (and a coil path for a spring: quick, made here)
+      made.push({ ...app.doc.makeBody(nutBoltCoil(o, places(o)[4]), `Coil ${name}`, "path"), group } as Body);
       app.doc.commit([...app.doc.bodies, ...made], `Nut and bolt ${name}`);
       app.setMode("body");
       app.setSelection(made.map((b) => ({ kind: "body", body: b.id, id: 0 })));
-      app.toast(`"${group}" in the Bodies panel: bolt, nut, thread cutter, nut trap — delete the ones you don't need`);
-    });
+      app.toast(`"${group}" in the Bodies panel: bolt, nut, thread cutter, nut trap, coil path — delete the ones you don't need`);
+    }, endExtra);
   app.startOp({
     title: "Nut and bolt",
     label: "Nut and bolt",
-    note: `<span class="op-help">Bolt, nut, thread cutter and nut trap — delete the ones you don't need. Subtract the thread cutter from a part for a threaded hole, the nut trap for a pocket a metal nut presses into. The preview draws the thread as a line — Apply makes it, the size on the thread cutter's top</span>`,
+    note: `<span class="op-help">Bolt, nut, thread cutter, nut trap and a coil path — delete the ones you don't need. Subtract the thread cutter from a part for a threaded hole, the nut trap for a pocket a metal nut presses into. For a spring, sweep a circle along the coil (Scale it longer / wider; its end grips take turns off). The preview draws the thread as a line — Apply makes it, the size on the thread cutter's top</span>`,
     fields: [
       { key: "size", label: "Size (ISO metric coarse)", type: "select", options: METRIC_SIZES.map((m) => `${m.name} (pitch ${fmt(m.pitch)})`), value: Math.min(d.size, METRIC_SIZES.length - 1) },
       { key: "length", label: "Bolt length (mm, under the head)", value: d.length, step: 1, min: 1 },
@@ -382,6 +398,10 @@ export function openNutBolt(app: App): void {
       return outcome(o, nutBoltPreview(o, places(o)));
     },
     remember: (v) => (app.nutBoltDefaults = { ...d, ...v }),
+    // (Cancel / another tool: the second kernel ended; Apply ends it when its parts are made)
+    closed: () => {
+      if (!applying) endExtra();
+    },
   });
 }
 

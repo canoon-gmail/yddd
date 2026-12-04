@@ -2476,7 +2476,9 @@ export class App implements ToolHost {
     clearTimeout(this.op?.dragTimer);
     this.viewport.setTurnGizmos([]); // (Scrape's)
     if (this.op?.job) this.bgKernel.cancel(); // (stops what it's working on at once)
+    const closed = this.op?.spec.closed;
     this.op = null;
+    closed?.();
     this.hud(null);
     this.viewport.showSnapMarker(null);
     this.positionHandle();
@@ -4602,6 +4604,11 @@ export class App implements ToolHost {
     let ids = this.selectedBodyIds().filter((id) => { const b = this.doc.get(id); return !!b && isBrep(b); });
     // (a straight path selected with them: the line)
     const selPath = this.selectedBodyIds().find((id) => this.straightPath(id));
+    // Only curved paths selected (Nut and bolt's coil): nothing to cut — said, no panel
+    const curved = this.selectedBodyIds().map((id) => this.doc.get(id)).filter((b) => b?.kind === "path" && !this.straightPath(b.id));
+    if (!ids.length && selPath === undefined && curved.length) {
+      return this.toast(`Cut: a path can't be cut — sweep a profile along "${curved[0]!.name}" first (e.g. a spring), then cut the solid`, "error");
+    }
     let line: CutLine | null = this.selGuide >= 0 ? this.selGuide : selPath !== undefined ? { path: selPath } : null;
     const bodyAt = (e: PointerEvent): number | null => this.viewport.pick(e.clientX, e.clientY, "body")?.body ?? null;
     // A guide line under the cursor, else a world axis line (X / Y / Z), else a straight path.
@@ -5150,12 +5157,13 @@ export class App implements ToolHost {
    * for the dialog (e.g. "Cutting 3 of 17…"), painted before the returned promise resolves — work
    * done in steps awaits it between them.
    */
-  runBusy(heavy: boolean, text: string, work: (say: ((text: string) => Promise<void>) | null) => void | Promise<void>): void {
+  runBusy(heavy: boolean, text: string, work: (say: ((text: string) => Promise<void>) | null) => void | Promise<void>, onStop?: () => void): void {
     if (!heavy) return void work(null);
     if (this.busyNow) return;
-    // (the background kernel's jobs can be stopped: Stop ends whatever it's doing — nothing changes)
+    // (the background kernel's jobs can be stopped: Stop ends whatever it's doing — nothing changes; `onStop`: an extra
+    // kernel working beside it ended too)
     let stopped = false;
-    const busy = this.showBusy(text, this.bgKernel.ready ? () => ((stopped = true), this.bgKernel.cancel()) : null);
+    const busy = this.showBusy(text, this.bgKernel.ready ? () => ((stopped = true), this.bgKernel.cancel(), onStop?.()) : null);
     const painted = () => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0)));
     const say = (t: string) => {
       busy.say(t);

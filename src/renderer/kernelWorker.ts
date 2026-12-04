@@ -54,16 +54,36 @@ export class KernelWorker {
   /** The watchdog's limit (STUCK_MS; the tests shorten it). */
   stuckMs = STUCK_MS;
 
-  constructor() {
-    window.addEventListener("message", (e) => {
-      if (e.data !== "yddd-kernel-port" || !e.ports[0]) return;
-      // (an older one asked for before the last restart: not used)
-      if (--this.asked > 0) return void e.ports[0].close();
-      this.attach(e.ports[0]);
-    });
-    window.yddd?.onKernelGone?.((reason) => this.restart(new Error(`the background kernel stopped (${reason})`)));
-    setInterval(() => this.watch(), 5000);
+  /** Ended for good (dispose): no restart, its messages ignored. */
+  private disposed = false;
+  private readonly onPort = (e: MessageEvent) => {
+    if (this.disposed || e.data !== (this.slot ? `yddd-kernel-port:${this.slot}` : "yddd-kernel-port") || !e.ports[0]) return;
+    // (an older one asked for before the last restart: not used)
+    if (--this.asked > 0) return void e.ports[0].close();
+    this.attach(e.ports[0]);
+  };
+  private readonly watchdog: ReturnType<typeof setInterval>;
+
+  /** `slot`: 0 the window's background kernel; 1… an extra one, run for a while beside it (ended with dispose). */
+  constructor(readonly slot = 0) {
+    window.addEventListener("message", this.onPort);
+    window.yddd?.onKernelGone?.((reason, gone) => gone === this.slot && !this.disposed && this.restart(new Error(`the background kernel stopped (${reason})`)));
+    this.watchdog = setInterval(() => this.watch(), 5000);
     this.spawn();
+  }
+
+  /** An extra kernel's work done: its process ended for good, jobs still waiting rejected (JobCancelled). */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.ready = false;
+    clearInterval(this.watchdog);
+    window.removeEventListener("message", this.onPort);
+    this.queue = [];
+    this.failAll(new JobCancelled());
+    if (this.port) this.port instanceof Worker ? this.port.terminate() : this.port.close();
+    this.port = null;
+    window.yddd?.kernelEnd?.(this.slot);
   }
 
   private spawn(): void {
@@ -73,7 +93,7 @@ export class KernelWorker {
     this.port = null;
     if (window.yddd?.kernelStart) {
       this.asked++;
-      window.yddd.kernelStart();
+      window.yddd.kernelStart(this.slot);
       return;
     }
     // (no main process to run it in a process of its own: a worker here)
@@ -142,6 +162,7 @@ export class KernelWorker {
 
   /** Its jobs failed with `e`, the process (or worker) ended and a fresh one started. */
   private restart(e: Error): void {
+    if (this.disposed) return;
     this.queue = [];
     this.failAll(e);
     this.restarting = true;

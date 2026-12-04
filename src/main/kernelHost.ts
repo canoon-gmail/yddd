@@ -8,21 +8,25 @@
 import { BrowserWindow, ipcMain, MessageChannelMain, type WebContents } from "electron";
 import * as path from "node:path";
 
-/** The hidden kernel window of each app window (by its webContents id). */
-const hosts = new Map<number, BrowserWindow>();
+/**
+ * The hidden kernel windows of each app window: by its webContents id and slot (0: its background kernel; more: extra
+ * kernels a job runs side by side for a while — Nut and bolt's parts).
+ */
+const hosts = new Map<string, BrowserWindow>();
+const keyOf = (ownerId: number, slot: number) => `${ownerId}:${slot}`;
 /** App windows whose closing ends their kernel process (hooked once each). */
 const hooked = new Set<number>();
 
-/** End the app window's kernel process, if it has one. */
-function endHost(ownerId: number): void {
-  const host = hosts.get(ownerId);
-  hosts.delete(ownerId);
+/** End the app window's kernel process in `slot`, if it has one. */
+function endHost(ownerId: number, slot: number): void {
+  const host = hosts.get(keyOf(ownerId, slot));
+  hosts.delete(keyOf(ownerId, slot));
   if (host && !host.isDestroyed()) host.destroy();
 }
 
-/** A fresh kernel process for `owner` (the old one ended): its end of the channel is sent when the page has loaded. */
-function startHost(owner: WebContents, url: string, threads: string | undefined): void {
-  endHost(owner.id);
+/** A fresh kernel process for `owner` in `slot` (the old one ended): its end of the channel is sent when the page has loaded. */
+function startHost(owner: WebContents, url: string, threads: string | undefined, slot: number): void {
+  endHost(owner.id, slot);
   const host = new BrowserWindow({
     show: false,
     webPreferences: {
@@ -34,19 +38,20 @@ function startHost(owner: WebContents, url: string, threads: string | undefined)
       backgroundThrottling: false,
     },
   });
-  hosts.set(owner.id, host);
-  const ownerId = owner.id;
+  const ownerId = owner.id, key = keyOf(ownerId, slot);
+  hosts.set(key, host);
   host.webContents.once("did-finish-load", () => {
-    if (hosts.get(ownerId) !== host || owner.isDestroyed()) return;
+    if (hosts.get(key) !== host || owner.isDestroyed()) return;
     const { port1, port2 } = new MessageChannelMain();
     host.webContents.postMessage("kernel-port", null, [port1]);
-    owner.postMessage("kernel-port", null, [port2]);
+    // (the app window's end with its slot: which of its kernels it is)
+    owner.postMessage("kernel-port", slot, [port2]);
   });
   // (gone for any other reason than being ended here: the app window starts another — see kernelWorker.ts)
   host.webContents.on("render-process-gone", (_e, details) => {
-    if (hosts.get(ownerId) !== host || owner.isDestroyed()) return;
-    hosts.delete(ownerId);
-    owner.send("kernel-gone", details.reason);
+    if (hosts.get(key) !== host || owner.isDestroyed()) return;
+    hosts.delete(key);
+    owner.send("kernel-gone", details.reason, slot);
     if (!host.isDestroyed()) host.destroy();
   });
   const q = threads ? `?threads=${encodeURIComponent(threads)}` : "";
@@ -55,13 +60,17 @@ function startHost(owner: WebContents, url: string, threads: string | undefined)
     hooked.add(ownerId);
     owner.once("destroyed", () => {
       hooked.delete(ownerId);
-      endHost(ownerId);
+      for (const k of [...hosts.keys()]) if (k.startsWith(`${ownerId}:`)) endHost(ownerId, +k.split(":")[1]);
     });
   }
 }
 
-/** `kernel-start` from an app window: a (fresh) kernel process for it. `baseUrl`: where the app's pages are served. */
+/**
+ * `kernel-start` from an app window: a (fresh) kernel process for it in a slot (0: its background kernel); `kernel-end`:
+ * an extra one's ended. `baseUrl`: where the app's pages are served.
+ */
 export function registerKernelHost(baseUrl: string): void {
   const base = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
-  ipcMain.on("kernel-start", (e) => startHost(e.sender, base + "kernel-host.html", process.env.YDDD_THREADS));
+  ipcMain.on("kernel-start", (e, slot?: number) => startHost(e.sender, base + "kernel-host.html", process.env.YDDD_THREADS, slot ?? 0));
+  ipcMain.on("kernel-end", (e, slot: number) => endHost(e.sender.id, slot));
 }

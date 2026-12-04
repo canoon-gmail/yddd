@@ -33,11 +33,16 @@ contextBridge.exposeInMainWorld("yddd", {
   setDirty: (dirty: boolean) => ipcRenderer.send("set-dirty", dirty),
   closeNow: () => ipcRenderer.send("close-now"),
   setMenuKeys: (keys: Record<string, string>) => ipcRenderer.send("menu-keys", keys),
-  /** A (fresh) background kernel process: its channel comes as a "yddd-kernel-port" window message (see kernelWorker.ts). */
-  kernelStart: () => ipcRenderer.send("kernel-start"),
-  /** The background kernel process died on its own (not ended on purpose). */
-  onKernelGone: (cb: (reason: string) => void) => {
-    ipcRenderer.on("kernel-gone", (_e, reason: string) => cb(reason));
+  /**
+   * A (fresh) background kernel process in `slot` (0: the background kernel; more: an extra one for a while): its channel
+   * comes as a "yddd-kernel-port" window message ("yddd-kernel-port:1" for slot 1… — see kernelWorker.ts).
+   */
+  kernelStart: (slot = 0) => ipcRenderer.send("kernel-start", slot),
+  /** An extra kernel process ended (its job done). */
+  kernelEnd: (slot: number) => ipcRenderer.send("kernel-end", slot),
+  /** A background kernel process died on its own (not ended on purpose). */
+  onKernelGone: (cb: (reason: string, slot: number) => void) => {
+    ipcRenderer.on("kernel-gone", (_e, reason: string, slot?: number) => cb(reason, slot ?? 0));
   },
   onMenu: (cb: (cmd: string) => void) => {
     ipcRenderer.on("menu", (_e, cmd: string) => cb(cmd));
@@ -46,4 +51,5 @@ contextBridge.exposeInMainWorld("yddd", {
 
 // The background kernel's channel (kernelHost.ts), handed on to the page — a MessagePort can't cross contextBridge,
 // a window message can carry it (the app window's end, or the hidden kernel window's)
-ipcRenderer.on("kernel-port", (e) => window.postMessage("yddd-kernel-port", "*", e.ports));
+// (the app window's end of an extra kernel's channel: with its slot)
+ipcRenderer.on("kernel-port", (e, slot?: number) => window.postMessage(slot ? `yddd-kernel-port:${slot}` : "yddd-kernel-port", "*", e.ports));

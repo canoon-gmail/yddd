@@ -7232,6 +7232,29 @@ export function extendEnds(path: Wire): { point: V3; out: V3 }[] | null {
  * An open path lengthened by d0 mm at its start and d1 at its end (Scale's orange end grips; < 0: shortened): a line
  * straight on, an arc round its own circle, a freeform curve by a straight line off its end (curves aren't shortened).
  */
+/**
+ * A sketch curve `cut` mm shorter at its end (at least EXTEND_MIN left): trimmed where that length along it ends — found
+ * by halving (each try a real length) — as the same curve, not refitted (the Nut and bolt coil: fewer turns).
+ */
+function trimmedSpline(g: Extract<SketchSeg, { kind: "spline" }>, cut: number): SketchSeg[] {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const whole = sketchSplineEdge(g.pts, g.w), want = Math.max(whole.length - cut, EXTEND_MIN);
+    const c = oc.BRep_Tool.Curve(whole.wrapped, 0, 0);
+    const upTo = (u: number) => cast(keep(new oc.BRepBuilderAPI_MakeEdge(keep(new oc.Geom_TrimmedCurve(c.returnValue, c.First, u, true, true)) as never)).Edge()) as Edge;
+    let lo = c.First, hi = c.Last;
+    for (let i = 0; i < 50 && hi - lo > 1e-12 * Math.max(1, Math.abs(c.Last)); i++) {
+      const mid = (lo + hi) / 2;
+      if (upTo(mid).length < want) lo = mid;
+      else hi = mid;
+    }
+    return sketchSegsOfEdge(upTo((lo + hi) / 2), "Path");
+  } finally {
+    tmp.forEach((o) => o.delete());
+  }
+}
+
 export function extendPath(path: Wire, d0: number, d1: number): Wire {
   const sk = sketchOfShape(path, "Path");
   if (sk.loops.length || sk.opens.length !== 1) throw new Error("Extend: the path is closed");
@@ -7251,7 +7274,8 @@ export function extendPath(path: Wire, d0: number, d1: number): Wire {
       const at = (t: number): V3 => add3(c, add3(u.map((x) => x * r * Math.cos(t)) as V3, v.map((x) => x * r * Math.sin(t)) as V3));
       return [...rest, { kind: "arc", a: g.a, m: at(sw / 2), b: at(sw) }];
     }
-    if (d <= 0) return segs;
+    if (d < 0) return [...rest, ...trimmedSpline(g, -d)];
+    if (d === 0) return segs;
     const end = segEnd(g), from = [...g.pts].reverse().find((p) => Math.hypot(...sub3(p, end)) > 1e-9) ?? g.pts[0];
     const t = norm3(sub3(end, from));
     return [...segs, { kind: "line", a: end, b: add3(end, t.map((x) => x * d) as V3) }];
@@ -7407,6 +7431,24 @@ function arcSpine(path: Wire): Wire {
   }
 }
 
+/**
+ * Whether a curved edge lies in one plane: 33 points along it evenly, and 64 more spaced unevenly (golden-ratio steps) —
+ * even ones alone can all fall on one plane (a coil sampled every half turn).
+ */
+function flatCurve(e: Edge): boolean {
+  const ts = [...Array.from({ length: 33 }, (_, i) => i / 32), ...Array.from({ length: 64 }, (_, k) => ((k + 1) * 0.6180339887498949) % 1)];
+  const pts = ts.map((t) => e.pointAt(t).toTuple() as V3);
+  const size = Math.max(1, ...pts.map((p) => Math.hypot(...sub3(p, pts[0]))));
+  for (let i = 1; i < 32; i++) {
+    const c = cross3(sub3(pts[i], pts[0]), sub3(pts[32], pts[0]));
+    if (Math.hypot(...c) > 1e-9) {
+      const n = norm3(c);
+      return pts.every((p) => Math.abs(dot3(sub3(p, pts[0]), n)) <= 1e-6 * size);
+    }
+  }
+  return true; // (its points in a line)
+}
+
 /** A flat freeform edge as arcs / lines end to end (see arcSpine); null if it isn't flat or won't fit. */
 function biarcs(e: Edge): Edge[] | null {
   // Its ends exactly on its vertices: two curves meeting at one vertex can end 0.0000004 mm apart (within its
@@ -7424,6 +7466,9 @@ function biarcs(e: Edge): Edge[] | null {
     if (Math.hypot(...c) > 1e-9) nrm = norm3(c);
   }
   if (!nrm || pts.some((p) => Math.abs(dot3(sub3(p, pts[0]), nrm!)) > 1e-6)) return null;
+  // (and points spaced unevenly: Nut and bolt's 16-turn coil sampled every 1/32 had them all half a turn apart, on one
+  // plane — taken as flat, cut into 4224 arcs, the sweep along them hung)
+  if (!flatCurve(e)) return null;
   const N = nrm;
   const out: Edge[] = [];
   /** An arc from A leaving along T, to B (a line when B is straight ahead), and how far `q` lies off it. */
@@ -7520,7 +7565,11 @@ function sweepLoops(outer: Wire, holes: Wire[], spine: Wire, round: boolean, end
     else lin.Set(0, 1, len, endScale);
     return lin.Trim(0, len, 1e-6);
   };
-  const opts = () => ({ transitionMode: (round ? "round" : "right") as "round" | "right", law: law() as never });
+  // A curve that isn't flat (a coil — Nut and bolt's, for a spring): swept in Frenet mode, its frame turning evenly along
+  // it; the default (corrected Frenet) crashed / hung OpenCascade on the M8 coil (16 turns), Frenet 0.18 s, exact. Flat
+  // curves are arcs by now (arcSpine) — and Frenet flips where one bends the other way. Broken: again the default way.
+  let frenet = path.edges.some((e) => e.geomType !== "LINE" && e.geomType !== "CIRCLE" && !flatCurve(e));
+  const opts = () => ({ transitionMode: (round ? "round" : "right") as "round" | "right", law: law() as never, frenet });
   const sweep = (w: Wire) => genericSweep(w, path, opts()) as Solid;
   // A ring (a face with holes): the outline and each hole swept as skins, closed with the profile at each end — not
   // the hole's solid cut out of the outline's (a cut between two freeform tubes: ~1.5 s, every preview change)
@@ -7528,7 +7577,15 @@ function sweepLoops(outer: Wire, holes: Wire[], spine: Wire, round: boolean, end
     const fast = sweptRing(outer, holes, (w) => genericSweep(w, path, opts(), true) as unknown as [Shape, Wire, Wire]);
     if (fast) return mergedStrips(fast);
   }
-  let solid = sweep(outer);
+  let solid: Solid;
+  try {
+    solid = sweep(outer);
+    if (frenet && !(isValidShape(solid) && solidVolume(solid) > 1e-9)) throw new Error("Frenet sweep broken");
+  } catch (e) {
+    if (!frenet) throw e;
+    frenet = false;
+    solid = sweep(outer);
+  }
   if (holes.length) solid = boolean("cut", solid, holes.map(sweep));
   if (!isValidShape(solid) || solidVolume(solid) <= 1e-9) throw new Error("Sweep: the result is not a valid solid — the profile may be too big for the path's bends");
   return mergedStrips(solid);
@@ -10037,6 +10094,23 @@ function stretchedSphere(shape: Solid, f: V3, center: V3): Solid | null {
   return isValidShape(solid) && Math.abs(solidVolume(solid) - want) <= 1e-6 * want ? solid : null;
 }
 
+/** A curved edge stretched (`map`: an affine map, e.g. a per-axis scale): its B-spline's control points mapped — exact. */
+function stretchedCurve(e: Edge, map: (p: V3) => V3): Edge {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const c = oc.BRep_Tool.Curve(e.wrapped, 0, 0);
+    const bs = oc.GeomConvert.CurveToBSplineCurve(keep(new oc.Geom_TrimmedCurve(c.returnValue, c.First, c.Last, true, true)) as never);
+    for (let i = 1; i <= bs.NbPoles(); i++) {
+      const p = keep(bs.Pole(i));
+      bs.SetPole(i, keep(new oc.gp_Pnt(...map([p.X(), p.Y(), p.Z()]))));
+    }
+    return cast(keep(new oc.BRepBuilderAPI_MakeEdge(bs as never)).Edge()) as Edge;
+  } finally {
+    tmp.forEach((o) => o.delete());
+  }
+}
+
 export function scaleShape<T extends Geom>(shape: T, f: V3, center: V3): T;
 export function scaleShape(shape: Geom, f: V3, center: V3): Geom {
   if (f.some((k) => !(k > 1e-6))) throw new Error("Scale must be greater than 0");
@@ -10047,10 +10121,11 @@ export function scaleShape(shape: Geom, f: V3, center: V3): Geom {
     return noteRigid(shape.clone().scale(k, center) as Shape, shape, [k, 0, 0, 0, k, 0, 0, 0, k], [center[0] * (1 - k), center[1] * (1 - k), center[2] * (1 - k)]);
   }
   if (shape instanceof Wire) {
-    // A path of straight lines stretches point by point; arcs would turn into ellipses.
-    if (shape.edges.some((e) => e.geomType !== "LINE")) throw new Error("Scale: a path with arcs can only be scaled evenly (the same % in X, Y and Z)");
+    // A path of straight lines stretches point by point, a curve by its control points (exact: a B-spline stretched is
+    // one — the Nut and bolt coil made longer / wider for a spring); arcs would turn into ellipses.
+    if (shape.edges.some((e) => e.geomType === "CIRCLE" || e.geomType === "ELLIPSE")) throw new Error("Scale: a path with arcs can only be scaled evenly (the same % in X, Y and Z)");
     const map = (p: V3): V3 => [center[0] + (p[0] - center[0]) * f[0], center[1] + (p[1] - center[1]) * f[1], center[2] + (p[2] - center[2]) * f[2]];
-    return assembleWire(shape.edges.map((e) => makeLine(map(e.startPoint.toTuple() as V3), map(e.endPoint.toTuple() as V3))));
+    return assembleWire(shape.edges.map((e) => (e.geomType === "LINE" ? makeLine(map(e.startPoint.toTuple() as V3), map(e.endPoint.toTuple() as V3)) : stretchedCurve(e, map))));
   }
   // A whole sphere stretched the same in two directions: an ellipsoid round the third — a half ellipse revolved, exact
   // (stretched as below its surface comes back refitted as B-splines)
@@ -10665,8 +10740,10 @@ export function labelledCutter(o: NutBolt, at: V3 = [0, 0, 0]): Solid {
 }
 
 /** All four, in this order: bolt, nut, thread cutter (labelled with its size: the font loaded), nut trap — each standing on its place in `at`. */
-export function nutBoltParts(o: NutBolt, at: V3[]): Solid[] {
-  return [boltSolid(o, at[0]), nutSolid(o, at[1]), labelledCutter(o, at[2]), nutTrap(o, at[3])];
+/** `parts`: which of bolt, nut, thread cutter, nut trap (0–3) — all by default (two kernels share them: see openNutBolt). */
+export function nutBoltParts(o: NutBolt, at: V3[], parts: number[] = [0, 1, 2, 3]): Solid[] {
+  const make = [() => boltSolid(o, at[0]), () => nutSolid(o, at[1]), () => labelledCutter(o, at[2]), () => nutTrap(o, at[3])];
+  return parts.map((i) => make[i]());
 }
 
 /**
@@ -10690,6 +10767,14 @@ export function nutBoltPreview(o: NutBolt, at: V3[]): Shape[] {
     coil(cutter, r + c, at[2], cutLen),
     nutTrap(o, at[3]),
   ];
+}
+
+/**
+ * Nut and bolt's coil path, for a spring (a circle swept along it — made longer / wider with Scale, fewer turns with its
+ * end grips): round the bolt's thread, one turn a pitch, the thread's length (no thread: the bolt's), standing on `at`.
+ */
+export function nutBoltCoil(o: NutBolt, at: V3): Wire {
+  return makeHelix(o.size.pitch, o.thread > 1e-6 ? o.thread : o.length, o.size.d / 2, at, [0, 0, 1]) as Wire;
 }
 
 function checkNutBolt(o: NutBolt): void {

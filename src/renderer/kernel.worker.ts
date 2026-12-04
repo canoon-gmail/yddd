@@ -81,7 +81,8 @@ export type KernelJob =
   | { op: "export3mf"; items: (JobShape & { name: string })[]; quality: StlQuality }
   | { op: "importStep"; data: Uint8Array }
   | { op: "gridfinity"; bin?: GridfinityBin; baseplate?: GridfinityBaseplate; at: V3 }
-  | { op: "nutbolt"; o: NutBolt; at: V3[] }
+  /** `parts`: which of bolt, nut, thread cutter, nut trap (0–3; all if left out). */
+  | { op: "nutbolt"; o: NutBolt; at: V3[]; parts?: number[] }
   /** Push/Pull's exact result on Apply: faces by place in `shape.faces`, each pushed `d` mm along its normal. */
   | { op: "pushpull"; brep: string; faces: number[]; prints?: ShapePrint[]; d: number }
   /** Scale's Apply, not evenly (curved faces stretched: slow): each shape scaled by `f` about `pivot`, then moved by `shift`. */
@@ -242,7 +243,7 @@ async function run(job: KernelJob): Promise<KernelJobResult> {
     }
     case "nutbolt":
       if (!textFontReady()) await loadTextFont(); // (the thread cutter's size label)
-      return { op: "nutbolt", solids: nutBoltParts(job.o, job.at).map(made) };
+      return { op: "nutbolt", solids: nutBoltParts(job.o, job.at, job.parts).map(made) };
   }
 }
 
