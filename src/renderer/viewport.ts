@@ -15,7 +15,7 @@ import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import type { Body, Dimension, Look } from "./document";
 import { deg, num } from "./format";
 import { ICONS } from "./icons";
-import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
+import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
 
 /** A dimension on screen: a panel's measurement may say more than its length ("2 squares · 83.5"). */
@@ -802,11 +802,15 @@ export class Viewport {
     return ms;
   }
 
-  /** A body's edge lines split: the soft ones (Body.soft, by place in its shape's edges) apart from the rest. */
+  /**
+   * A body's edge lines split: the soft ones (Body.soft, by place in its shape's edges — and, on their own, curved faces
+   * meeting at under 2°: nearSmoothEdgeIds) apart from the rest.
+   */
   private softSplit(body: Body, edgePos: Float32Array, groups: readonly { start: number; count: number; edgeId: number }[]): { drawPos: Float32Array; softPos: Float32Array | null } {
-    if (!body.soft?.length || body.kind !== "solid") return { drawPos: edgePos, softPos: null };
+    if (body.kind !== "solid" || isMesh(body.shape)) return { drawPos: edgePos, softPos: null };
     const all = (body.shape as Shape).edges;
-    const ids = new Set(body.soft.filter((i) => i >= 0 && i < all.length).map((i) => all[i].hashCode));
+    const ids = new Set(nearSmoothEdgeIds(body.shape as Shape));
+    for (const i of body.soft ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
     if (!ids.size) return { drawPos: edgePos, softPos: null };
     const draw: number[] = [], soft: number[] = [];
     for (const g of groups) {

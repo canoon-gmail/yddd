@@ -901,6 +901,39 @@ function smoothJoin(e: Edge, a: Face, b: Face): boolean {
 }
 
 /**
+ * Near-smooth joins of a solid: edges where two curved faces meet at under `maxDeg` degrees, yet not smoothly enough to
+ * be hidden (see seamEdgeIds) — e.g. ~/test17.yddd's mirrored halves, a 1.3° V down the middle. Drawn soft, as Ctrl+H
+ * draws edges (in the solid's colour), still picked and filleted.
+ */
+export function nearSmoothEdgeIds(shape: Shape, maxDeg = 2): Set<number> {
+  const known = nearSmoothCache.get(shape);
+  if (known) return known;
+  const out = new Set<number>();
+  nearSmoothCache.set(shape, out);
+  if (isFaceShape(shape)) return out;
+  const seams = seamEdgeIds(shape);
+  const facesOf = new Map<number, Face[]>();
+  for (const f of shape.faces) for (const id of new Set(f.edges.map((e) => e.hashCode))) facesOf.set(id, [...(facesOf.get(id) ?? []), f]);
+  const min = Math.cos((maxDeg * Math.PI) / 180);
+  for (const e of shape.edges) {
+    const two = facesOf.get(e.hashCode);
+    if (seams.has(e.hashCode) || !two || two.length !== 2 || two.some((f) => f.geomType === "PLANE")) continue;
+    try {
+      // (the middle first: most edges are sharp there already)
+      const near = [0.5, 0.2, 0.8].every((t) => {
+        const na = normalOnEdge(e, two[0], t), nb = normalOnEdge(e, two[1], t);
+        return !!na && !!nb && dot3(na, nb) > min;
+      });
+      if (near) out.add(e.hashCode);
+    } catch {
+      // (drawn as usual)
+    }
+  }
+  return out;
+}
+const nearSmoothCache = new WeakMap<object, Set<number>>();
+
+/**
  * A face's unit normal at a point of one of its edges (`t`: 0…1 along the edge), from the edge's own place on the face
  * (its pcurve) — exact and quick, unlike searching the surface for the point (normalNear: a grid of samples on an
  * extruded Bézier, e.g. a letter's sides — ~1 ms each); null if the edge has none on it.
@@ -8339,7 +8372,7 @@ export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
     if (isValidShape(first)) {
       const again = missedOverlap(op, target, tools, first);
       if (again) return again;
-      if (good(first)) return first;
+      if (good(first)) return op === "union" ? withoutSlivers(target, tools, first) : first;
     }
   } catch (e) {
     failed = e;
@@ -8420,6 +8453,44 @@ export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
     throw new Error("Union: OpenCascade left part of a solid out (they meet almost exactly, edge to edge) — nothing changed; move one a hair (e.g. 0.01 mm) and try again");
   if (first) return first;
   throw failed;
+}
+
+/**
+ * Paper-thin faces (under 0.001 mm wide: area over the face's box diagonal) — left by a union where two solids share a
+ * face and its edges lie a hair further apart than the fuzz. ~/test22.yddd: a half dome (cut at y = 0) and a Scrape tail
+ * whose blade was the dome's edge duplicated (a B-spline ~0.00003 mm off it): 11 flat slivers on y = 0, the join between
+ * them in 28 pieces — no fillet could follow it.
+ */
+function sliverCount(s: Solid): number {
+  let n = 0;
+  for (const f of s.faces) {
+    const area = measureArea(f);
+    if (area > 0.1) continue; // (a sliver 100 mm long is under 0.1 mm²: the box only for the small ones)
+    const [lo, hi] = f.boundingBox.bounds, diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    if (diag > 1e-6 && area / diag < 1e-3) n++;
+  }
+  return n;
+}
+
+/**
+ * A good union with slivers in it (see sliverCount): again at a fuzz of 1e-4, kept if valid, the same volume and with
+ * fewer slivers — test22: 6 faces, the join one edge (19 faces at 1e-5); else as it was.
+ */
+function withoutSlivers(target: Solid, tools: Solid[], first: Solid): Solid {
+  const n = sliverCount(first);
+  if (!n) return first;
+  booleanFuzz = 1e-4;
+  try {
+    // (copies: a failed try changes the solids it was given; the first try, valid, left them as they were)
+    const r = booleanOpOnce("union", deepCopy(target) as Solid, tools.map((t) => deepCopy(t) as Solid));
+    const v = solidVolume(first);
+    if (isValidShape(r) && !missedCrossing("union", target, tools, r) && Math.abs(solidVolume(r) - v) <= 1e-4 * Math.max(1, v) && sliverCount(r) < n) return r;
+  } catch {
+    // (as it was)
+  } finally {
+    booleanFuzz = BOOLEAN_FUZZ;
+  }
+  return first;
 }
 
 /**

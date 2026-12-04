@@ -4163,7 +4163,8 @@ export class App implements ToolHost {
           cut = cutBy(scrapeSurface(extendStraight(bw, d), extendStraight(rw, d)));
           carried = cut.size > 0;
         }
-        if (!cut.size) throw new Error("Scrape: the blade doesn't cut right through a solid — slide it across one completely (move or turn the blade / route)");
+        // (~/test26: the dome's own outline slid off its flat side — it only touched the dome, no solid there to cut)
+        if (!cut.size) throw new Error("Scrape: nothing was cut — Scrape only cuts solids that are already there, and the blade only touches or misses them. Put a solid where the blade slides (e.g. a block for a tail), then Scrape it — or move / turn the blade or route so it slides right through one");
         const shapes = new Map<number, Geom>(cut);
         if (v.ba) shapes.set(blade.id, bw);
         if (v.ra) shapes.set(route.id, rw);
