@@ -4755,26 +4755,67 @@ export function nearestOnFace(face: Face, p: V3): V3 | null {
   }
 }
 
+/** The pieces of a solid split by another shape (OpenCascade's Splitter, as Scrape's): all of them, any order. */
+function splitSolid(shape: Solid, tool: Shape): Solid[] {
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const split = keep(new oc.BRepAlgoAPI_Splitter());
+    const args = keep(new oc.NCollection_List_TopoDS_Shape()), tools = keep(new oc.NCollection_List_TopoDS_Shape());
+    args.Append(shape.wrapped);
+    tools.Append(tool.wrapped);
+    split.SetArguments(args);
+    split.SetTools(tools);
+    split.SetNonDestructive(true);
+    split.Build(keep(new oc.Message_ProgressRange()));
+    if (split.HasErrors()) throw new Error("Emboss: the geometry kernel could not split the solid");
+    return [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid);
+  } finally {
+    for (const o of tmp) {
+      try {
+        o.delete();
+      } catch {
+        // already owned by OpenCascade
+      }
+    }
+  }
+}
+
 /**
  * Emboss by projection: the flat outline `face` pushed straight along `dir` onto `target`'s surface — seen along `dir`
  * it has exactly the outline's shape (a window traced off a side view) — as a panel `height` thick square to the
  * surface: standing out of it, or (`cut`) the recess to cut into it. The layer between the surface and its offset,
  * within the outline's prism; `near`: only the side the outline looks at (the pieces nearer than the target's middle
  * along `dir`), else every side the prism passes (both of a car's sides). The panel pieces, not joined to the target;
- * a raised one reaches `sink` into it.
+ * a raised one reaches as far into it as it stands out.
  */
-export function embossProject(target: Solid, face: Face, dir: V3, height: number, cut: boolean, near = true, sink = 0.2): Solid[] {
+export function embossProject(target: Solid, face: Face, dir: V3, height: number, cut: boolean, near = true): Solid[] {
   if (!(height > 0)) throw new Error("Emboss: the height must be more than 0");
   if (face.geomType !== "PLANE") throw new Error("Emboss: the outline must be a flat face");
   const d = norm3(dir), [lo, hi] = target.boundingBox.bounds, size = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 10 * height + 10;
   const prism = basicFaceExtrusion(face.clone().translate([-d[0] * size, -d[1] * size, -d[2] * size]) as Face, new Vector([d[0] * 2 * size, d[1] * 2 * size, d[2] * 2 * size])) as Solid;
-  // (the outline's chunk of the bigger solid less its chunk of the smaller — not the layer first: the offset less the
-  // target is hollow, one shell inside another, and the union / cut clean-up kept only part of it)
-  // A raised panel's back `sink` into the surface (as Curve face's): lying exactly on it, its back showed through a
-  // see-through body (Settings → solid opacity under 100 %) in specks, and a union of faces exactly on each other fails
-  const [outer, inner] = cut ? [target, offsetSolid(target, -height)] : [offsetSolid(target, height), sink > 0 ? offsetSolid(target, -sink) : target];
-  const chunkOut = booleanOp("intersect", prism, [outer]), chunkIn = booleanOp("intersect", prism, [inner]);
-  let pieces = solidPieces(booleanOp("subtract", chunkOut, [chunkIn]));
+  // The surface itself within the outline, made a panel (no offsets of the whole solid, no booleans — they failed on
+  // a body of many traced curved faces): the solid split by the outline's prism (Scrape's Splitter); of the pieces
+  // within the outline (across, their boxes inside its box — the rest of the solid spans far wider), the faces of the
+  // solid's own surface (not the prism's walls, which run along `dir`) thickened: raised — both ways, `height` out and
+  // as far in (its back inside: lying exactly on the surface it showed through a see-through body in specks, and faces
+  // exactly on each other don't union); cut — in, `height` deep, to be subtracted
+  const across = (p: V3): V3 => { const t = dot3(p, d); return [p[0] - d[0] * t, p[1] - d[1] * t, p[2] - d[2] * t]; };
+  const fb = face.boundingBox.bounds, corners = [0, 1].flatMap((i) => [0, 1].flatMap((j) => [0, 1].map((k) => across([fb[i][0], fb[j][1], fb[k][2]]))));
+  const within = (x: Solid) => {
+    const [a, b] = x.boundingBox.bounds;
+    const pc = [0, 1].flatMap((i) => [0, 1].flatMap((j) => [0, 1].map((k) => across([[a, b][i][0], [a, b][j][1], [a, b][k][2]]))));
+    return [0, 1, 2].every((ax) => Math.min(...pc.map((p) => p[ax])) >= Math.min(...corners.map((p) => p[ax])) - 0.05 && Math.max(...pc.map((p) => p[ax])) <= Math.max(...corners.map((p) => p[ax])) + 0.05);
+  };
+  const surface: Face[] = [];
+  for (const c of splitSolid(target, prism).filter(within))
+    for (const f of c.faces) {
+      const n = f.geomType === "PLANE" ? norm3(f.normalAt().toTuple() as V3) : normalAtUV(f, 0.5, 0.5);
+      if (Math.abs(dot3(n, d)) > 0.15) surface.push(f);
+    }
+  if (!surface.length) throw new Error("Emboss: the outline doesn't land on the solid — move it, or project it the other way");
+  // (crumbs off a sliver of face at the outline's edge — under 1 mm³ — left out)
+  let pieces = thickenFaces(surface, cut ? height : 2 * height, cut ? 1 : 2).filter((x) => solidVolume(x) > 1);
   if (near) {
     const mid = dot3([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2], d);
     pieces = pieces.filter((p) => {
@@ -7836,9 +7877,13 @@ export function scrapeSplit(shape: Solid, surface: Shape): Solid[] {
     split.SetNonDestructive(true);
     split.Build(keep(new oc.Message_ProgressRange()));
     if (split.HasErrors()) throw new Error("Scrape: the geometry kernel could not cut the solid");
-    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid);
-    if (pieces.some((p) => !isValidShape(p))) throw new Error("Scrape: the cut is not a valid solid");
-    return pieces.map((p) => ({ p, v: solidVolume(p) })).sort((x, y) => y.v - x.v).map(({ p }) => p);
+    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid).map((p) => ({ p, v: solidVolume(p), ok: isValidShape(p) }));
+    // (a broken crumb — a blade's small wiggle against a face: under 0.1 % of the solid — dropped, not the whole cut:
+    // the traced outline of a car seen from above, a mirror's bump in it, failed every time)
+    const total = pieces.reduce((t, x) => t + Math.abs(x.v), 0);
+    const kept = pieces.filter((x) => x.ok || Math.abs(x.v) > total * 1e-3);
+    if (kept.some((x) => !x.ok)) throw new Error(`Scrape: the cut is not a valid solid (pieces: ${kept.map((x) => `${Math.round(x.v)} mm³${x.ok ? "" : " broken"}`).join(", ")})`);
+    return kept.sort((x, y) => y.v - x.v).map(({ p }) => p);
   } finally {
     for (const o of tmp) {
       try {

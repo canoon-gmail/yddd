@@ -9,7 +9,7 @@ import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePo
 import {
   booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
-  solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
+  solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
 import { scanGrid } from "./scan";
@@ -289,6 +289,11 @@ export class Agent {
     return { made: bodies.map((b) => this.info(b)) };
   }
   private changed(b: Body, shape: Geom, label: string): Args {
+    // (a flat face pushed / pulled is a solid now: its kind follows — else the next op still took it for a face)
+    if (isBrep(b) && !isWire(shape) && !(shape instanceof TriMesh) && kindOf(shape as Shape) !== b.kind) {
+      this.doc.commit(this.doc.bodies.map((x) => (x.id === b.id ? ({ ...x, kind: kindOf(shape as Shape), shape } as Body) : x)), `AI: ${label}`);
+      return { changed: this.info(this.doc.get(b.id)!) };
+    }
     this.doc.replaceShapes(new Map([[b.id, shape]]), `AI: ${label}`);
     return { changed: this.info(this.doc.get(b.id)!) };
   }
@@ -412,6 +417,9 @@ export class Agent {
         const tools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.solid(x));
         if (!tools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
         const s = booleanOp(op, b.shape as Solid, tools.map((x) => x.shape as Solid));
+        // (nothing left — a subtract whose tools cover it all, an intersect of solids that don't overlap: OpenCascade
+        // gives an empty shape, which mustn't replace the target)
+        if (!s.faces.length) throw new Error(`${op}: nothing is left — ${op === "intersect" ? "they don't overlap (or OpenCascade missed where they do)" : op === "subtract" ? "the tools cover it all" : "OpenCascade failed"}; nothing changed`);
         const keep = !!a.keepTools;
         this.doc.commit(this.doc.bodies.filter((x) => keep || !tools.some((t) => t.id === x.id)).map((x) => (x.id === b.id ? withShape(x, s) : x)), `AI: ${label}`);
         return { changed: this.info(this.doc.get(b.id)!), removed: keep ? [] : tools.map((x) => x.name) };
@@ -525,7 +533,7 @@ export class Agent {
         let panels: Solid[];
         if (mode === "project") {
           const dir = a.direction ? vec(a.direction, "direction") : mul(n, -1);
-          panels = embossProject(b.shape as Solid, face, dir, height, cut, a.side !== "both", num(a.sink, "sink", 0.2));
+          panels = embossProject(b.shape as Solid, face, dir, height, cut, a.side !== "both");
         } else if (mode === "wrap") {
           // (where: `at`, else the outline's middle; onto the target face nearest it — or the one picked by `faces`)
           const c0 = face.center.toTuple() as V3, at0 = a.at ? vec(a.at, "at") : c0;
@@ -787,8 +795,28 @@ export class Agent {
     g2.drawImage(img, cx, cy, cw, ch, 0, 0, cw, ch);
     const d = g2.getImageData(0, 0, cw, ch).data, px = (x: number, y: number) => [d[4 * (y * cw + x)], d[4 * (y * cw + x) + 1], d[4 * (y * cw + x) + 2]];
     const mode = String(a.mode ?? "color");
+    if (mode !== "color" && mode !== "dark") throw new Error('trace: mode "color" (a photo) or "dark" (a drawing)');
+    // Grown (or shrunk) by r px: a square window, one way then the other
+    const pass = (m: Uint8Array, r: number, grow: boolean): Uint8Array => {
+      let cur: Uint8Array = m;
+      for (const horiz of [true, false]) {
+        const out = new Uint8Array(cur.length);
+        for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+          let v = grow ? 0 : 1;
+          for (let t = -r; t <= r; t++) {
+            const xx = horiz ? x + t : x, yy = horiz ? y : y + t;
+            const m1 = xx < 0 || yy < 0 || xx >= cw || yy >= ch ? 0 : cur[yy * cw + xx];
+            if (grow ? m1 : !m1) { v = grow ? 1 : 0; break; }
+          }
+          out[y * cw + x] = v;
+        }
+        cur = out;
+      }
+      return cur;
+    };
     // The thing as a mask (top row first)
-    let mask = new Uint8Array(cw * ch);
+    let mask: Uint8Array = new Uint8Array(cw * ch);
+    const lum = (x: number, y: number) => { const q = px(x, y); return (0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2]) / 255; };
     if (mode === "color") {
       const e = Math.min(4, Math.floor(cw / 20));
       for (let y = 0; y < ch; y++) {
@@ -798,30 +826,40 @@ export class Agent {
           mask[y * cw + x] = Math.min(off(l), off(rr)) > num(a.threshold, "threshold", 40) ? 1 : 0;
         }
       }
-      // (thin bits off: shrunk then grown back by `clean` px)
-      const c = Math.round(num(a.clean, "clean", 3));
-      const pass = (m: Uint8Array, grow: boolean, horiz: boolean) => {
-        const out = new Uint8Array(m.length);
-        for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
-          let v = grow ? 0 : 1;
-          for (let t = -c; t <= c; t++) {
-            const xx = horiz ? x + t : x, yy = horiz ? y : y + t;
-            const m1 = xx < 0 || yy < 0 || xx >= cw || yy >= ch ? 0 : m[yy * cw + xx];
-            if (grow ? m1 : !m1) { v = grow ? 1 : 0; break; }
-          }
-          out[y * cw + x] = v;
+    } else {
+      // (dark: ink darker than `level` — a grey watermark over a drawing isn't ink)
+      const level = num(a.level, "level", 0.5);
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) mask[y * cw + x] = lum(x, y) < level ? 1 : 0;
+      if (a.fill) {
+        // A line drawing filled in: its lines thickened `close` px (gaps shut), the paper reached from the crop's edge
+        // the outside, everything else the thing, then thinned back
+        const close = Math.round(num(a.close, "close", 3)), thick = close > 0 ? pass(mask, close, true) : mask;
+        const outside = new Uint8Array(cw * ch), stack: number[] = [];
+        for (let x = 0; x < cw; x++) stack.push(x, (ch - 1) * cw + x);
+        for (let y = 0; y < ch; y++) stack.push(y * cw, y * cw + cw - 1);
+        while (stack.length) {
+          const i = stack.pop()!;
+          if (outside[i] || thick[i]) continue;
+          outside[i] = 1;
+          const x = i % cw, y = (i - x) / cw;
+          if (x > 0) stack.push(i - 1);
+          if (x < cw - 1) stack.push(i + 1);
+          if (y > 0) stack.push(i - cw);
+          if (y < ch - 1) stack.push(i + cw);
         }
-        return out;
-      };
-      if (c > 0) mask = pass(pass(pass(pass(mask, false, true), false, false), true, true), true, false);
-    } else if (mode !== "dark") throw new Error('trace: mode "color" (a photo) or "dark" (a drawing)');
+        for (let i = 0; i < mask.length; i++) mask[i] = outside[i] ? 0 : 1;
+        if (close > 0) mask = pass(mask, close, false);
+      }
+    }
+    // (thin bits off: shrunk then grown back by `clean` px — an antenna; default for photos and filled drawings)
+    const c = Math.round(num(a.clean, "clean", mode === "color" || a.fill ? 3 : 0));
+    if (c > 0) mask = pass(pass(mask, c, false), c, true);
     // Scan's grid: row 0 at the bottom; 0 = the thing
     const grey = new Float32Array(cw * ch);
-    for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
-      const y = ch - 1 - j;
-      grey[j * cw + i] = mode === "color" ? (mask[y * cw + i] ? 0 : 1) : (() => { const q = px(i, y); return (0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2]) / 255; })();
-    }
-    const found = scanGrid(grey, cw, ch, { kind: "face", dark: mode === "color" ? 0.5 : null, even: mode === "dark", specks: Math.round(num(a.specks, "specks", 40)) }, 1.2);
+    for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) grey[j * cw + i] = mask[(ch - 1 - j) * cw + i] ? 0 : 1;
+    // (tolerance: how far the outline's points may be left from the picture's edge, px — more: fewer points, smoother;
+    // a Scrape blade off a drawing's small jogs twisted back on itself and the cut broke)
+    const found = scanGrid(grey, cw, ch, { kind: "face", dark: 0.5, even: false, specks: Math.round(num(a.specks, "specks", 40)) }, num(a.tolerance, "tolerance", 1.2));
     if (!found.loops.length) throw new Error("trace: no outline found — try mode, threshold or crop");
     const areaOf = (q: [number, number][]) => Math.abs(q.reduce((t, p, i) => { const n = q[(i + 1) % q.length]; return t + p[0] * n[1] - n[0] * p[1]; }, 0) / 2);
     const loop = found.loops.reduce((b, l) => (areaOf(l) > areaOf(b) ? l : b));
@@ -843,7 +881,19 @@ export class Agent {
     const name = typeof a.name === "string" ? a.name : null, output = String(a.output ?? "face");
     if (output === "top") {
       // (the upper of the two runs between the leftmost and rightmost points, left to right, carried on straight)
-      const iL = pts.reduce((b, p, i) => (p[0] < pts[b][0] ? i : b), 0), iR = pts.reduce((b, p, i) => (p[0] > pts[b][0] ? i : b), 0);
+      // (an end that's a straight edge across — a car's bumper seen from above: of its points, the one nearest the
+      // outline's middle height, so the run starts on the middle line, not part-way down the far side)
+      const vMid = (Math.min(...pts.map((p) => p[1])) + Math.max(...pts.map((p) => p[1]))) / 2;
+      const endAt = (sg: 1 | -1) => {
+        const best = Math.max(...pts.map((p) => sg * p[0]));
+        return pts.reduce((b, p, i) => (sg * p[0] > best - 0.3 && (b < 0 || Math.abs(p[1] - vMid) < Math.abs(pts[b][1] - vMid)) ? i : b), -1);
+      };
+      // (ends "bottom": the lowest point of each half instead — the run down both sides to the ground, a front view's
+      // whole outline over the top, so its lower sides are cut too)
+      const uMid = (Math.min(...pts.map((p) => p[0])) + Math.max(...pts.map((p) => p[0]))) / 2;
+      const lowest = (left: boolean) => pts.reduce((b, p, i) => ((left ? p[0] < uMid : p[0] >= uMid) && (b < 0 || p[1] < pts[b][1] - 1e-6 || (Math.abs(p[1] - pts[b][1]) <= 1e-6 && (left ? p[0] < pts[b][0] : p[0] > pts[b][0]))) ? i : b), -1);
+      const bottom = a.ends === "bottom";
+      const iL = bottom ? lowest(true) : endAt(-1), iR = bottom ? lowest(false) : endAt(1);
       const run = (from: number, to: number) => { const out: P2[] = []; for (let i = from; ; i = (i + 1) % pts.length) { out.push(pts[i]); if (i === to) break; } return out; };
       const A = run(iL, iR), B = run(iR, iL).reverse(), mean = (q: P2[]) => q.reduce((t, p) => t + p[1], 0) / q.length;
       const top = mean(A) > mean(B) ? A : B, ext = num(a.extend, "extend", 10);
