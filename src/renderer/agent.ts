@@ -7,11 +7,13 @@
  */
 import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
+import { scanGrid } from "./scan";
+import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
 import { write3mf } from "./threemf";
 import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
 import * as THREE from "three";
@@ -117,6 +119,21 @@ function sketchFace(f: Frame, outline: unknown, holes: unknown): Face {
   let face = makeFace(assembleWire(outlineEdges(f, outline, true)), Array.isArray(holes) ? holes.map((h) => assembleWire(outlineEdges(f, h, true))) : undefined);
   if (dot(face.normalAt().toTuple() as V3, f.z) < 0) face = face.flipOrientation();
   return face;
+}
+
+/**
+ * Where lines across at each level cross an outline given as straight pieces (any order): the spans inside, as
+ * [from, to] pairs along u (even-odd), and their overall [min, max] with the width.
+ */
+function spansOf(pieces: [P2, P2][], levels: number[]): Args[] {
+  return levels.map((v) => {
+    const xs: number[] = [];
+    for (const [p, q] of pieces) if ((p[1] <= v) !== (q[1] <= v)) xs.push(p[0] + ((v - p[1]) / (q[1] - p[1])) * (q[0] - p[0]));
+    xs.sort((x, y) => x - y);
+    const spans: [number, number][] = [];
+    for (let i = 0; i + 1 < xs.length; i += 2) spans.push([r3(xs[i]), r3(xs[i + 1])]);
+    return spans.length ? { at: v, from: spans[0][0], to: spans[spans.length - 1][1], width: r3(spans[spans.length - 1][1] - spans[0][0]), ...(spans.length > 1 ? { spans } : {}) } : { at: v, none: true };
+  });
 }
 
 export class Agent {
@@ -659,6 +676,149 @@ export class Agent {
     };
   }
 
+  /**
+   * Trace (Sketch → Scan's own steps, for agents): the outline of the thing in a picture as a face or path in the model,
+   * on the view's plane (front: X right, Z up, at Y = depth; right: Y right, Z up, at X = depth; top: X, Y at Z = depth).
+   * mode "color": the thing told from the background by colour (a photo — each row's own backdrop colour at its ends);
+   * "dark": dark areas / ink (a drawing). Placed by scale (mm per px) + anchor { px, at }, or by length (the thing's
+   * size across, mm; anchor default: its bottom middle at [0, 0]). clean (px): thin bits narrower than this taken off
+   * (an antenna). output "face" (extrude / symmetric too), "path" (closed), "top": just its upper edge, open, carried on
+   * `extend` mm straight out at both ends — a Scrape blade. levels: the outline's spans at these heights (v).
+   */
+  async trace(a: Args): Promise<Args> {
+    const r = (a.reference ?? {}) as Args;
+    const view = String(a.view ?? r.view ?? "front");
+    if (!["front", "right", "top"].includes(view)) throw new Error('trace: view "front", "right" or "top"');
+    if (typeof r.data !== "string") throw new Error("trace: reference.file — a full path to a PNG / JPEG");
+    const img = await new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error("trace: not a picture")); im.src = r.data as string; });
+    const crop = Array.isArray(r.crop) ? (r.crop as number[]) : [0, 0, img.width, img.height];
+    const [cx, cy, cw, ch] = crop.map(Math.round);
+    if (!(cw > 4 && ch > 4) || cx < 0 || cy < 0 || cx + cw > img.width || cy + ch > img.height) throw new Error(`trace: crop inside the ${img.width}×${img.height} picture`);
+    const cv = document.createElement("canvas");
+    cv.width = cw;
+    cv.height = ch;
+    const g2 = cv.getContext("2d", { willReadFrequently: true })!;
+    g2.drawImage(img, cx, cy, cw, ch, 0, 0, cw, ch);
+    const d = g2.getImageData(0, 0, cw, ch).data, px = (x: number, y: number) => [d[4 * (y * cw + x)], d[4 * (y * cw + x) + 1], d[4 * (y * cw + x) + 2]];
+    const mode = String(a.mode ?? "color");
+    // The thing as a mask (top row first)
+    let mask = new Uint8Array(cw * ch);
+    if (mode === "color") {
+      const e = Math.min(4, Math.floor(cw / 20));
+      for (let y = 0; y < ch; y++) {
+        const l = px(e, y), rr = px(cw - 1 - e, y);
+        for (let x = 0; x < cw; x++) {
+          const q = px(x, y), off = (b: number[]) => Math.max(...q.map((v, k) => Math.abs(v - b[k])));
+          mask[y * cw + x] = Math.min(off(l), off(rr)) > num(a.threshold, "threshold", 40) ? 1 : 0;
+        }
+      }
+      // (thin bits off: shrunk then grown back by `clean` px)
+      const c = Math.round(num(a.clean, "clean", 3));
+      const pass = (m: Uint8Array, grow: boolean, horiz: boolean) => {
+        const out = new Uint8Array(m.length);
+        for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+          let v = grow ? 0 : 1;
+          for (let t = -c; t <= c; t++) {
+            const xx = horiz ? x + t : x, yy = horiz ? y : y + t;
+            const m1 = xx < 0 || yy < 0 || xx >= cw || yy >= ch ? 0 : m[yy * cw + xx];
+            if (grow ? m1 : !m1) { v = grow ? 1 : 0; break; }
+          }
+          out[y * cw + x] = v;
+        }
+        return out;
+      };
+      if (c > 0) mask = pass(pass(pass(pass(mask, false, true), false, false), true, true), true, false);
+    } else if (mode !== "dark") throw new Error('trace: mode "color" (a photo) or "dark" (a drawing)');
+    // Scan's grid: row 0 at the bottom; 0 = the thing
+    const grey = new Float32Array(cw * ch);
+    for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
+      const y = ch - 1 - j;
+      grey[j * cw + i] = mode === "color" ? (mask[y * cw + i] ? 0 : 1) : (() => { const q = px(i, y); return (0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2]) / 255; })();
+    }
+    const found = scanGrid(grey, cw, ch, { kind: "face", dark: mode === "color" ? 0.5 : null, even: mode === "dark", specks: Math.round(num(a.specks, "specks", 40)) }, 1.2);
+    if (!found.loops.length) throw new Error("trace: no outline found — try mode, threshold or crop");
+    const areaOf = (q: [number, number][]) => Math.abs(q.reduce((t, p, i) => { const n = q[(i + 1) % q.length]; return t + p[0] * n[1] - n[0] * p[1]; }, 0) / 2);
+    const loop = found.loops.reduce((b, l) => (areaOf(l) > areaOf(b) ? l : b));
+    // (grid corners → crop px: y down)
+    const pxPts = loop.map(([gx, gy]) => [gx, ch - gy] as P2);
+    const bx0 = Math.min(...pxPts.map((p) => p[0])), bx1 = Math.max(...pxPts.map((p) => p[0])), by1 = Math.max(...pxPts.map((p) => p[1]));
+    const flip = !!(a.flip ?? r.flip);
+    const k = r.scale !== undefined || a.scale !== undefined ? num(a.scale ?? r.scale, "scale") : num(a.length, "length (the thing's size across, mm) — or scale + anchor") / (bx1 - bx0);
+    const an = (a.anchor ?? r.anchor) as Args | undefined;
+    const apx = an?.px ? p2(an.px, "anchor.px") : ([(bx0 + bx1) / 2, by1] as P2), aat = an?.at ? p2(an.at, "anchor.at") : ([0, 0] as P2);
+    const uv = (q: P2): P2 => [flip ? aat[0] - (q[0] - apx[0]) * k : aat[0] + (q[0] - apx[0]) * k, aat[1] + (apx[1] - q[1]) * k];
+    const pts = pxPts.map(uv);
+    const depth = num(a.depth, "depth", 0);
+    const to3 = (q: P2): V3 => (view === "front" ? [q[0], depth, q[1]] : view === "right" ? [depth, q[0], q[1]] : [q[0], q[1], depth]);
+    const normal: V3 = view === "front" ? [0, -1, 0] : view === "right" ? [1, 0, 0] : [0, 0, 1];
+    const seg3 = (sg: Seg2): SketchSeg => (sg.kind === "line" ? { kind: "line", a: to3(sg.a), b: to3(sg.b) } : sg.kind === "arc" ? { kind: "arc", a: to3(sg.a), m: to3(sg.m), b: to3(sg.b) } : { kind: "spline", pts: sg.pts.map(to3), w: sg.w });
+    const report: Args = { found: found.loops.length, mmPerPixel: r3(k), across: [r3(Math.min(...pts.map((p) => p[0]))), r3(Math.max(...pts.map((p) => p[0])))], up: [r3(Math.min(...pts.map((p) => p[1]))), r3(Math.max(...pts.map((p) => p[1])))] };
+    if (Array.isArray(a.levels)) report.spans = spansOf(pts.map((p, i) => [p, pts[(i + 1) % pts.length]] as [P2, P2]), a.levels.map((x) => num(x, "levels")));
+    const name = typeof a.name === "string" ? a.name : null, output = String(a.output ?? "face");
+    if (output === "top") {
+      // (the upper of the two runs between the leftmost and rightmost points, left to right, carried on straight)
+      const iL = pts.reduce((b, p, i) => (p[0] < pts[b][0] ? i : b), 0), iR = pts.reduce((b, p, i) => (p[0] > pts[b][0] ? i : b), 0);
+      const run = (from: number, to: number) => { const out: P2[] = []; for (let i = from; ; i = (i + 1) % pts.length) { out.push(pts[i]); if (i === to) break; } return out; };
+      const A = run(iL, iR), B = run(iR, iL).reverse(), mean = (q: P2[]) => q.reduce((t, p) => t + p[1], 0) / q.length;
+      const top = mean(A) > mean(B) ? A : B, ext = num(a.extend, "extend", 10);
+      const segs: Seg2[] = [{ kind: "line", a: [top[0][0] - ext, top[0][1]], b: top[0] }, ...smoothRun(top, false), { kind: "line", a: top[top.length - 1], b: [top[top.length - 1][0] + ext, top[top.length - 1][1]] }];
+      return { ...this.added([{ shape: sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
+    }
+    const segs = smoothLoop(pts);
+    if (output === "path") return { ...this.added([{ shape: sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
+    if (output !== "face") throw new Error('trace: output "face", "path" or "top"');
+    let face = sketchFaces({ kind: "path", segs: segs.map(seg3) }, [], normal)[0];
+    if (a.extrude !== undefined) {
+      const dd = num(a.extrude, "extrude");
+      if (a.symmetric) face = face.clone().translate(mul(normal, -dd / 2)) as Face;
+      return { ...this.added([{ shape: extrudeFace(face, face.faces[0].hashCode, dd), name: name ?? "Trace", kind: "solid", exact: !!name }], "trace"), ...report };
+    }
+    return { ...this.added([{ shape: face, name: name ?? "Trace", kind: "face", exact: !!name }], "trace"), ...report };
+  }
+
+  /**
+   * A section of solids (Cut by guide's plane cut, kept apart — nothing changes): the cut faces on the plane square to
+   * `axis` at `at`, with their size (u, v: the other two axes in order — x: Y, Z; y: X, Z; z: X, Y), area, and at each
+   * of `levels` (v) the spans across (u) — e.g. a cabin's width at several heights, to compare with a trace.
+   */
+  section(a: Args): Args {
+    const axis = String(a.axis ?? "x"), k = "xyz".indexOf(axis);
+    if (k < 0) throw new Error('section: axis "x", "y" or "z"');
+    const at = num(a.at, "at"), [ku, kv] = k === 0 ? [1, 2] : k === 1 ? [0, 2] : [0, 1];
+    const n = [0, 0, 0] as V3, point = [0, 0, 0] as V3;
+    n[k] = 1;
+    point[k] = at;
+    const targets = (a.target === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.solid(x))) as ShapeBody[];
+    const out: Args[] = [];
+    for (const b of targets) {
+      const [lo, hi] = b.shape.boundingBox.bounds;
+      if (!(lo[k] < at && at < hi[k])) continue;
+      const { below } = splitByPlane(b.shape as Solid, point, n);
+      if (!below) continue;
+      const faces = below.faces.filter((f) => f.geomType === "PLANE" && (f.normalAt().normalized().toTuple() as V3)[k] > 0.999 && Math.abs((f.center.toTuple() as V3)[k] - at) < 1e-3);
+      if (!faces.length) continue;
+      // (each edge of the cut as short straight pieces, for the spans — even-odd needs no order)
+      const pieces: [P2, P2][] = [];
+      for (const f of faces) for (const e of f.edges) {
+        const m = Math.max(4, Math.ceil(e.length / 0.5));
+        let prev: P2 | null = null;
+        for (let i = 0; i <= m; i++) {
+          const p = e.pointAt(i / m).toTuple() as V3, q: P2 = [p[ku], p[kv]];
+          if (prev) pieces.push([prev, q]);
+          prev = q;
+        }
+      }
+      const us = pieces.flatMap((s) => [s[0][0], s[1][0]]), vs = pieces.flatMap((s) => [s[0][1], s[1][1]]);
+      out.push({
+        name: b.name, area: r3(faces.reduce((t, f) => t + measureArea(f), 0)),
+        across: [r3(Math.min(...us)), r3(Math.max(...us))], up: [r3(Math.min(...vs)), r3(Math.max(...vs))],
+        ...(Array.isArray(a.levels) ? { spans: spansOf(pieces, a.levels.map((x) => num(x, "levels"))) } : {}),
+      });
+    }
+    if (!out.length) throw new Error(`section: the plane ${axis} = ${at} doesn't cut ${a.target === undefined ? "any solid" : "it"}`);
+    return { plane: `${axis} = ${at}`, axes: [ "XYZ"[ku], "XYZ"[kv] ], sections: out };
+  }
+
   /** Area (mm²) of the solid's faces looking down past ~45°, not lying on the bed at `ground`. */
   private overhang(s: Solid, ground: number): number {
     const t = tessellate(s).faces, v = t.vertices, ix = t.triangles;
@@ -740,6 +900,8 @@ export class Agent {
         case "view": return await this.view(a);
         case "export": return await this.export(a);
         case "check": return this.check(a);
+        case "trace": return await this.trace(a);
+        case "section": return this.section(a);
         case "save": return await this.save(a);
         case "open": return await this.open(a);
         case "undo": return this.undo();

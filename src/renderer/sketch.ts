@@ -39,7 +39,7 @@ type P = [number, number];
  * A Curve (Shift+C) keeps its control points (`ctrl`; `closed`: round past all of them, see controlCurve) — drag
  * them in Select to reshape it.
  */
-type Seg = { kind: "line"; a: P; b: P } | { kind: "arc"; a: P; m: P; b: P } | { kind: "spline"; a: P; b: P; pts: P[]; w: number[]; ctrl?: P[]; closed?: boolean };
+export type Seg = { kind: "line"; a: P; b: P } | { kind: "arc"; a: P; m: P; b: P } | { kind: "spline"; a: P; b: P; pts: P[]; w: number[]; ctrl?: P[]; closed?: boolean };
 /** A closed outline; `g`: its join group (outlines joined with J become one face at Done). */
 type Loop = ({ kind: "path"; segs: Seg[] } | { kind: "circle"; c: P; r: number }) & { g?: number };
 type Mode = "select" | "line" | "arc" | "curve" | "rect" | "circle" | "round" | "guide" | "picture" | "scan";
@@ -441,7 +441,7 @@ function smoothThrough(q: P[], closed: boolean): Extract<Seg, { kind: "spline" }
  * line turns more than 55°, each piece between corners one smooth curve through its points (two points: a straight
  * line); no corners at all, closed: one smooth closed curve.
  */
-function smoothRun(q: P[], closed: boolean, cornerDeg = 55): Seg[] {
+export function smoothRun(q: P[], closed: boolean, cornerDeg = 55): Seg[] {
   const n = q.length, turn = (i: number) => {
     const a = sub(q[i], q[(i - 1 + n) % n]), b = sub(q[(i + 1) % n], q[i]);
     return Math.abs(Math.atan2(cross(a, b), a[0] * b[0] + a[1] * b[1]));
@@ -495,7 +495,7 @@ function crossesItself(pts: P[]): boolean {
  * can swing out across the outline's other side (the face then can't be made: "an outline crosses itself"). Tried
  * again with more corners (shorter curves swing out less), else straight lines through its points.
  */
-function smoothLoop(q: P[]): Seg[] {
+export function smoothLoop(q: P[]): Seg[] {
   for (const deg of [55, 35, 20]) {
     const segs = smoothRun(q, true, deg);
     if (!crossesItself(segs.flatMap(segPoints))) return segs;

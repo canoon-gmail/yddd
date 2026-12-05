@@ -107,6 +107,21 @@ const TOOLS = [
     inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, objects: {} } },
   },
   {
+    name: "trace",
+    description: "Turn the outline of the thing in a picture into a face or path in the model (Sketch → Scan's own steps) — measure from a photo instead of guessing. reference {file, crop [x, y, w, h], flip}; view: front (X right, Z up, at Y = depth) / right (Y right, Z up) / top; placed by scale (mm per px) + anchor {px: [x, y] in the crop, at: [u, v] mm}, or by length (the thing's size across in mm; its bottom middle at [0, 0]). mode: color (a photo: told from the backdrop by colour) or dark (a drawing). clean (px, default 3): thin bits like an antenna taken off. output: face (with extrude / symmetric: a solid), path (closed), top (just the upper edge, open, carried on extend mm straight out at both ends — ready as a Scrape blade). levels: the outline's spans across at these heights — compare with section on the model. Smooth curves (no wobble).",
+    inputSchema: { type: "object", required: ["reference"], properties: {
+      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, crop: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, scale: { type: "number" }, anchor: { type: "object", properties: { px: P2, at: P2 } } } },
+      view: { enum: ["front", "right", "top"] }, scale: { type: "number" }, anchor: { type: "object", properties: { px: P2, at: P2 } }, length: { type: "number" }, flip: { type: "boolean" },
+      mode: { enum: ["color", "dark"] }, threshold: { type: "number" }, clean: { type: "number" }, specks: { type: "number" },
+      output: { enum: ["face", "path", "top"] }, extend: { type: "number" }, extrude: { type: "number" }, symmetric: { type: "boolean" }, depth: { type: "number" },
+      levels: { type: "array", items: { type: "number" } }, name: { type: "string" } } },
+  },
+  {
+    name: "section",
+    description: "Measure a cross-section of solids (Cut by guide's plane cut, nothing changed): the plane square to axis (x / y / z) at a value; returns per solid its area, extent across (u) and up (v) — x: u = Y, v = Z; y: u = X, v = Z; z: u = X, v = Y — and at each of levels (v values) the spans across: e.g. a car's width at several heights, a wall's thickness, whether a part fits.",
+    inputSchema: { type: "object", required: ["axis", "at"], properties: { target: {}, axis: { enum: ["x", "y", "z"] }, at: { type: "number" }, levels: { type: "array", items: { type: "number" } } } },
+  },
+  {
     name: "check",
     description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. Check before export.",
     inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" } } },
