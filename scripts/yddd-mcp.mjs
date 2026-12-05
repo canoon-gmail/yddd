@@ -97,9 +97,9 @@ const TOOLS = [
   },
   {
     name: "view",
-    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on. reference: a straight-on photo / drawing laid half see-through over one view (front = looking +Y: X right, Z up; right = looking −X: Y right; top), scaled to the model's length and standing on its ground — compare outlines and fix what differs. crop [x, y, w, h] px: the part of a sheet of views to use; bounds [x0, y0, x1, y1] px in the crop: the thing's extent (default: found against the background); flip: it faces the other way.",
+    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on. reference: a straight-on photo / drawing laid half see-through over one view (front = looking +Y: X right, Z up; right = looking −X: Y right; top), scaled to the model's length and standing on its ground — compare outlines and fix what differs. crop [x, y, w, h] px: the part of a sheet of views to use; bounds [x0, y0, x1, y1] px in the crop: the thing's extent (default: found against the background); flip: it faces the other way; scale (mm per px) + anchor { px: [x, y] in the crop, at: [u, v] mm in the view } to place it as measured (while the model isn't whole).",
     inputSchema: { type: "object", properties: { views: { type: "array", items: { enum: ["iso", "front", "right", "top"] } }, focus: {}, size: { type: "number" },
-      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, view: { enum: ["front", "right", "top"] }, crop: { type: "array", items: { type: "number" } }, bounds: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, opacity: { type: "number" } } } } },
+      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, view: { enum: ["front", "right", "top"] }, crop: { type: "array", items: { type: "number" } }, bounds: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, opacity: { type: "number" }, scale: { type: "number" }, anchor: { type: "object", properties: { px: P2, at: P2 } } } } } },
   },
   {
     name: "export",
@@ -108,8 +108,8 @@ const TOOLS = [
   },
   {
     name: "check",
-    description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). Check before export.",
-    inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" } } },
+    description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. Check before export.",
+    inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" } } },
   },
   {
     name: "save",

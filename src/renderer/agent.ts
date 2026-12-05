@@ -5,7 +5,7 @@
  * facing that way), "all", or by id (as `scene` with `detail` lists them). Sketch points are 2D in a plane
  * ("xy" / "xz" / "yz", or { origin, normal, x }); Z is up, the print bed at Z = 0.
  */
-import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, type Edge, type Face } from "replicad";
+import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
   booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
@@ -577,12 +577,18 @@ export class Agent {
       for (let k = 0; k < 3; k++) lo[k] = Math.min(lo[k], l[k]), hi[k] = Math.max(hi[k], h[k]);
     }
     const [ku, kv, kd, dSide] = view === "front" ? [0, 2, 1, -1] : view === "right" ? [1, 2, 0, 1] : [0, 1, 2, 1];
-    const [bx0, by0, bx1, by1] = bounds, k = (hi[ku] - lo[ku]) / (bx1 - bx0), flip = !!r.flip;
+    const [bx0, by0, bx1, by1] = bounds, flip = !!r.flip;
+    // (`scale` mm per px + `anchor` { px: [x, y] in the crop, at: [u, v] mm }: placed as measured — the model need not be
+    // whole yet; else the thing's extent fitted to the model's length, on its ground)
+    const anchored = r.scale !== undefined;
+    const k = anchored ? num(r.scale, "reference.scale") : (hi[ku] - lo[ku]) / (bx1 - bx0);
+    const an = anchored ? (r.anchor as Args | undefined) : undefined;
+    const apx = an ? p2(an.px, "reference.anchor.px") : ([bx0, by1] as P2), aat = an ? p2(an.at, "reference.anchor.at") : ([flip ? hi[ku] : lo[ku], lo[kv]] as P2);
     const d = dSide > 0 ? hi[kd] + 1 : lo[kd] - 1;
     const world = (x: number, y: number) => {
       const p = [0, 0, 0];
-      p[ku] = flip ? hi[ku] - (x - bx0) * k : lo[ku] + (x - bx0) * k;
-      p[kv] = lo[kv] + (by1 - y) * k;
+      p[ku] = flip ? aat[0] - (x - apx[0]) * k : aat[0] + (x - apx[0]) * k;
+      p[kv] = aat[1] + (apx[1] - y) * k;
       p[kd] = d;
       return p;
     };
@@ -599,7 +605,7 @@ export class Agent {
     return {
       view,
       object: mesh,
-      report: { view, bounds, mmPerPixel: r3(k), length: r3(hi[ku] - lo[ku]), referenceHeight: height, modelHeight: modelH, note: `scaled to the model's length along ${"xyz"[ku].toUpperCase()}; the reference's thing is ${height} mm tall, the model ${modelH} mm` },
+      report: { view, bounds, mmPerPixel: r3(k), referenceLength: r3((bx1 - bx0) * k), modelLength: r3(hi[ku] - lo[ku]), referenceHeight: height, modelHeight: modelH, note: anchored ? "placed by scale and anchor" : `scaled to the model's length along ${"xyz"[ku].toUpperCase()}, on its ground` },
       dispose: () => { geo.dispose(); mat.dispose(); tex.dispose(); },
     };
   }
@@ -627,6 +633,7 @@ export class Agent {
   check(a: Args): Args {
     const bed = num(a.bed, "bed", 256);
     const bodies = (a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => this.solid(x))) as ShapeBody[];
+    if (a.together) return this.checkTogether(bodies, bed);
     return {
       objects: bodies.map((b) => {
         const s = b.shape as Solid, [lo, hi] = s.boundingBox.bounds, issues: string[] = [];
@@ -650,6 +657,54 @@ export class Agent {
         return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues };
       }),
     };
+  }
+
+  /** Area (mm²) of the solid's faces looking down past ~45°, not lying on the bed at `ground`. */
+  private overhang(s: Solid, ground: number): number {
+    const t = tessellate(s).faces, v = t.vertices, ix = t.triangles;
+    let over = 0;
+    for (let i = 0; i < ix.length; i += 3) {
+      const p = [ix[i], ix[i + 1], ix[i + 2]].map((k) => [v[3 * k], v[3 * k + 1], v[3 * k + 2]] as V3);
+      const n = cross(add(p[1], mul(p[0], -1)), add(p[2], mul(p[0], -1))), len = Math.hypot(...n);
+      if (!(len > 0) || n[2] / len > -0.72) continue;
+      if (p.every((q) => q[2] < ground + 0.05)) continue;
+      over += len / 2;
+    }
+    return over;
+  }
+
+  /**
+   * Check several solids printed as one (a model in parts — a car's body, glass, wheels): the bed under the lowest of
+   * them; a part floats if nothing joins it to the bed — not on it, and not touching (within 0.05 mm) a part that is.
+   */
+  private checkTogether(bodies: ShapeBody[], bed: number): Args {
+    if (!bodies.length) throw new Error("check: no solids");
+    const box = bodies.map((b) => b.shape.boundingBox.bounds);
+    const ground = Math.min(...box.map((x) => x[0][2])), lo = [0, 1, 2].map((k) => Math.min(...box.map((x) => x[0][k]))), hi = [0, 1, 2].map((k) => Math.max(...box.map((x) => x[1][k])));
+    const near = (i: number, j: number) => [0, 1, 2].every((k) => box[i][0][k] <= box[j][1][k] + 0.05 && box[j][0][k] <= box[i][1][k] + 0.05);
+    const touch = new Map<string, boolean>();
+    const touches = (i: number, j: number) => {
+      const key = i < j ? `${i}:${j}` : `${j}:${i}`;
+      if (!touch.has(key)) touch.set(key, near(i, j) && measureDistanceBetween(bodies[i].shape, bodies[j].shape) < 0.05);
+      return touch.get(key)!;
+    };
+    // (held up: on the bed, or touching a part that is — spread out from the bed)
+    const held = new Set(bodies.map((_, i) => i).filter((i) => box[i][0][2] < ground + 0.05));
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (let i = 0; i < bodies.length; i++) if (!held.has(i) && [...held].some((j) => touches(i, j))) held.add(i), (grew = true);
+    }
+    const issues: string[] = [];
+    const floating = bodies.filter((_, i) => !held.has(i)).map((b) => b.name);
+    if (floating.length) issues.push(`not joined to the rest or the bed: ${floating.join(", ")}`);
+    const bad = bodies.filter((b) => !isValidShape(b.shape)).map((b) => b.name);
+    if (bad.length) issues.push(`not valid solids: ${bad.join(", ")}`);
+    if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
+    if (Math.abs(ground) > 0.01) issues.push(ground > 0 ? `the lowest part is ${r3(ground)} mm above the bed` : `goes ${r3(-ground)} mm below the bed`);
+    const over = bodies.map((b) => ({ name: b.name, area: r3(this.overhang(b.shape as Solid, ground)) })).filter((x) => x.area > 1).sort((x, y) => y.area - x.area);
+    const total = over.reduce((t, x) => t + x.area, 0);
+    if (total > 1) issues.push(`${r3(total)} mm² faces down past 45° (support, or print in parts) — most: ${over.slice(0, 4).map((x) => `${x.name} ${x.area}`).join(", ")}`);
+    return { together: bodies.length, size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), ok: !issues.length, issues, note: "parts overlapping or touching print as one piece only if joined (union) — or print them apart" };
   }
 
   async save(a: Args): Promise<Args> {
