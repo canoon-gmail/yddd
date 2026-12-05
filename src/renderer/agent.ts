@@ -14,6 +14,7 @@ import {
 import { selectByName } from "./selectors";
 import { write3mf } from "./threemf";
 import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
+import * as THREE from "three";
 import type { Viewport } from "./viewport";
 
 /** What the agent needs of the app. */
@@ -498,7 +499,13 @@ export class Agent {
     const names = (Array.isArray(a.views) && a.views.length ? a.views : ["iso", "front", "right", "top"]) as ("iso" | "front" | "right" | "top")[];
     const ids = a.focus === undefined ? undefined : (Array.isArray(a.focus) ? a.focus : [a.focus]).map((x) => this.body(x).id);
     await new Promise((r) => requestAnimationFrame(r));
-    const shots = this.host.viewport.snapshots(names, ids);
+    const ref = a.reference ? await this.referenceObject(a.reference as Args, ids) : null;
+    let shots: string[];
+    try {
+      shots = this.host.viewport.snapshots(names, ids, ref ? { view: ref.view, object: ref.object } : undefined);
+    } finally {
+      ref?.dispose();
+    }
     const imgs = await Promise.all(shots.map((u) => new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = u; })));
     const cell = Math.min(640, num(a.size, "size", 480));
     const cols = imgs.length > 1 ? 2 : 1, rows = Math.ceil(imgs.length / cols);
@@ -517,9 +524,84 @@ export class Agent {
       g.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
       g.fillStyle = "#fff";
       g.font = "14px sans-serif";
-      g.fillText(LABELS[names[i]] ?? names[i], x + 8, y + 20);
+      g.fillText((LABELS[names[i]] ?? names[i]) + (ref && ref.view === names[i] ? " + reference" : ""), x + 8, y + 20);
     });
-    return { png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, "") };
+    return { png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, ""), ...(ref ? { reference: ref.report } : {}) };
+  }
+
+  /**
+   * A reference picture laid over one view (front / right / top), half see-through, scaled so the thing in it is as
+   * long as the model and stands on the same ground — for comparing the model's outline with it. `crop` [x, y, w, h]
+   * px: the part of the picture to use (a sheet of views); `bounds` [x0, y0, x1, y1] px in the crop: where the thing
+   * is (default: found from the background colour, as the picture's corners show it); `flip`: mirrored (it faces the
+   * other way).
+   */
+  private async referenceObject(r: Args, ids?: number[]): Promise<{ view: string; object: THREE.Object3D; report: Args; dispose(): void }> {
+    const view = String(r.view ?? "front");
+    if (!["front", "right", "top"].includes(view)) throw new Error('reference.view: "front", "right" or "top" (a straight-on picture)');
+    if (typeof r.data !== "string") throw new Error("reference.file: a full path to a PNG / JPEG");
+    const img = await new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error("reference: not a picture")); im.src = r.data as string; });
+    const crop = Array.isArray(r.crop) ? (r.crop as number[]) : [0, 0, img.width, img.height];
+    const [cx, cy, cw, ch] = crop.map(Math.round);
+    if (!(cw > 4 && ch > 4) || cx < 0 || cy < 0 || cx + cw > img.width || cy + ch > img.height) throw new Error(`reference.crop: inside the ${img.width}×${img.height} picture`);
+    const cv = document.createElement("canvas");
+    cv.width = cw;
+    cv.height = ch;
+    const g = cv.getContext("2d", { willReadFrequently: true })!;
+    g.drawImage(img, cx, cy, cw, ch, 0, 0, cw, ch);
+    let bounds = Array.isArray(r.bounds) ? (r.bounds as number[]) : null;
+    if (!bounds) {
+      // (the background: each row's own colour at its two ends — a studio backdrop shades from top to bottom; a column /
+      // row with enough pixels unlike it holds the thing)
+      const d = g.getImageData(0, 0, cw, ch).data, px = (x: number, y: number) => [d[4 * (y * cw + x)], d[4 * (y * cw + x) + 1], d[4 * (y * cw + x) + 2]];
+      const e = Math.min(4, Math.floor(cw / 20));
+      const cols = new Array(cw).fill(0), rows = new Array(ch).fill(0);
+      for (let y = 0; y < ch; y++) {
+        const l = px(e, y), rr = px(cw - 1 - e, y);
+        for (let x = 0; x < cw; x++) {
+          const q = px(x, y), off = (b: number[]) => Math.max(...q.map((v, k) => Math.abs(v - b[k])));
+          if (Math.min(off(l), off(rr)) > 40) cols[x]++, rows[y]++;
+        }
+      }
+      const span = (arr: number[], min: number) => [arr.findIndex((v) => v > min), arr.length - 1 - [...arr].reverse().findIndex((v) => v > min)];
+      const [x0, x1] = span(cols, Math.max(2, ch * 0.01)), [y0, y1] = span(rows, Math.max(2, cw * 0.01));
+      if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) throw new Error("reference: couldn't find the thing against the background — give bounds [x0, y0, x1, y1] px");
+      bounds = [x0, y0, x1, y1];
+    }
+    // The model's extent along the view's across (u) and up (v) axes, and in front of it (d)
+    const shown = this.doc.bodies.filter((b) => b.kind !== "path" && b.kind !== "mesh" && (!ids || ids.includes(b.id)));
+    if (!shown.length) throw new Error("reference: nothing in the model to compare with");
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const b of shown) {
+      const [l, h] = (b.shape as Shape).boundingBox.bounds;
+      for (let k = 0; k < 3; k++) lo[k] = Math.min(lo[k], l[k]), hi[k] = Math.max(hi[k], h[k]);
+    }
+    const [ku, kv, kd, dSide] = view === "front" ? [0, 2, 1, -1] : view === "right" ? [1, 2, 0, 1] : [0, 1, 2, 1];
+    const [bx0, by0, bx1, by1] = bounds, k = (hi[ku] - lo[ku]) / (bx1 - bx0), flip = !!r.flip;
+    const d = dSide > 0 ? hi[kd] + 1 : lo[kd] - 1;
+    const world = (x: number, y: number) => {
+      const p = [0, 0, 0];
+      p[ku] = flip ? hi[ku] - (x - bx0) * k : lo[ku] + (x - bx0) * k;
+      p[kv] = lo[kv] + (by1 - y) * k;
+      p[kd] = d;
+      return p;
+    };
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute([...world(0, ch), ...world(cw, ch), ...world(cw, 0), ...world(0, 0)], 3));
+    geo.setAttribute("uv", new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+    geo.setIndex([0, 1, 2, 0, 2, 3]);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: num(r.opacity, "reference.opacity", 0.5), depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = 9999;
+    const height = r3((by1 - by0) * k), modelH = r3(hi[kv] - lo[kv]);
+    return {
+      view,
+      object: mesh,
+      report: { view, bounds, mmPerPixel: r3(k), length: r3(hi[ku] - lo[ku]), referenceHeight: height, modelHeight: modelH, note: `scaled to the model's length along ${"xyz"[ku].toUpperCase()}; the reference's thing is ${height} mm tall, the model ${modelH} mm` },
+      dispose: () => { geo.dispose(); mat.dispose(); tex.dispose(); },
+    };
   }
 
   async export(a: Args): Promise<Args> {

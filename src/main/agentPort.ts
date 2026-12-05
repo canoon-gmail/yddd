@@ -6,6 +6,7 @@
 import type { BrowserWindow } from "electron";
 import { randomBytes } from "node:crypto";
 import { unlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -27,7 +28,18 @@ export function startAgentPort(window: () => BrowserWindow | null): void {
       const win = window();
       if (!win || win.isDestroyed()) return reply(503, { error: "YDDD has no window open" });
       try {
-        const body = JSON.parse(raw) as { tool: string; args?: object };
+        const body = JSON.parse(raw) as { tool: string; args?: Record<string, unknown> };
+        // (view's reference picture: read here — the page can't read files — and handed on as a data URL)
+        const ref = body.args?.reference as { file?: string; data?: string } | undefined;
+        if (ref?.file) {
+          const ext = path.extname(ref.file).toLowerCase().slice(1);
+          const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png";
+          try {
+            ref.data = `data:${mime};base64,${(await readFile(ref.file)).toString("base64")}`;
+          } catch {
+            return reply(200, { error: `reference: can't read ${ref.file}` });
+          }
+        }
         const js = `window.ydddAgent ? window.ydddAgent.call(${JSON.stringify({ tool: body.tool, args: body.args ?? {} })}) : { error: "YDDD is still starting — try again in a moment" }`;
         reply(200, await win.webContents.executeJavaScript(js, true));
       } catch (e) {

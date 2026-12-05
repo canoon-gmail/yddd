@@ -97,8 +97,9 @@ const TOOLS = [
   },
   {
     name: "view",
-    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on.",
-    inputSchema: { type: "object", properties: { views: { type: "array", items: { enum: ["iso", "front", "right", "top"] } }, focus: {}, size: { type: "number" } } },
+    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on. reference: a straight-on photo / drawing laid half see-through over one view (front = looking +Y: X right, Z up; right = looking −X: Y right; top), scaled to the model's length and standing on its ground — compare outlines and fix what differs. crop [x, y, w, h] px: the part of a sheet of views to use; bounds [x0, y0, x1, y1] px in the crop: the thing's extent (default: found against the background); flip: it faces the other way.",
+    inputSchema: { type: "object", properties: { views: { type: "array", items: { enum: ["iso", "front", "right", "top"] } }, focus: {}, size: { type: "number" },
+      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, view: { enum: ["front", "right", "top"] }, crop: { type: "array", items: { type: "number" } }, bounds: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, opacity: { type: "number" } } } } },
   },
   {
     name: "export",
@@ -126,7 +127,10 @@ const TOOLS = [
 async function toolResult(name, args) {
   const r = await call(name, args ?? {});
   if (r.error) return { content: [{ type: "text", text: r.error }], isError: true };
-  if (r.png) return { content: [{ type: "image", data: r.png, mimeType: "image/png" }] };
+  if (r.png) {
+    const { png, ...rest } = r;
+    return { content: [{ type: "image", data: png, mimeType: "image/png" }, ...(Object.keys(rest).length ? [{ type: "text", text: JSON.stringify(rest) }] : [])] };
+  }
   return { content: [{ type: "text", text: JSON.stringify(r) }] };
 }
 
@@ -135,7 +139,8 @@ if (process.argv[2] === "call") {
   const r = await call(tool, json ? JSON.parse(json) : {});
   if (r.png) {
     writeFileSync(out ?? "/tmp/yddd-view.png", Buffer.from(r.png, "base64"));
-    console.log(JSON.stringify({ saved: out ?? "/tmp/yddd-view.png" }));
+    const { png: _, ...rest } = r;
+    console.log(JSON.stringify({ saved: out ?? "/tmp/yddd-view.png", ...rest }));
   } else console.log(JSON.stringify(r, null, 1));
   process.exit(r.error ? 1 : 0);
 }

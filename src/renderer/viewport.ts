@@ -3707,9 +3707,9 @@ export class Viewport {
 
   /**
    * Pictures of the model from these views, each fitted (to `ids` if given) — for an AI agent to see its work (agent.ts):
-   * PNG data URLs of the canvas as drawn; the view put back after.
+   * PNG data URLs of the canvas as drawn; the view put back after. `extra`: an object drawn in that one view only.
    */
-  snapshots(names: ("top" | "front" | "right" | "iso")[], ids?: number[]): string[] {
+  snapshots(names: ("top" | "front" | "right" | "iso")[], ids?: number[], extra?: { view: string; object: THREE.Object3D }): string[] {
     const pos = this.camera.position.clone(), target = this.controls.target.clone(), fov = this.camera.fov, ortho = this.orthoDir?.clone() ?? null;
     const out: string[] = [];
     try {
@@ -3717,7 +3717,14 @@ export class Viewport {
         this.setView(n);
         this.fit(ids);
         this.updateClipPlanes();
-        this.render();
+        // (an extra object — a reference picture over the model — in its own view only)
+        const shown = extra && extra.view === n ? extra.object : null;
+        if (shown) this.scene.add(shown);
+        try {
+          this.render();
+        } finally {
+          if (shown) this.scene.remove(shown);
+        }
         out.push(this.canvas.toDataURL("image/png"));
       }
     } finally {
