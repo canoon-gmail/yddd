@@ -43,6 +43,30 @@ const unit = (a: V3): V3 => {
 };
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
+/** The view tool's cameras: named (straight-on ones nearly orthographic) or { turn, up } degrees — perspective from any side. */
+type Shot = { key: string; label: string; dir: V3; ortho: boolean };
+const NAMED_VIEWS: Record<string, Omit<Shot, "key">> = {
+  // (iso: as the viewport's Iso key — ISO_DIR there)
+  iso: { label: "Iso", dir: [1, -1.2, 0.9], ortho: false },
+  front: { label: "Front (looking +Y: X right, Z up)", dir: [0, -1, 0], ortho: true },
+  back: { label: "Back (looking −Y: X left, Z up)", dir: [0, 1, 0], ortho: true },
+  right: { label: "Right (looking −X: Y right, Z up)", dir: [1, 0, 0], ortho: true },
+  left: { label: "Left (looking +X: Y left, Z up)", dir: [-1, 0, 0], ortho: true },
+  top: { label: "Top (looking down: X right, Y up)", dir: [0, -1e-4, 1], ortho: true },
+  bottom: { label: "Bottom (looking up: X right, Y down)", dir: [0, -1e-4, -1], ortho: true },
+};
+function viewShot(v: unknown): Shot {
+  if (typeof v === "string" && NAMED_VIEWS[v]) return { key: v, ...NAMED_VIEWS[v] };
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    // (turn: round Z from the front, + towards the right side — 90 is the right view; up: above the ground, − below)
+    const o = v as Args, t = num(o.turn, "view turn", 0), u = num(o.up, "view up", 20);
+    if (Math.abs(u) > 89.9) throw new Error("view up: between −89.9 and 89.9 degrees (straight down / up: top / bottom)");
+    const tr = (t * Math.PI) / 180, ur = (u * Math.PI) / 180;
+    return { key: `turn ${t} up ${u}`, label: `Turn ${t}°, up ${u}° (0 = front, 90 = right)`, dir: [Math.sin(tr) * Math.cos(ur), -Math.cos(tr) * Math.cos(ur), Math.sin(ur)], ortho: false };
+  }
+  throw new Error(`views: iso, front, back, right, left, top, bottom, or { turn, up } degrees (got ${JSON.stringify(v)})`);
+}
+
 function vec(v: unknown, what: string): V3 {
   if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === "number" && isFinite(x))) throw new Error(`${what}: give [x, y, z] numbers`);
   return v as V3;
@@ -683,19 +707,33 @@ export class Agent {
     }
   }
 
-  /** The model from four sides (or `views`), each fitted: one PNG, 2×2, labelled (base64, no data: prefix). */
+  /**
+   * The model from four sides (or `views`: iso, front, back, right, left, top, bottom, or { turn, up } degrees — a
+   * perspective view from any side), each fitted: one PNG, 2 across, labelled (base64, no data: prefix). A reference
+   * picture over one of them (its view added if not asked for).
+   */
   async view(a: Args): Promise<Args> {
-    const names = (Array.isArray(a.views) && a.views.length ? a.views : ["iso", "front", "right", "top"]) as ("iso" | "front" | "right" | "top")[];
+    const shots = (Array.isArray(a.views) && a.views.length ? a.views : ["iso", "front", "right", "top"]).map((v) => viewShot(v));
     const ids = a.focus === undefined ? undefined : (Array.isArray(a.focus) ? a.focus : [a.focus]).map((x) => this.body(x).id);
     await new Promise((r) => requestAnimationFrame(r));
-    const ref = a.reference ? await this.referenceObject(a.reference as Args, ids) : null;
-    let shots: string[];
+    const r = a.reference as Args | undefined, refShot = r ? viewShot(r.view ?? "front") : null;
+    if (refShot && !shots.some((s) => s.key === refShot.key)) shots.push(refShot);
+    // (straight-on: the picture laid in the scene at the model's size; a turned view: over the picture after, 2D)
+    const ref = r && refShot?.ortho ? await this.referenceObject(r, refShot.key, ids) : null;
+    let snaps: { url: string; box?: [number, number, number, number] }[];
     try {
-      shots = this.host.viewport.snapshots(names, ids, ref ? { view: ref.view, object: ref.object } : undefined);
+      snaps = this.host.viewport.snapshots(shots.map((s) => ({ dir: s.dir, ortho: s.ortho, extra: ref && s.key === refShot!.key ? ref.object : undefined, box: !!r && !refShot!.ortho && s.key === refShot!.key })), ids);
     } finally {
       ref?.dispose();
     }
-    const imgs = await Promise.all(shots.map((u) => new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = u; })));
+    const load = (u: string) => new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = u; });
+    const imgs: CanvasImageSource[] = await Promise.all(snaps.map((s) => load(s.url)));
+    let report: Args | undefined = ref?.report;
+    if (r && refShot && !refShot.ortho) {
+      const i = shots.findIndex((s) => s.key === refShot.key), over = await this.referenceOverlay(r, imgs[i] as HTMLImageElement, snaps[i].box!);
+      imgs[i] = over.canvas;
+      report = { view: refShot.key, ...over.report };
+    }
     const cell = Math.min(640, num(a.size, "size", 480));
     const cols = imgs.length > 1 ? 2 : 1, rows = Math.ceil(imgs.length / cols);
     const c = document.createElement("canvas");
@@ -704,32 +742,27 @@ export class Agent {
     const g = c.getContext("2d")!;
     g.fillStyle = "#33373d";
     g.fillRect(0, 0, c.width, c.height);
-    const LABELS: Record<string, string> = { iso: "Iso", front: "Front (looking +Y: X right, Z up)", right: "Right (looking −X: Y right, Z up)", top: "Top (looking down: X right, Y up)" };
     imgs.forEach((im, i) => {
       const x = (i % cols) * cell, y = Math.floor(i / cols) * cell;
       g.fillStyle = "#33373d";
       g.fillRect(x, y, cell, cell);
-      const k = Math.min(cell / im.width, cell / im.height), w = im.width * k, h = im.height * k;
+      const iw = (im as HTMLImageElement).width, ih = (im as HTMLImageElement).height;
+      const k = Math.min(cell / iw, cell / ih), w = iw * k, h = ih * k;
       g.drawImage(im, x + (cell - w) / 2, y + (cell - h) / 2, w, h);
       g.strokeStyle = "#111";
       g.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
       g.fillStyle = "#fff";
       g.font = "14px sans-serif";
-      g.fillText((LABELS[names[i]] ?? names[i]) + (ref && ref.view === names[i] ? " + reference" : ""), x + 8, y + 20);
+      g.fillText(shots[i].label + (refShot && refShot.key === shots[i].key ? " + reference" : ""), x + 8, y + 20);
     });
-    return { png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, ""), ...(ref ? { reference: ref.report } : {}) };
+    return { png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, ""), ...(report ? { reference: report } : {}) };
   }
 
   /**
-   * A reference picture laid over one view (front / right / top), half see-through, scaled so the thing in it is as
-   * long as the model and stands on the same ground — for comparing the model's outline with it. `crop` [x, y, w, h]
-   * px: the part of the picture to use (a sheet of views); `bounds` [x0, y0, x1, y1] px in the crop: where the thing
-   * is (default: found from the background colour, as the picture's corners show it); `flip`: mirrored (it faces the
-   * other way).
+   * A reference picture's crop (`crop` [x, y, w, h] px: the part to use — a sheet of views) on a canvas, and the thing's
+   * extent in it: `bounds` [x0, y0, x1, y1] px if given, else found from the background colour (as each row's ends show it).
    */
-  private async referenceObject(r: Args, ids?: number[]): Promise<{ view: string; object: THREE.Object3D; report: Args; dispose(): void }> {
-    const view = String(r.view ?? "front");
-    if (!["front", "right", "top"].includes(view)) throw new Error('reference.view: "front", "right" or "top" (a straight-on picture)');
+  private async referenceCrop(r: Args): Promise<{ cv: HTMLCanvasElement; cw: number; ch: number; bounds: number[] }> {
     if (typeof r.data !== "string") throw new Error("reference.file: a full path to a PNG / JPEG");
     const img = await new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error("reference: not a picture")); im.src = r.data as string; });
     const crop = Array.isArray(r.crop) ? (r.crop as number[]) : [0, 0, img.width, img.height];
@@ -759,6 +792,41 @@ export class Agent {
       if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) throw new Error("reference: couldn't find the thing against the background — give bounds [x0, y0, x1, y1] px");
       bounds = [x0, y0, x1, y1];
     }
+    return { cv, cw, ch, bounds };
+  }
+
+  /**
+   * A reference picture over a turned (perspective) view, after it's drawn: the thing as wide as the model on screen,
+   * bottom to bottom, centred — a 3/4 photo, to compare the look (the proportions, how the parts sit), not to measure.
+   */
+  private async referenceOverlay(r: Args, shot: HTMLImageElement, box: [number, number, number, number]): Promise<{ canvas: HTMLCanvasElement; report: Args }> {
+    const { cv, bounds } = await this.referenceCrop(r);
+    const [bx0, by0, bx1, by1] = bounds, [mx0, my0, mx1, my1] = box;
+    if (!(mx1 > mx0)) throw new Error("reference: nothing in the model to compare with");
+    const k = (mx1 - mx0) / (bx1 - bx0), flip = !!r.flip;
+    const c = document.createElement("canvas");
+    c.width = shot.width;
+    c.height = shot.height;
+    const g = c.getContext("2d")!;
+    g.drawImage(shot, 0, 0);
+    g.globalAlpha = num(r.opacity, "reference.opacity", 0.5);
+    g.translate((mx0 + mx1) / 2, my1);
+    g.scale(flip ? -k : k, k);
+    g.drawImage(cv, -(bx0 + bx1) / 2, -by1);
+    const refH = (by1 - by0) * k, modelH = my1 - my0;
+    return {
+      canvas: c,
+      report: { bounds, modelOnScreen: box.map(Math.round), heightRatio: r3(refH / modelH), note: `fitted to the model's width on screen, bottom to bottom: the thing is ${Math.round((100 * refH) / modelH)} % of the model's height there — a turned view is perspective: compare the look, measure in the straight-on views` },
+    };
+  }
+
+  /**
+   * A reference picture laid over one straight-on view (front / back / right / left / top / bottom), half see-through,
+   * scaled so the thing in it is as long as the model and stands on the same ground — for comparing the model's outline
+   * with it. `flip`: mirrored (it faces the other way).
+   */
+  private async referenceObject(r: Args, view: string, ids?: number[]): Promise<{ object: THREE.Object3D; report: Args; dispose(): void }> {
+    const { cv, cw, ch, bounds } = await this.referenceCrop(r);
     // The model's extent along the view's across (u) and up (v) axes, and in front of it (d)
     const shown = this.doc.bodies.filter((b) => b.kind !== "path" && b.kind !== "mesh" && (!ids || ids.includes(b.id)));
     if (!shown.length) throw new Error("reference: nothing in the model to compare with");
@@ -767,19 +835,21 @@ export class Agent {
       const [l, h] = (b.shape as Shape).boundingBox.bounds;
       for (let k = 0; k < 3; k++) lo[k] = Math.min(lo[k], l[k]), hi[k] = Math.max(hi[k], h[k]);
     }
-    const [ku, kv, kd, dSide] = view === "front" ? [0, 2, 1, -1] : view === "right" ? [1, 2, 0, 1] : [0, 1, 2, 1];
-    const [bx0, by0, bx1, by1] = bounds, flip = !!r.flip;
+    // (u, v: the world axes across and up the picture; su / sv: +1 if the screen's right / up is along them, −1 if
+    // against — the back's X runs left; d: the axis towards the camera, and its side)
+    const [ku, su, kv, sv, kd, dSide] = ({ front: [0, 1, 2, 1, 1, -1], back: [0, -1, 2, 1, 1, 1], right: [1, 1, 2, 1, 0, 1], left: [1, -1, 2, 1, 0, -1], top: [0, 1, 1, 1, 2, 1], bottom: [0, 1, 1, -1, 2, -1] } as Record<string, number[]>)[view];
+    const [bx0, by0, bx1, by1] = bounds, flip = !!r.flip, s = flip ? -su : su;
     // (`scale` mm per px + `anchor` { px: [x, y] in the crop, at: [u, v] mm }: placed as measured — the model need not be
     // whole yet; else the thing's extent fitted to the model's length, on its ground)
     const anchored = r.scale !== undefined;
     const k = anchored ? num(r.scale, "reference.scale") : (hi[ku] - lo[ku]) / (bx1 - bx0);
     const an = anchored ? (r.anchor as Args | undefined) : undefined;
-    const apx = an ? p2(an.px, "reference.anchor.px") : ([bx0, by1] as P2), aat = an ? p2(an.at, "reference.anchor.at") : ([flip ? hi[ku] : lo[ku], lo[kv]] as P2);
+    const apx = an ? p2(an.px, "reference.anchor.px") : ([bx0, by1] as P2), aat = an ? p2(an.at, "reference.anchor.at") : ([s > 0 ? lo[ku] : hi[ku], sv > 0 ? lo[kv] : hi[kv]] as P2);
     const d = dSide > 0 ? hi[kd] + 1 : lo[kd] - 1;
     const world = (x: number, y: number) => {
       const p = [0, 0, 0];
-      p[ku] = flip ? aat[0] - (x - apx[0]) * k : aat[0] + (x - apx[0]) * k;
-      p[kv] = aat[1] + (apx[1] - y) * k;
+      p[ku] = aat[0] + s * (x - apx[0]) * k;
+      p[kv] = aat[1] + sv * (apx[1] - y) * k;
       p[kd] = d;
       return p;
     };
@@ -794,7 +864,6 @@ export class Agent {
     mesh.renderOrder = 9999;
     const height = r3((by1 - by0) * k), modelH = r3(hi[kv] - lo[kv]);
     return {
-      view,
       object: mesh,
       report: { view, bounds, mmPerPixel: r3(k), referenceLength: r3((bx1 - bx0) * k), modelLength: r3(hi[ku] - lo[ku]), referenceHeight: height, modelHeight: modelH, note: anchored ? "placed by scale and anchor" : `scaled to the model's length along ${"xyz"[ku].toUpperCase()}, on its ground` },
       dispose: () => { geo.dispose(); mat.dispose(); tex.dispose(); },

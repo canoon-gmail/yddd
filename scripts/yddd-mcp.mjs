@@ -35,7 +35,7 @@ const GUIDE = {
 - Objects are named; give names when you create (create … name). Faces / edges by name (top, bottom, sides, "+x"…"-z", "facing +y", top_rim, bottom_rim, vertical, holes, sharp, all) or by id (scene with detail).
 - Sketch outlines are 2D on a plane: "xy" (u = X, v = Y), "xz" (seen from the front: u = X, v = Z), "yz" (u = Y, v = Z), or { origin, normal, x }. Items: points (lines), { arc: [via, to] }, { curve: [p1, …, to] }, { circle: [cu, cv, r] }; holes: a list of outlines.
 - batch: send a whole build as steps; vars make it a recipe ("$w", "=$w/2", "Box \${w}"); saveAs keeps it; recipe runs it again with other values.
-- view returns one picture from 4 sides; focus to zoom; check before export.
+- view returns one picture from 4 sides (or views: back, left, bottom too, or { turn, up } from any angle); focus to zoom; check before export.
 - Restarting YDDD: save, then quit (quit refuses unsaved work unless discard).`,
   mechanical: `Parts from a dimensioned drawing (brackets, boxes, mounts)
 - Read the numbers; don't trace. Work out tangent points yourself (a line tangent to a circle, two arcs meeting) and write exact outlines.
@@ -50,6 +50,7 @@ const GUIDE = {
 - Thin shells: thicken a face (faces "facing +y" picks curved ones). offset grows / shrinks a whole solid (a fit's clearance).`,
   from_picture: `Modelling from a picture
 - view with reference lays a straight-on picture over the front / right / top view; give scale (mm per px) + anchor { px, at } once measured, or let it fit the model's length.
+- A photo taken at an angle (a 3/4 view): view with reference.view { turn, up } — turn the view until the model sits like the photo, then compare the look (heightRatio near 1); sizes still from the straight-on views.
 - trace turns the thing's outline into a face or path: mode color for photos (told from the backdrop), mode dark + fill for line drawings (gaps shut, filled in); clean 3–12 px takes thin bits off (antennas, mirrors); tolerance 3–4 for a smoother Scrape blade; output top gives the upper edge as a blade (ends bottom: a front view down to the ground).
 - Measure, don't guess: trace … levels gives the picture's widths at heights; section … levels the model's — compare and fix the blade.
 - Several views of one drawing usually share a scale: measure one length in px and use the same mm per px for all.`,
@@ -65,6 +66,8 @@ const GUIDE = {
 };
 
 const P2 = { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 };
+const VIEW_NAMES = ["iso", "front", "back", "right", "left", "top", "bottom"];
+const TURNED = { type: "object", properties: { turn: { type: "number" }, up: { type: "number" } } };
 const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
 const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
 const OUTLINE = {
@@ -135,9 +138,9 @@ const TOOLS = [
   },
   {
     name: "view",
-    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on. reference: a straight-on photo / drawing laid half see-through over one view (front = looking +Y: X right, Z up; right = looking −X: Y right; top), scaled to the model's length and standing on its ground — compare outlines and fix what differs. crop [x, y, w, h] px: the part of a sheet of views to use; bounds [x0, y0, x1, y1] px in the crop: the thing's extent (default: found against the background); flip: it faces the other way; scale (mm per px) + anchor { px: [x, y] in the crop, at: [u, v] mm in the view } to place it as measured (while the model isn't whole).",
-    inputSchema: { type: "object", properties: { views: { type: "array", items: { enum: ["iso", "front", "right", "top"] } }, focus: {}, size: { type: "number" },
-      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, view: { enum: ["front", "right", "top"] }, crop: { type: "array", items: { type: "number" } }, bounds: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, opacity: { type: "number" }, scale: { type: "number" }, anchor: { type: "object", properties: { px: P2, at: P2 } } } } } },
+    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. views: any of iso, front, back, right, left, top, bottom (straight-on ones nearly orthographic: measure there), or { turn, up } degrees — a perspective view from any side (turn round Z from the front, + towards the right: 90 = the right side, 180 = the back; up above the ground, − from below) to match a photo taken at an angle. focus: object name(s) to zoom on. reference: a photo / drawing laid half see-through over one view (added if not in views) — a straight-on view (front = looking +Y: X right, Z up; back: X left; right = looking −X: Y right; left: Y left; top; bottom: Y down) scaled to the model's length and standing on its ground: compare outlines and fix what differs; or { turn, up }: fitted to the model's width on screen, bottom to bottom — compare the look (heightRatio), not sizes. crop [x, y, w, h] px: the part of a sheet of views to use; bounds [x0, y0, x1, y1] px in the crop: the thing's extent (default: found against the background); flip: it faces the other way; scale (mm per px) + anchor { px: [x, y] in the crop, at: [u, v] mm along the view's axes } to place it as measured (straight-on views, while the model isn't whole).",
+    inputSchema: { type: "object", properties: { views: { type: "array", items: { anyOf: [{ enum: VIEW_NAMES }, TURNED] } }, focus: {}, size: { type: "number" },
+      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, view: { anyOf: [{ enum: VIEW_NAMES.filter((v) => v !== "iso") }, TURNED] }, crop: { type: "array", items: { type: "number" } }, bounds: { type: "array", items: { type: "number" } }, flip: { type: "boolean" }, opacity: { type: "number" }, scale: { type: "number" }, anchor: { type: "object", properties: { px: P2, at: P2 } } } } } },
   },
   {
     name: "export",

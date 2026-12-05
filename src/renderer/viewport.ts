@@ -3726,23 +3726,28 @@ export class Viewport {
    * Pictures of the model from these views, each fitted (to `ids` if given) — for an AI agent to see its work (agent.ts):
    * PNG data URLs of the canvas as drawn; the view put back after. `extra`: an object drawn in that one view only.
    */
-  snapshots(names: ("top" | "front" | "right" | "iso")[], ids?: number[], extra?: { view: string; object: THREE.Object3D }): string[] {
+  snapshots(shots: { dir: V3; ortho: boolean; extra?: THREE.Object3D; box?: boolean }[], ids?: number[]): { url: string; box?: [number, number, number, number] }[] {
     const pos = this.camera.position.clone(), target = this.controls.target.clone(), fov = this.camera.fov, ortho = this.orthoDir?.clone() ?? null;
-    const out: string[] = [];
+    const out: { url: string; box?: [number, number, number, number] }[] = [];
     try {
-      for (const n of names) {
-        this.setView(n);
+      for (const s of shots) {
+        // (from `dir` — towards the camera; nearly orthographic for the straight-on views, perspective else)
+        const dir = new THREE.Vector3(...s.dir).normalize();
+        this.camera.fov = s.ortho ? ORTHO_FOV : FOV;
+        this.camera.updateProjectionMatrix();
+        this.camera.position.copy(this.controls.target).add(dir);
+        this.orthoDir = s.ortho ? dir.clone().negate() : null;
+        this.controls.update();
         this.fit(ids);
         this.updateClipPlanes();
         // (an extra object — a reference picture over the model — in its own view only)
-        const shown = extra && extra.view === n ? extra.object : null;
-        if (shown) this.scene.add(shown);
+        if (s.extra) this.scene.add(s.extra);
         try {
           this.render();
         } finally {
-          if (shown) this.scene.remove(shown);
+          if (s.extra) this.scene.remove(s.extra);
         }
-        out.push(this.canvas.toDataURL("image/png"));
+        out.push({ url: this.canvas.toDataURL("image/png"), ...(s.box ? { box: this.screenBox(ids) } : {}) });
       }
     } finally {
       this.camera.position.copy(pos);
@@ -3755,6 +3760,23 @@ export class Viewport {
       this.requestRender();
     }
     return out;
+  }
+
+  /** The shown bodies' (or `ids`') extent on the canvas as now seen, [x0, y0, x1, y1] px (y down) — their mesh points projected. */
+  private screenBox(ids?: number[]): [number, number, number, number] {
+    this.camera.updateMatrixWorld();
+    const p = new THREE.Vector3(), b = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [id, v] of this.views) {
+      if (!v.group.visible || (ids && ids.length && !ids.includes(id))) continue;
+      v.mesh.updateMatrixWorld();
+      const pos = v.mesh.geometry.getAttribute("position");
+      for (let i = 0; i < pos.count; i++) {
+        p.fromBufferAttribute(pos, i).applyMatrix4(v.mesh.matrixWorld).project(this.camera);
+        const x = ((p.x + 1) / 2) * this.canvas.width, y = ((1 - p.y) / 2) * this.canvas.height;
+        b[0] = Math.min(b[0], x), b[1] = Math.min(b[1], y), b[2] = Math.max(b[2], x), b[3] = Math.max(b[3], y);
+      }
+    }
+    return b as [number, number, number, number];
   }
 
   /** Look from the opposite side (top ↔ bottom, front ↔ back, right ↔ left...); `about`: as setView's. */
