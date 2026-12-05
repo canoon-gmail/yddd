@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, deserialize, serializeShape, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -282,7 +282,28 @@ function expandAround(items: unknown[], closed: boolean): unknown[] {
   return out;
 }
 
+/**
+ * An arc-shaped slot ({ arcSlot: { center: [cu, cv], r, from, to, width } }) written out as its outline: round `center`
+ * on radius r from angle `from` to `to` (degrees from +u, counter-clockwise), `width` across, round ends — a bracket's
+ * curved adjusting slot (its rim: the same with a bigger width), no end points worked out.
+ */
+function arcSlotItems(o: Args, w: string): unknown[] {
+  const c = p2(o.center, `${w}: arcSlot.center`), r = num(o.r, `${w}: arcSlot.r`), wd = num(o.width, `${w}: arcSlot.width`);
+  let a0 = (num(o.from, `${w}: arcSlot.from`) * Math.PI) / 180, a1 = (num(o.to, `${w}: arcSlot.to`) * Math.PI) / 180;
+  if (a1 < a0) [a0, a1] = [a1, a0];
+  if (!(wd > 0) || !(r - wd / 2 > 0)) throw new Error(`${w}: arcSlot needs width > 0 and less than 2 × r`);
+  if (!(a1 - a0 > 1e-6) || a1 - a0 >= 2 * Math.PI) throw new Error(`${w}: arcSlot from and to between 0° and 360° apart`);
+  const ro = r + wd / 2, ri = r - wd / 2, h = wd / 2, am = (a0 + a1) / 2;
+  const at = (rad: number, a: number): P2 => [c[0] + rad * Math.cos(a), c[1] + rad * Math.sin(a)];
+  // (each end's half circle through its far point, beyond the slot along the arc)
+  const end = (a: number, out: number): P2 => { const e = at(r, a); return [e[0] - out * h * Math.sin(a), e[1] + out * h * Math.cos(a)]; };
+  return [at(ro, a0), { arc: [at(ro, am), at(ro, a1)] }, { arc: [end(a1, 1), at(ri, a1)] }, { arc: [at(ri, am), at(ri, a0)] }, { arc: [end(a0, -1), at(ro, a0)] }];
+}
+
 function outlineEdges(f: Frame, items0: unknown, closed: boolean): Edge[] {
+  const slot = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "arcSlot" in x ? ((x as { arcSlot: Args }).arcSlot ?? {}) : null);
+  const sl = slot(items0) ?? (Array.isArray(items0) && items0.length === 1 ? slot(items0[0]) : null);
+  if (sl) return outlineEdges(f, arcSlotItems(sl, "outline"), true);
   const items = Array.isArray(items0) ? roundCorners(expandAround(items0, closed), closed) : items0;
   // (a whole circle: { circle: [cx, cy, r] } — on its own, or as the outline's only item)
   const circ = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "circle" in x ? (x as { circle: unknown }).circle : null);
@@ -675,10 +696,27 @@ export class Agent {
         const b = this.solid(a.target);
         const tools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.solid(x));
         if (!tools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
-        const s = booleanOp(op, b.shape as Solid, tools.map((x) => x.shape as Solid));
+        // (booleanOp works on copies: a failed try inside it changes the solids it was given — a refused result must
+        // leave the target as it was, in this step and the undo steps sharing its shape; kept tools likewise)
+        const validIn = isValidShape(b.shape as Solid) && tools.every((t) => isValidShape(t.shape as Solid));
+        const text = (x: Body) => serializeShape(x.shape as Solid), back = (t: string) => deserialize(t) as Solid;
+        const tText = text(b), toolTexts = validIn && tools.length > 1 ? tools.map(text) : null;
+        const s = booleanOp(op, back(tText), tools.map((x, i) => (toolTexts ? back(toolTexts[i]) : a.keepTools ? back(text(x)) : (x.shape as Solid))));
         // (nothing left — a subtract whose tools cover it all, an intersect of solids that don't overlap: OpenCascade
         // gives an empty shape, which mustn't replace the target)
         if (!s.faces.length) throw new Error(`${op}: nothing is left — ${op === "intersect" ? "they don't overlap (or OpenCascade missed where they do)" : op === "subtract" ? "the tools cover it all" : "OpenCascade failed"}; nothing changed`);
+        // (valid solids in, an invalid one out: refused here, not found later by check — usually faces only touching,
+        // or edges running exactly along each other)
+        if (validIn && !isValidShape(s)) {
+          // (the tools again one at a time, on fresh copies, to name the one that breaks it)
+          let acc = back(tText), culprit: string | undefined = toolTexts ? undefined : tools[0].name;
+          for (const [i, tt] of (toolTexts ?? []).entries()) {
+            const nx = booleanOp(op, acc, [back(tt)]);
+            if (!nx.faces.length || !isValidShape(nx)) { culprit = tools[i].name; break; }
+            acc = nx;
+          }
+          throw new Error(`${op}: the result isn't a valid solid${culprit ? ` — "${culprit}" breaks it` : ""}: faces only touching face to face, or edges running exactly along each other (OpenCascade) — overlap them a little (0.1 mm or more, e.g. a rib or rim reaching into the plate it stands on); nothing changed`);
+        }
         const keep = !!a.keepTools;
         this.doc.commit(this.doc.bodies.filter((x) => keep || !tools.some((t) => t.id === x.id)).map((x) => (x.id === b.id ? withShape(x, s) : x)), `AI: ${label}`);
         return { changed: this.info(this.doc.get(b.id)!), removed: keep ? [] : tools.map((x) => x.name) };
