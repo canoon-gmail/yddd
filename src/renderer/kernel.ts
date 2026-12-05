@@ -4737,6 +4737,55 @@ export function hullSpheres(a: { center: V3; r: number }, b: { center: V3; r: nu
   return solid;
 }
 
+/** The point of a face nearest `p` (null: not worked out). */
+export function nearestOnFace(face: Face, p: V3): V3 | null {
+  const v = makeVertex(p);
+  const d = new oc.BRepExtrema_DistShapeShape(v.wrapped, face.wrapped);
+  try {
+    if (!d.IsDone() || d.NbSolution() < 1) return null;
+    const q = d.PointOnShape2(1);
+    const out: V3 = [q.X(), q.Y(), q.Z()];
+    q.delete();
+    return out;
+  } catch {
+    return null;
+  } finally {
+    d.delete();
+    v.delete();
+  }
+}
+
+/**
+ * Emboss by projection: the flat outline `face` pushed straight along `dir` onto `target`'s surface — seen along `dir`
+ * it has exactly the outline's shape (a window traced off a side view) — as a panel `height` thick square to the
+ * surface: standing out of it, or (`cut`) the recess to cut into it. The layer between the surface and its offset,
+ * within the outline's prism; `near`: only the side the outline looks at (the pieces nearer than the target's middle
+ * along `dir`), else every side the prism passes (both of a car's sides). The panel pieces, not joined to the target;
+ * a raised one reaches `sink` into it.
+ */
+export function embossProject(target: Solid, face: Face, dir: V3, height: number, cut: boolean, near = true, sink = 0.2): Solid[] {
+  if (!(height > 0)) throw new Error("Emboss: the height must be more than 0");
+  if (face.geomType !== "PLANE") throw new Error("Emboss: the outline must be a flat face");
+  const d = norm3(dir), [lo, hi] = target.boundingBox.bounds, size = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 10 * height + 10;
+  const prism = basicFaceExtrusion(face.clone().translate([-d[0] * size, -d[1] * size, -d[2] * size]) as Face, new Vector([d[0] * 2 * size, d[1] * 2 * size, d[2] * 2 * size])) as Solid;
+  // (the outline's chunk of the bigger solid less its chunk of the smaller — not the layer first: the offset less the
+  // target is hollow, one shell inside another, and the union / cut clean-up kept only part of it)
+  // A raised panel's back `sink` into the surface (as Curve face's): lying exactly on it, its back showed through a
+  // see-through body (Settings → solid opacity under 100 %) in specks, and a union of faces exactly on each other fails
+  const [outer, inner] = cut ? [target, offsetSolid(target, -height)] : [offsetSolid(target, height), sink > 0 ? offsetSolid(target, -sink) : target];
+  const chunkOut = booleanOp("intersect", prism, [outer]), chunkIn = booleanOp("intersect", prism, [inner]);
+  let pieces = solidPieces(booleanOp("subtract", chunkOut, [chunkIn]));
+  if (near) {
+    const mid = dot3([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2], d);
+    pieces = pieces.filter((p) => {
+      const [a, b] = p.boundingBox.bounds;
+      return dot3([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], d) < mid;
+    });
+  }
+  if (!pieces.length) throw new Error("Emboss: the outline doesn't land on the solid — move it, or project it the other way");
+  return pieces;
+}
+
 /**
  * Offset a whole solid: every face moved square to itself by `distance` — out (> 0: grown, corners rounded) or in (< 0:
  * shrunk) — e.g. a part grown a fit's clearance, or a window's glass grown 0.5 mm so it stands clear of the body. The

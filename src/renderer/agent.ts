@@ -8,7 +8,7 @@
 import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
   booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
-  makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
+  makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
@@ -509,6 +509,49 @@ export class Agent {
         const b = this.solid(a.target);
         return this.changed(b, offsetSolid(b.shape as Solid, num(a.distance, "distance")), label);
       }
+      case "emboss": {
+        // A flat outline (a face object — create sketch / trace — or plane + outline here) made a panel on the target's
+        // surface: project (straight along a direction, as seen from the outline's side: a window off a side view) or
+        // wrap (round the surface at true lengths: a logo on a cup — Curve face); raised by height, or cut in.
+        const b = this.solid(a.target), height = num(a.height, "height", 0.6), cut = !!a.cut;
+        let face: Face, src: Body | null = null;
+        if (a.face !== undefined) {
+          src = this.brep(a.face);
+          if (src.kind !== "face") throw new Error(`emboss: "${src.name}" is a solid — give a flat face object (create sketch without extrude, or trace)`);
+          face = src.shape.faces[0];
+        } else face = sketchFace(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, a.holes);
+        const n = unit(face.normalAt().toTuple() as V3);
+        const mode = String(a.mode ?? "project");
+        let panels: Solid[];
+        if (mode === "project") {
+          const dir = a.direction ? vec(a.direction, "direction") : mul(n, -1);
+          panels = embossProject(b.shape as Solid, face, dir, height, cut, a.side !== "both", num(a.sink, "sink", 0.2));
+        } else if (mode === "wrap") {
+          // (where: `at`, else the outline's middle; onto the target face nearest it — or the one picked by `faces`)
+          const c0 = face.center.toTuple() as V3, at0 = a.at ? vec(a.at, "at") : c0;
+          const cands = a.faces !== undefined ? this.pick(b.shape, a.faces, "face").map((id) => findFace(b.shape, id)!).filter(Boolean) : b.shape.faces;
+          let best: { f: Face; p: V3; dd: number } | null = null;
+          for (const f of cands) {
+            const p = nearestOnFace(f, at0);
+            const dd = p ? Math.hypot(p[0] - at0[0], p[1] - at0[1], p[2] - at0[2]) : Infinity;
+            if (p && (!best || dd < best.dd)) best = { f, p, dd };
+          }
+          if (!best) throw new Error("emboss: no face of the target to wrap onto");
+          // (cut: sunk the whole depth, standing 0.01 out — subtracted, a recess that deep)
+          panels = curveFacesOnto([face], b.shape, best.f.hashCode, best.p, cut ? 0.01 : height, cut ? height : num(a.sink, "sink", 0.2), num(a.rotate, "rotate", 0));
+        } else throw new Error('emboss: mode "project" or "wrap"');
+        const keepFace = !!a.keepFace;
+        const rest = this.doc.bodies.filter((x) => keepFace || !src || x.id !== src.id);
+        if (cut || a.join) {
+          const s2 = booleanOp(cut ? "subtract" : "union", b.shape as Solid, panels);
+          this.doc.commit(rest.map((x) => (x.id === b.id ? withShape(x, s2) : x)), `AI: emboss`);
+          return { changed: this.info(this.doc.get(b.id)!), ...(src && !keepFace ? { removed: [src.name] } : {}) };
+        }
+        const nm = typeof a.name === "string" ? a.name : "Emboss";
+        const made = panels.map((x) => this.doc.makeBody(x, nm, "solid")).map((x, i) => (typeof a.name === "string" && i === 0 && !rest.some((r) => r.name.toLowerCase() === nm.toLowerCase()) ? { ...x, name: nm } : x));
+        this.doc.commit([...rest, ...made], "AI: emboss");
+        return { made: made.map((x) => this.info(x)), ...(src && !keepFace ? { removed: [src.name] } : {}) };
+      }
       case "split": {
         // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object
         const b = this.solid(a.target), point = vec(a.point ?? [0, 0, 0], "point"), normal = vec(a.normal ?? [0, 0, 1], "normal");
@@ -548,7 +591,7 @@ export class Agent {
         return { renamed: to };
       }
       default:
-        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, offset, split, lid, dividers, delete, rename or color (got "${op}")`);
+        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, offset, emboss, split, lid, dividers, delete, rename or color (got "${op}")`);
     }
   }
 
@@ -924,6 +967,16 @@ export class Agent {
     return { opened: file, objects: this.doc.bodies.length };
   }
 
+  /**
+   * Close YDDD as File → Quit would, without its "save changes?" question (an agent restarting it, or done): refused
+   * while the model has unsaved changes, unless `discard`. Closed a moment after the answer is sent.
+   */
+  quit(a: Args): Args {
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("quit: the model has unsaved changes — save it first, or give discard: true");
+    setTimeout(() => (window as unknown as { yddd: { closeNow(): void } }).yddd.closeNow(), 200);
+    return { quitting: true };
+  }
+
   undo(): Args {
     const label = this.doc.undo();
     return { undone: label ?? "nothing to undo" };
@@ -1002,6 +1055,7 @@ export class Agent {
       case "batch": return await this.batch(a);
       case "recipe": return await this.recipe(a);
       case "undo": return this.undo();
+      case "quit": return this.quit(a);
       default: throw new Error(`unknown tool "${tool}"`);
     }
   }

@@ -5,7 +5,7 @@
  */
 import type { BrowserWindow } from "electron";
 import { randomBytes } from "node:crypto";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import * as os from "node:os";
@@ -84,9 +84,10 @@ export function startAgentPort(window: () => BrowserWindow | null): void {
       /* (no ~/.config: no agent port) */
     }
   });
+  // (only if it's still ours: a second YDDD started since writes its own, which this one closing mustn't take away)
   process.on("exit", () => {
     try {
-      unlinkSync(AGENT_FILE);
+      if ((JSON.parse(readFileSync(AGENT_FILE, "utf8")) as { pid?: number }).pid === process.pid) unlinkSync(AGENT_FILE);
     } catch {
       /* (already gone) */
     }

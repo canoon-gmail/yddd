@@ -75,6 +75,7 @@ const TOOLS = [
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
       "array {target, count (all, the original first), step [x,y,z]}; circular {target, count, center, axis, angle=360};",
       "offset {target, distance} — the whole solid grown (+) or shrunk (−) square to its surface: a fit's clearance, or glass grown 0.5 so it stands clear of a body (no flicker);",
+      "emboss {target, face (a flat face object: create sketch without extrude, or trace) or plane + outline, mode: project (straight along direction — default: as seen from the side the face faces; it looks exactly like the outline from there: windows off a side view; side: near | both) or wrap (round the surface at true lengths: a logo on a cup; at, faces, rotate), height (0.6, above the surface), sink (0.2: its back that far into the surface, so it joins cleanly), cut (a recess instead), join (union into the target; else new objects: glass you can colour), name, keepFace} — a panel on a curved surface, even thickness;",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
       "lid {target (an open box), over (slips over) or a lip inside, thickness, lipDepth, lipWall, clearance 0.2}; dividers {target (an open box), columns, rows, wall, topGap};",
       "delete {target or [targets]}; rename {target, name}; color {target or [targets], color: \"#rrggbb\"}.",
@@ -84,10 +85,11 @@ const TOOLS = [
       type: "object",
       required: ["op"],
       properties: {
-        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "split", "lid", "dividers", "delete", "rename", "color"] },
+        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
-        by: V3, angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
+        by: V3, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: V3, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
+        angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
         profile: { type: "string" }, path: { type: "string" }, toPath: { type: "boolean" }, round: { type: "boolean" },
         outlines: { type: "array", items: { type: "string" } }, smooth: { type: "boolean" },
         blade: { type: "string" }, route: { type: "string" }, targets: {}, count: { type: "number" }, step: V3,
@@ -145,6 +147,11 @@ const TOOLS = [
     name: "open",
     description: "Open a .yddd model (full path). Refused if the open model has unsaved changes, unless discard is true.",
     inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, discard: { type: "boolean" } } },
+  },
+  {
+    name: "quit",
+    description: "Close YDDD (no save question). Refused while the model has unsaved changes — save first, or discard: true to throw them away.",
+    inputSchema: { type: "object", properties: { discard: { type: "boolean" } } },
   },
   { name: "undo", description: "Undo the last change (any, the user's too).", inputSchema: { type: "object", properties: {} } },
 ];
