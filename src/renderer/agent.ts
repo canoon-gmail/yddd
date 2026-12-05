@@ -178,10 +178,32 @@ function roundCorners(items: unknown[], closed: boolean): unknown[] {
 }
 
 /**
- * An arc given by its centre ({ arc: { center, to | angle, cw } }) as the via point and end the edge needs: the radius
- * is the distance from where the outline is; counter-clockwise in (u, v) unless cw; `angle` degrees (signed: − is cw).
+ * The centre of an arc given by its radius ({ arc: { to, r, cw, large } }) — a drawing's R200 between two points: the
+ * short way round unless large, counter-clockwise in (u, v) unless cw (so the centre is on the left of the chord, or
+ * the right). Points a little too far apart for r (rounded numbers) count as a half circle.
  */
-function arcByCenter(at: P2, a: Args, w: string): { via: P2; to: P2 } {
+function arcCenterByRadius(at: P2, a: Args, w: string): P2 {
+  const to = p2(a.to, `${w}: arc.to (with r)`), r = num(a.r, `${w}: arc.r`);
+  if (!(r > 0)) throw new Error(`${w}: arc.r > 0`);
+  const dx = to[0] - at[0], dy = to[1] - at[1], d = Math.hypot(dx, dy);
+  if (!(d > 1e-9)) throw new Error(`${w}: arc.to is where the outline already is`);
+  if (d > 2 * r + ARC_SNAP) throw new Error(`${w}: the points are ${r3(d)} apart — more than 2 × r ${r3(r)}: no arc of that radius joins them`);
+  const h = Math.sqrt(Math.max(0, r * r - (d / 2) * (d / 2))), left = !a.cw !== !!a.large ? 1 : -1;
+  return [(at[0] + to[0]) / 2 - (left * h * dy) / d, (at[1] + to[1]) / 2 + (left * h * dx) / d];
+}
+
+/** How far an arc's end may be off its circle (numbers rounded to 2 decimals): taken as on it. */
+const ARC_SNAP = 0.02;
+
+/**
+ * An arc given by its centre ({ arc: { center, to | angle, cw } }) or radius ({ arc: { to, r, cw, large } }) as the
+ * via point and end the edge needs: the radius is the distance from where the outline is; counter-clockwise in (u, v)
+ * unless cw; `angle` degrees (signed: − is cw).
+ */
+function arcByCenter(at: P2, given: Args, w: string): { via: P2; to: P2 } {
+  const a = given.r !== undefined && given.center === undefined ? { ...given, center: arcCenterByRadius(at, given, w) } : given;
+  if (a.r !== undefined && given.center !== undefined) throw new Error(`${w}: arc by center or by r, not both`);
+  if (a.large && a.angle !== undefined) throw new Error(`${w}: large is for an arc by r with to`);
   const c = p2(a.center, `${w}: arc.center`), r = Math.hypot(at[0] - c[0], at[1] - c[1]);
   if (!(r > 1e-9)) throw new Error(`${w}: arc.center is where the outline already is`);
   const a0 = Math.atan2(at[1] - c[1], at[0] - c[0]);
@@ -191,7 +213,7 @@ function arcByCenter(at: P2, a: Args, w: string): { via: P2; to: P2 } {
     if (a.cw) sweep = -Math.abs(sweep);
   } else {
     const to = p2(a.to, `${w}: arc.to (or angle)`), rt = Math.hypot(to[0] - c[0], to[1] - c[1]);
-    if (Math.abs(rt - r) > Math.max(1e-3, r * 1e-4)) throw new Error(`${w}: arc.to is ${r3(rt)} from the centre, the start ${r3(r)} — not on one circle`);
+    if (Math.abs(rt - r) > Math.max(ARC_SNAP, r * 1e-4)) throw new Error(`${w}: arc.to is ${r3(rt)} from the centre, the start ${r3(r)} — not on one circle`);
     sweep = Math.atan2(to[1] - c[1], to[0] - c[0]) - a0;
     if (a.cw) while (sweep >= -1e-9) sweep -= 2 * Math.PI;
     else while (sweep <= 1e-9) sweep += 2 * Math.PI;
