@@ -2797,6 +2797,37 @@ function roundKey(w: { origin: V3; axis: V3; radius: number }): string {
 }
 
 /**
+ * The round holes of a solid — for checking against a drawing: each a wall all the way round (its pieces on one axis
+ * line, of one radius — a hole is often two half cylinders), its diameter, axis (one way round), the middle of its
+ * length on the axis, and that length; concave part-rounds (a fillet, a pocket's corner) left out.
+ */
+export function listHoles(shape: Shape): { diameter: number; axis: V3; center: V3; length: number }[] {
+  const groups = new Map<string, { w: { origin: V3; axis: V3; radius: number }; turn: number; lo: number; hi: number }>();
+  for (const f of shape.faces) {
+    const w = cylinderOf(f);
+    if (!w || !w.hole) continue;
+    const ad = new oc.BRepAdaptor_Surface(f.wrapped, true);
+    const turn = ad.LastUParameter() - ad.FirstUParameter();
+    ad.delete();
+    const k = roundKey(w), g = groups.get(k) ?? { w, turn: 0, lo: Infinity, hi: -Infinity };
+    g.turn += turn;
+    for (const e of f.edges)
+      for (const t of [0, 0.5, 1]) {
+        const h = dot3(sub3(e.pointAt(t).toTuple() as V3, w.origin), w.axis);
+        g.lo = Math.min(g.lo, h), g.hi = Math.max(g.hi, h);
+      }
+    groups.set(k, g);
+  }
+  const out: { diameter: number; axis: V3; center: V3; length: number }[] = [];
+  for (const { w, turn, lo, hi } of groups.values()) {
+    if (turn < 2 * Math.PI - 1e-3) continue;
+    const m = (lo + hi) / 2;
+    out.push({ diameter: 2 * w.radius, axis: w.axis, center: [w.origin[0] + m * w.axis[0], w.origin[1] + m * w.axis[1], w.origin[2] + m * w.axis[2]], length: hi - lo });
+  }
+  return out;
+}
+
+/**
  * Resize round holes / pins of a solid: each diameter `change` mm bigger (smaller if negative) —
  * its wall pushed / pulled round its axis (walls found afresh on the shape as it is, so a hole and
  * a pin can both change). Throws if a hole would close, or the kernel can't do it.

@@ -95,10 +95,12 @@ const GUIDE = {
 - view returns one picture from 4 sides (or views: back, left, bottom too, or { turn, up } from any angle); focus to zoom; check before export.
 - Restarting YDDD: save, then quit (quit refuses unsaved work unless discard). If YDDD isn't running, the next call starts it (≤ 90 s).`,
   mechanical: `Parts from a dimensioned drawing (brackets, boxes, mounts)
-- Read the numbers; don't trace. Rounded corners: write the corner point as [u, v, r] (R8 → [0, 51.5, 8]); arcs by their centre: { arc: { center, to } } — work out tangent points yourself only where a line meets an arc at a slant.
+- Read the numbers; don't trace. Rounded corners: write the corner point as [u, v, r] (R8 → [0, 51.5, 8]); arcs by their centre: { arc: { center, to } } — lines tangent to a circle (a lug's R9 end, an arm from an end boss to a hub): { around: { center, r } } instead of working out tangent points.
+- Pockets with even walls (ribs, an I-section arm, a box's inside): create sketch from the solid's face with inset = the wall, extrude − into it (holes in the face grow by the wall too: bosses round them for free).
 - Sizes the drawing doesn't give: look at the view (look with crop, then scale + origin from a dimensioned length) and read them off the mm grid; say which sizes were read, not given.
 - One sketch per feature on its own plane, extruded (symmetric for a centred rib), then union. Holes: in the sketch (holes with { circle }) or afterwards with edit hole (through, depth, depth "wall" for one wall of a box, tip for a drill point, countersink, counterbore; face "+y" + at anywhere: moved onto the face). Threaded holes ("M18x2.5 ↧20"): thread "M18" — printed thread by default, fit insert / tap / clearance.
-- Check every size with section (axis, at, levels → the spans across) against the drawing.
+- Bolt circles ("4× Ø3 on Ø22"): edit hole at the centre with pattern { circle: { radius: 11, count: 4 } }.
+- Check every size with section (axis, at, levels → the spans across) against the drawing; holes with check holes: true (each Ø, axis, centre, and "4 × Ø3 along Y").
 - Macros for common print parts: storage_box (+ lid, dividers), gridfinity_bin / baseplate, bolt / nut / nut_trap, text.
 - Fillet / chamfer at the end; if not every edge rounds together it goes one by one and lists the failures.`,
   freeform: `Curved shapes (car bodies, toys, organic forms)
@@ -130,7 +132,7 @@ const TURNED = { type: "object", properties: { turn: { type: "number" }, up: { t
 const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
 const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
 const OUTLINE = {
-  description: "A start point [u, v], then items: a point [u, v] (a straight line to it) — [u, v, r]: that corner rounded r (between two straight lines; a closed outline's start too), { arc: [via, to] } (an arc through via) or { arc: { center: [cu, cv], to: [u, v] | angle: degrees, cw } } (round a centre from where the outline is, counter-clockwise in u, v unless cw), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes).",
+  description: "A start point [u, v], then items: a point [u, v] (a straight line to it) — [u, v, r]: that corner rounded r (between two straight lines; a closed outline's start too), { arc: [via, to] } (an arc through via) or { arc: { center: [cu, cv], to: [u, v] | angle: degrees, cw } } (round a centre from where the outline is, counter-clockwise in u, v unless cw), or { curve: [p1, …, to] } (a smooth curve through the points), or { around: { center: [cu, cv], r, cw } } (on a tangent onto that circle, round it counter-clockwise unless cw, off on a tangent to the next item — a point or another around: a lug, an arm from an end boss to a hub, no tangent points worked out; an outline may be only arounds). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes).",
 };
 const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way), "facing +y" … (every face, curved too, turned within ~45° of that way — e.g. the outer face of a glass, to thicken); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
 
@@ -142,7 +144,7 @@ const TOOLS = [
   },
   {
     name: "create",
-    description: "Make a new object (mm, Z up, print bed at Z = 0; one undo step). type: box (center = bottom centre, size [w, d, h]), cylinder / cone (center = base centre, radius, topRadius, height, axis), sphere (center, radius), sketch (a flat outline on a plane; with extrude: a solid — symmetric: centred on the plane; with revolve: { origin [u, v], dir [u, v], angle }: a solid turned about an axis in the plane; else a flat face), path (an open or closed line — outline on a plane, or points3d [[x,y,z]…] with smooth — for sweep / loft / scrape); text (text, height = capital letter mm, depth, plane, at [u, v], align, font: \"\" Noto Sans or builtin:NotoSans-Bold, builtin:NotoSansThai-Regular, builtin:Pacifico-Regular, builtin:Lobster-Regular… — Thai works); print-tested macros: gridfinity_bin (width, depth in 42 mm squares, height in 7 mm units, columns, rows, lip, magnets, wall), gridfinity_baseplate (width, depth, or drawerWidth / drawerDepth mm to fill a drawer, magnets), bolt / nut / nut_trap (size M5…M24, length, thread, clearance 0.3), storage_box (size [w, d, h] outside, wall, bottom, radius) — all at center.",
+    description: "Make a new object (mm, Z up, print bed at Z = 0; one undo step). type: box (center = bottom centre, size [w, d, h]), cylinder / cone (center = base centre, radius, topRadius, height, axis), sphere (center, radius), sketch (a flat outline on a plane; with extrude: a solid — symmetric: centred on the plane; with revolve: { origin [u, v], dir [u, v], angle }: a solid turned about an axis in the plane; else a flat face; or from a flat face — from: a solid (+ face, default \"top\") or a face object, inset mm (its outline moved in, holes grown; − out; round: round corners), extrude along the face's outward normal (− into the solid: a pocket with even walls)), path (an open or closed line — outline on a plane, or points3d [[x,y,z]…] with smooth — for sweep / loft / scrape); text (text, height = capital letter mm, depth, plane, at [u, v], align, font: \"\" Noto Sans or builtin:NotoSans-Bold, builtin:NotoSansThai-Regular, builtin:Pacifico-Regular, builtin:Lobster-Regular… — Thai works); print-tested macros: gridfinity_bin (width, depth in 42 mm squares, height in 7 mm units, columns, rows, lip, magnets, wall), gridfinity_baseplate (width, depth, or drawerWidth / drawerDepth mm to fill a drawer, magnets), bolt / nut / nut_trap (size M5…M24, length, thread, clearance 0.3), storage_box (size [w, d, h] outside, wall, bottom, radius) — all at center.",
     inputSchema: {
       type: "object",
       required: ["type"],
@@ -152,6 +154,7 @@ const TOOLS = [
         plane: PLANE, offset: { type: "number", description: "move the plane along its normal" },
         outline: OUTLINE, holes: { type: "array", items: OUTLINE }, extrude: { type: "number" }, symmetric: { type: "boolean" },
         revolve: { type: "object", properties: { origin: P2, dir: P2, angle: { type: "number" } } },
+        from: { description: "sketch from a flat face: a solid's name (+ face, default \"top\") or a face object — its outline moved in by inset" }, face: {}, inset: { type: "number", description: "mm in (− out); holes grow by it" }, round: { type: "boolean" },
         closed: { type: "boolean" }, text: { type: "string" }, depth: { type: "number" }, at: P2, align: { enum: ["left", "center", "right"] }, font: { type: "string" }, letterSpacing: { type: "number" },
         width: { type: "number" }, columns: { type: "number" }, rows: { type: "number" }, lip: { type: "boolean" }, magnets: { type: "boolean" }, wall: { type: "number" }, bottom: { type: "number" },
         drawerWidth: { type: "number" }, drawerDepth: { type: "number" }, length: { type: "number" }, thread: { type: "number" }, clearance: { type: "number" }, points3d: { type: "array", items: V3 }, smooth: { type: "boolean" },
@@ -171,7 +174,7 @@ const TOOLS = [
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
       "array {target, count (all, the original first), step [x,y,z]}; circular {target, count, center, axis, angle=360};",
-      "hole {target, diameter, at: [x,y,z] or [[x,y,z], …] on the surface — with face: anywhere, moved onto the face, face (drill into a flat face — its middle if no at), direction (default: into the face, else down −Z), depth (default through; \"wall\": through the first wall only, not on across a pocket), tip (a blind hole's drill point: true = 118°), countersink {diameter, angle 90}, counterbore {diameter, depth}, thread \"M3\"… \"M24\" + fit: printed (a thread cut, M5…M24, clearance 0.3 — default) | tap (tap drill) | insert (heat-set insert's hole, M2…M8, its length + 1 deep unless depth) | clearance (the bolt passes through) — the diameter from the size};",
+      "hole {target, diameter, at: [x,y,z] or [[x,y,z], …] on the surface — with face: anywhere, moved onto the face, face (drill into a flat face — its middle if no at), direction (default: into the face, else down −Z), depth (default through; \"wall\": through the first wall only, not on across a pocket), tip (a blind hole's drill point: true = 118°), countersink {diameter, angle 90}, counterbore {diameter, depth}, pattern {circle: {radius, count, start}} (count holes evenly round the one at point / face middle — a bolt circle; start degrees from +X, or +Z for a level hole), thread \"M3\"… \"M24\" + fit: printed (a thread cut, M5…M24, clearance 0.3 — default) | tap (tap drill) | insert (heat-set insert's hole, M2…M8, its length + 1 deep unless depth) | clearance (the bolt passes through) — the diameter from the size};",
       "offset {target, distance} — the whole solid grown (+) or shrunk (−) square to its surface: a fit's clearance, or glass grown 0.5 so it stands clear of a body (no flicker);",
       "emboss {target, face (a flat face object: create sketch without extrude, or trace) or plane + outline, mode: project (straight along direction — default: as seen from the side the face faces; it looks exactly like the outline from there: windows off a side view; side: near | both) or wrap (round the surface at true lengths: a logo on a cup; at, faces, rotate), height (0.6 above the surface; project: its back as far into it, wrap: sink 0.2 — so it joins cleanly), cut (a recess instead), join (union into the target; else new objects: glass you can colour), name, keepFace} — a panel on a curved surface, even thickness;",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
@@ -186,7 +189,7 @@ const TOOLS = [
         op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "hole", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
-        by: V3, diameter: { type: "number" }, depth: { description: 'mm, or "wall" (hole: the first wall only)' }, thread: { type: "string" }, fit: { enum: ["printed", "tap", "insert", "clearance"] }, tip: {}, countersink: { type: "object" }, counterbore: { type: "object" }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
+        by: V3, diameter: { type: "number" }, depth: { description: 'mm, or "wall" (hole: the first wall only)' }, thread: { type: "string" }, fit: { enum: ["printed", "tap", "insert", "clearance"] }, tip: {}, countersink: { type: "object" }, counterbore: { type: "object" }, pattern: { type: "object", properties: { circle: { type: "object", properties: { radius: { type: "number" }, count: { type: "number" }, start: { type: "number" } } } } }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
         angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
         profile: { type: "string" }, path: { type: "string" }, toPath: { type: "boolean" }, round: { type: "boolean" },
         outlines: { type: "array", items: { type: "string" } }, smooth: { type: "boolean" },
@@ -240,18 +243,23 @@ const TOOLS = [
   },
   {
     name: "check",
-    description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. Check before export.",
-    inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" } } },
+    description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
+    inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" }, holes: { type: "boolean" } } },
   },
   {
     name: "save",
-    description: "Save the open model as a .yddd file (full path; default: where it was last saved).",
+    description: "Save the open model as a .yddd file (full path; default: where it was last saved — a new model needs file).",
     inputSchema: { type: "object", properties: { file: { type: "string" } } },
   },
   {
     name: "open",
     description: "Open a .yddd model (full path). Refused if the open model has unsaved changes, unless discard is true.",
     inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, discard: { type: "boolean" } } },
+  },
+  {
+    name: "new",
+    description: "Start a new, empty model (File → New) before building something else — not in the last one's file: save afterwards needs a file. Refused while the model has unsaved changes — save first, or discard: true.",
+    inputSchema: { type: "object", properties: { discard: { type: "boolean" } } },
   },
   {
     name: "quit",

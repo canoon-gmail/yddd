@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -26,6 +26,8 @@ export interface AgentHost {
   whenIdle(): Promise<void>;
   toast(msg: string, kind?: "info" | "error"): void;
   saveTo(path: string): Promise<void>;
+  /** File → New without its question: an empty model, no file yet. */
+  newModel(): void;
   openFrom(path: string): Promise<void>;
 }
 
@@ -204,8 +206,62 @@ function arcByCenter(at: P2, a: Args, w: string): { via: P2; to: P2 } {
  * { arc: [via, to] } / { arc: { center, to | angle, cw } } or { curve: [p1, p2, …, to] } (a smooth curve through them).
  * Closed: back to the start with a line if it doesn't end there.
  */
+/**
+ * Outline items { around: { center: [cu, cv], r, cw } } written out as a line and an arc: the outline runs on a
+ * tangent onto the circle, round it (counter-clockwise in u, v unless cw) and off on a tangent towards the next item —
+ * a point, or another around (the tangent between two circles: an arm from an end boss to a hub). Closed: the last item
+ * leads back to the start; an outline may be nothing but arounds (it starts where the first is come onto).
+ */
+function expandAround(items: unknown[], closed: boolean): unknown[] {
+  const isAround = (x: unknown): x is { around: Args } => !!x && typeof x === "object" && !Array.isArray(x) && "around" in x;
+  if (!items.some(isAround)) return items;
+  type Node = { c: P2; rho: number };
+  const circle = (x: { around: Args }, w: string): Node => {
+    const o = x.around ?? {}, r = num(o.r, `${w}: around.r`);
+    if (!(r > 0)) throw new Error(`${w}: around.r > 0`);
+    return { c: p2(o.center, `${w}: around.center`), rho: o.cw ? -r : r };
+  };
+  // (a neighbour: a circle, or a point as one of no size — before: where that item ends; after: a point)
+  const node = (i: number, before: boolean): Node => {
+    const it = items[i], w = `outline[${i}]`;
+    if (isAround(it)) return circle(it, w);
+    if (Array.isArray(it)) return { c: [num(it[0], w), num(it[1], w)], rho: 0 };
+    const o = (it ?? {}) as Args, arc = o.arc as Args | unknown[] | undefined;
+    if (before && Array.isArray(arc)) return { c: p2(arc[1], w), rho: 0 };
+    if (before && arc && !Array.isArray(arc) && (arc as Args).to !== undefined) return { c: p2((arc as Args).to, w), rho: 0 };
+    if (before && Array.isArray(o.curve) && o.curve.length) return { c: p2(o.curve[o.curve.length - 1], w), rho: 0 };
+    throw new Error(`${w}: next to an around: a point or another around${before ? " (or an arc with to, a curve)" : ""}`);
+  };
+  // (the tangent from one circle to the next, each centre on the left of the way along if counter-clockwise, right if cw)
+  const tangent = (P: Node, Q: Node, w: string): [P2, P2] => {
+    const dx = Q.c[0] - P.c[0], dy = Q.c[1] - P.c[1], d = Math.hypot(dx, dy), s = (Q.rho - P.rho) / d;
+    if (!(d > 1e-9) || !(Math.abs(s) < 1 - 1e-12)) throw new Error(`${w}: no tangent line that way — a point inside the circle, or circles overlapping (try cw on one)`);
+    const t = Math.atan2(dy, dx) - Math.asin(s), nl: P2 = [-Math.sin(t), Math.cos(t)];
+    return [[P.c[0] - P.rho * nl[0], P.c[1] - P.rho * nl[1]], [Q.c[0] - Q.rho * nl[0], Q.c[1] - Q.rho * nl[1]]];
+  };
+  const n = items.length, out: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const it = items[i], w = `outline[${i}]`;
+    if (!isAround(it)) {
+      out.push(it);
+      continue;
+    }
+    const pi = i > 0 ? i - 1 : closed ? n - 1 : -1, ni = i < n - 1 ? i + 1 : closed ? 0 : -1;
+    if (pi < 0 || ni < 0) throw new Error(`${w}: an open outline can't start or end with an around`);
+    const C = circle(it, w), on1 = tangent(node(pi, true), C, w)[1], off = tangent(C, node(ni, false), w)[0];
+    const a0 = Math.atan2(on1[1] - C.c[1], on1[0] - C.c[0]);
+    let sweep = Math.atan2(off[1] - C.c[1], off[0] - C.c[0]) - a0;
+    if (C.rho > 0) while (sweep < 0) sweep += 2 * Math.PI;
+    else while (sweep > 0) sweep -= 2 * Math.PI;
+    const r = Math.abs(C.rho), mid = a0 + sweep / 2;
+    out.push(on1);
+    if (Math.abs(sweep) > 1e-9) out.push({ arc: [[C.c[0] + r * Math.cos(mid), C.c[1] + r * Math.sin(mid)], off] });
+  }
+  return out;
+}
+
 function outlineEdges(f: Frame, items0: unknown, closed: boolean): Edge[] {
-  const items = Array.isArray(items0) ? roundCorners(items0, closed) : items0;
+  const items = Array.isArray(items0) ? roundCorners(expandAround(items0, closed), closed) : items0;
   // (a whole circle: { circle: [cx, cy, r] } — on its own, or as the outline's only item)
   const circ = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "circle" in x ? (x as { circle: unknown }).circle : null);
   const c = circ(items) ?? (Array.isArray(items) && items.length === 1 ? circ(items[0]) : null);
@@ -466,8 +522,22 @@ export class Agent {
       case "sphere":
         return solid(makeSphereAt(vec(a.center ?? [0, 0, 0], "center"), num(a.radius, "radius")), "Sphere");
       case "sketch": {
-        const f = planeOf(a.plane, num(a.offset, "offset", 0));
-        const face = sketchFace(f, a.outline, a.holes);
+        // (from: a flat face — a solid's (face, default "top") or a face object — its outline moved in by inset (−: out;
+        // its holes the other way), as a new sketch: a pocket's plan with its walls, a lip; extrude along the face's
+        // outward normal, − into the solid)
+        let f: Frame, face: Face;
+        if (a.from !== undefined) {
+          const src = this.brep(a.from), fid = src.kind === "face" ? src.shape.faces[0].hashCode : this.pick(src.shape, a.face ?? "top", "face")[0];
+          const f0 = findFace(src.shape, fid);
+          if (!f0 || f0.geomType !== "PLANE") throw new Error("sketch from: a flat face (face: top, \"+z\" …)");
+          const inset = num(a.inset, "inset", 0);
+          face = inset ? offsetFace(src.shape, fid, -inset, !!a.round) : (f0.clone() as Face);
+          const z = unit(face.normalAt().toTuple() as V3), c = face.center.toTuple() as V3, x = unit(Math.abs(z[2]) > 0.9 ? [1, 0, 0] : cross([0, 0, 1], z));
+          f = { origin: c, x, y: cross(z, x), z } as Frame;
+        } else {
+          f = planeOf(a.plane, num(a.offset, "offset", 0));
+          face = sketchFace(f, a.outline, a.holes);
+        }
         if (a.extrude !== undefined) {
           const d = num(a.extrude, "extrude");
           const base = a.symmetric ? (face.clone().translate(mul(f.z, -d / 2)) as Face) : face;
@@ -718,6 +788,17 @@ export class Agent {
         if (a.direction !== undefined) dir = unit(vec(a.direction, "direction"));
         if (a.at !== undefined) ats = Array.isArray(a.at) && Array.isArray(a.at[0]) ? (a.at as unknown[]).map((p, i) => vec(p, `at[${i}]`)) : [vec(a.at, "at")];
         if (!ats.length) throw new Error("hole: at — the point(s) on the surface (or a face: its middle)");
+        // (pattern circle: count holes evenly round the one point — at, or the face's middle — radius out, square to
+        // the hole; the first at start degrees from +X (from +Z for a level hole), on counter-clockwise as the drill sees it)
+        if (a.pattern !== undefined) {
+          const pc = (a.pattern as Args)?.circle as Args | undefined;
+          if (!pc || ats.length !== 1) throw new Error("hole: pattern { circle: { radius, count, start } } round one point (at, or a face's middle)");
+          const R = num(pc.radius, "pattern.circle.radius"), cnt = Math.round(num(pc.count, "pattern.circle.count"));
+          if (!(R > 0) || !(cnt >= 1)) throw new Error("hole: pattern.circle radius > 0, count 1 or more");
+          const ref: V3 = Math.abs(dir[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1], u = unit(add(ref, mul(dir, -dot(ref, dir)))), v = cross(u, dir);
+          const s0 = (num(pc.start, "pattern.circle.start", 0) * Math.PI) / 180, c0 = ats[0];
+          ats = Array.from({ length: cnt }, (_, i) => add(c0, add(mul(u, R * Math.cos(s0 + (2 * Math.PI * i) / cnt)), mul(v, R * Math.sin(s0 + (2 * Math.PI * i) / cnt)))));
+        }
         // (with a face: points anywhere are moved along the hole onto the face's plane — only the spot on it matters)
         if (plane) {
           const pl = plane, along = dot(dir, pl.n);
@@ -1069,7 +1150,16 @@ export class Agent {
           over += len / 2;
         }
         if (over > 1) issues.push(`${r3(over)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
-        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues };
+        // (holes: every round hole — to tick off against a drawing — and a count by size and axis)
+        let holes: Args | undefined;
+        if (a.holes) {
+          const ax = (v: V3) => (["X", "Y", "Z"].find((_, k) => Math.abs(Math.abs(v[k]) - 1) < 1e-6) ?? v.map(r3).join(","));
+          const list = listHoles(s).map((h) => ({ diameter: r3(h.diameter), axis: ax(h.axis), center: h.center.map(r3), length: r3(h.length) })).sort((p, q) => p.diameter - q.diameter || p.center[0] - q.center[0] || p.center[1] - q.center[1] || p.center[2] - q.center[2]);
+          const count = new Map<string, number>();
+          for (const h of list) count.set(`Ø${h.diameter} along ${h.axis}`, (count.get(`Ø${h.diameter} along ${h.axis}`) ?? 0) + 1);
+          holes = { holes: list, summary: [...count].map(([k, n]) => `${n} × ${k}`).join(", ") || "no round holes" };
+        }
+        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues, ...holes };
       }),
     };
   }
@@ -1319,6 +1409,7 @@ export class Agent {
   }
 
   async save(a: Args): Promise<Args> {
+    if (a.file === undefined && !this.doc.filePath) throw new Error("save: a new model, not saved yet — give file (a full path ending in .yddd)");
     const file = String(a.file ?? this.doc.filePath ?? "");
     if (!file.startsWith("/") || !file.endsWith(".yddd")) throw new Error("save: file — a full path ending in .yddd");
     await this.host.saveTo(file);
@@ -1330,6 +1421,13 @@ export class Agent {
     if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("open: the open model has unsaved changes — save it first, or give discard: true");
     await this.host.openFrom(file);
     return { opened: file, objects: this.doc.bodies.length };
+  }
+
+  /** A new empty model (File → New): refused with unsaved changes unless `discard`; no file yet — save then needs one. */
+  newModel(a: Args): Args {
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("new: the open model has unsaved changes — save it first, or give discard: true");
+    this.host.newModel();
+    return { new: true, note: "an empty model, no file yet — save with file" };
   }
 
   /**
@@ -1468,6 +1566,7 @@ export class Agent {
       case "section": return this.section(a);
       case "save": return await this.save(a);
       case "open": return await this.open(a);
+      case "new": return this.newModel(a);
       case "batch": return await this.batch(a);
       case "recipe": return await this.recipe(a);
       case "undo": return this.undo();

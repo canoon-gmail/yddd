@@ -9914,6 +9914,17 @@ export class App implements ToolHost {
     void window.yddd.addRecent(path);
   }
 
+  /** File → New without its question (AI agents: agent.ts — unsaved changes are its to check): empty, no file yet. */
+  newModel(): void {
+    this.endInteractions();
+    this.selection = [];
+    this.hidden.clear();
+    this.doc.reset();
+    this.viewport.fit();
+    this.updateTitle();
+    this.dropRecovery();
+  }
+
   /** Open the model at `path` (AI agents: agent.ts — unsaved changes are its to check). */
   async openFrom(path: string): Promise<void> {
     const text = await window.yddd.readFile(path);
