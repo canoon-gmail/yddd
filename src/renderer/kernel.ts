@@ -4821,16 +4821,25 @@ export function embossProject(target: Solid, face: Face, dir: V3, height: number
       const n = f.geomType === "PLANE" ? norm3(f.normalAt().toTuple() as V3) : normalAtUV(f, 0.5, 0.5);
       if (Math.abs(dot3(n, d)) > 0.15) surface.push(f);
     }
-  if (!surface.length) throw new Error("Emboss: the outline doesn't land on the solid — move it, or project it the other way");
+  // Only the surface first reached — seen from where the projection starts (near), or from either end (both): a line
+  // from the face's middle back that way leaves the solid without going through it again. (By halves of the box, as
+  // before, a tail light projected along a car also landed inside the rear wheel arch's tunnel.)
+  const seen = (f: Face, back: V3) => {
+    const p = pointOnFace(f).toTuple() as V3, at = (k: number): V3 => [p[0] + back[0] * k, p[1] + back[1] * k, p[2] + back[2] * k];
+    const line = makeLine(at(0.5), at(size)), dd = new oc.BRepExtrema_DistShapeShape(line.wrapped, target.wrapped);
+    try {
+      return !dd.IsDone() || dd.Value() > 1e-3;
+    } catch {
+      return true;
+    } finally {
+      dd.delete();
+      line.delete();
+    }
+  };
+  const back: V3 = [-d[0], -d[1], -d[2]], seenFaces = surface.filter((f) => seen(f, back) || (!near && seen(f, d)));
+  if (!seenFaces.length) throw new Error("Emboss: the outline doesn't land on the solid — move it, or project it the other way");
   // (crumbs off a sliver of face at the outline's edge — under 1 mm³ — left out)
-  let pieces = thickenFaces(surface, cut ? height : 2 * height, cut ? 1 : 2).filter((x) => solidVolume(x) > 1);
-  if (near) {
-    const mid = dot3([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2], d);
-    pieces = pieces.filter((p) => {
-      const [a, b] = p.boundingBox.bounds;
-      return dot3([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], d) < mid;
-    });
-  }
+  const pieces = thickenFaces(seenFaces, cut ? height : 2 * height, cut ? 1 : 2).filter((x) => solidVolume(x) > 1);
   if (!pieces.length) throw new Error("Emboss: the outline doesn't land on the solid — move it, or project it the other way");
   return pieces;
 }

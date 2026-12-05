@@ -1071,8 +1071,19 @@ export class Agent {
       for (let i = 0; i < bodies.length; i++) if (!held.has(i) && [...held].some((j) => touches(i, j))) held.add(i), (grew = true);
     }
     const issues: string[] = [];
-    const floating = bodies.filter((_, i) => !held.has(i)).map((b) => b.name);
-    if (floating.length) issues.push(`not joined to the rest or the bed: ${floating.join(", ")}`);
+    // Floating parts in groups (touching each other), each with the gap to close: the nearest part held up — of the 4
+    // nearest by box, measured exactly (a car's body on axles that ran inside its wheel arches, never touching it)
+    const gapBox = (i: number, j: number) => Math.hypot(...[0, 1, 2].map((k) => Math.max(0, box[i][0][k] - box[j][1][k], box[j][0][k] - box[i][1][k])));
+    const left = new Set(bodies.map((_, i) => i).filter((i) => !held.has(i)));
+    for (const s of left) {
+      left.delete(s);
+      const group = [s];
+      for (let g = 0; g < group.length; g++) for (const j of [...left]) if (touches(group[g], j)) left.delete(j), group.push(j);
+      const pairs = group.flatMap((i) => [...held].map((j) => ({ i, j, d: gapBox(i, j) }))).sort((x, y) => x.d - y.d).slice(0, 4);
+      const best = pairs.map((p) => ({ ...p, d: measureDistanceBetween(bodies[p.i].shape, bodies[p.j].shape) })).sort((x, y) => x.d - y.d)[0];
+      const names = group.map((i) => bodies[i].name).join(", ");
+      issues.push(`not joined to the rest or the bed: ${names}` + (best ? ` — nearest: ${bodies[best.i].name} is ${r3(best.d)} mm from ${bodies[best.j].name} (close the gap, or add a part joining them)` : ""));
+    }
     const bad = bodies.filter((b) => !isValidShape(b.shape)).map((b) => b.name);
     if (bad.length) issues.push(`not valid solids: ${bad.join(", ")}`);
     if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
