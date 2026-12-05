@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -67,6 +67,24 @@ function viewShot(v: unknown): Shot {
   throw new Error(`views: iso, front, back, right, left, top, bottom, or { turn, up } degrees (got ${JSON.stringify(v)})`);
 }
 
+/**
+ * Hole sizes by thread (coarse pitch): clear = ISO 273 medium clearance; insert = a typical heat-set insert's hole
+ * diameter and the insert's length (Ruthex-style — check the maker's sheet; a diameter given wins).
+ */
+const HOLE_SIZES: { name: string; d: number; pitch: number; clear: number; insert?: [number, number] }[] = [
+  { name: "M2", d: 2, pitch: 0.4, clear: 2.4, insert: [3.2, 4] },
+  { name: "M2.5", d: 2.5, pitch: 0.45, clear: 2.9, insert: [3.5, 5] },
+  { name: "M3", d: 3, pitch: 0.5, clear: 3.4, insert: [4, 5.7] },
+  { name: "M4", d: 4, pitch: 0.7, clear: 4.5, insert: [5.6, 8.1] },
+  { name: "M5", d: 5, pitch: 0.8, clear: 5.5, insert: [6.4, 9.5] },
+  { name: "M6", d: 6, pitch: 1, clear: 6.6, insert: [8, 12.7] },
+  { name: "M8", d: 8, pitch: 1.25, clear: 9, insert: [9.7, 12.7] },
+  ...["M10", "M12", "M14", "M16", "M18", "M20", "M22", "M24"].map((n) => {
+    const m = METRIC_SIZES.find((x) => x.name === n)!;
+    return { name: n, d: m.d, pitch: m.pitch, clear: m.hole };
+  }),
+];
+
 function vec(v: unknown, what: string): V3 {
   if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === "number" && isFinite(x))) throw new Error(`${what}: give [x, y, z] numbers`);
   return v as V3;
@@ -105,10 +123,89 @@ function planeOf(p: unknown, offset = 0): Frame {
 const on = (f: Frame, q: P2): V3 => add(f.origin, add(mul(f.x, q[0]), mul(f.y, q[1])));
 
 /**
- * Edges of an outline: a start point, then each item a point (a line to it), { arc: [via, to] } or
- * { curve: [p1, p2, …, to] } (a smooth curve through them). Closed: back to the start with a line if it doesn't end there.
+ * Rounded corners written out: a point [u, v, r] between two straight lines (a drawing's R8 corner) becomes the line
+ * stopped short, then an arc of radius r tangent to both — instead of the agent working out each arc's via point. On a
+ * closed outline the start point can be rounded too (the outline then starts and ends on its arc).
  */
-function outlineEdges(f: Frame, items: unknown, closed: boolean): Edge[] {
+function roundCorners(items: unknown[], closed: boolean): unknown[] {
+  const isPt = (x: unknown): x is number[] => Array.isArray(x) && (x.length === 2 || x.length === 3) && x.every((v) => typeof v === "number" && isFinite(v));
+  const rOf = (x: unknown) => (isPt(x) && x.length === 3 ? x[2] : 0);
+  if (!items.some((x) => rOf(x) !== 0)) return items;
+  let list = items.slice();
+  // (a closed outline written back to its start: that last point is the start corner itself)
+  const last = list[list.length - 1];
+  if (closed && isPt(last) && isPt(list[0]) && Math.hypot(last[0] - list[0][0], last[1] - list[0][1]) < 1e-7) list = list.slice(0, -1);
+  const n = list.length;
+  type Corner = { t1: P2; via: P2; t2: P2; d: number };
+  const corners = new Map<number, Corner>();
+  for (let i = 0; i < n; i++) {
+    const r = rOf(list[i]);
+    if (!r) continue;
+    const w = `outline[${i}]`;
+    if (!(r > 0)) throw new Error(`${w}: a rounded corner [u, v, r] needs r > 0`);
+    const pi = i - 1 >= 0 ? i - 1 : closed ? n - 1 : -1, ni = i + 1 < n ? i + 1 : closed ? 0 : -1;
+    if (pi < 0 || ni < 0) throw new Error(`${w}: an open outline's ends can't be rounded`);
+    const A = list[pi], B = list[ni], P = list[i] as number[];
+    if (!isPt(A) || !isPt(B)) throw new Error(`${w}: a rounded corner [u, v, r] needs straight lines on both sides (points before and after it, not an arc or curve)`);
+    const la = Math.hypot(A[0] - P[0], A[1] - P[1]), lb = Math.hypot(B[0] - P[0], B[1] - P[1]);
+    if (la < 1e-9 || lb < 1e-9) throw new Error(`${w}: a rounded corner on a line of no length`);
+    const ua: P2 = [(A[0] - P[0]) / la, (A[1] - P[1]) / la], ub: P2 = [(B[0] - P[0]) / lb, (B[1] - P[1]) / lb];
+    const th = Math.acos(Math.max(-1, Math.min(1, ua[0] * ub[0] + ua[1] * ub[1])));
+    if (th < 1e-6 || Math.PI - th < 1e-6) throw new Error(`${w}: no corner to round there (the lines run straight on)`);
+    const d = r / Math.tan(th / 2), bl = Math.hypot(ua[0] + ub[0], ua[1] + ub[1]), m = r / Math.sin(th / 2) - r;
+    corners.set(i, { d, t1: [P[0] + ua[0] * d, P[1] + ua[1] * d], t2: [P[0] + ub[0] * d, P[1] + ub[1] * d], via: [P[0] + ((ua[0] + ub[0]) / bl) * m, P[1] + ((ua[1] + ub[1]) / bl) * m] });
+  }
+  // (each line long enough for the arcs at both its ends)
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 < n ? i + 1 : closed ? 0 : -1;
+    if (j < 0 || !isPt(list[i]) || !isPt(list[j])) continue;
+    const a = list[i] as number[], b = list[j] as number[], len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const need = (corners.get(i)?.d ?? 0) + (corners.get(j)?.d ?? 0);
+    if (need > len + 1e-6) throw new Error(`outline[${i}]–[${j}]: the line is ${r3(len)} long, its rounded corners need ${r3(need)} — smaller radii`);
+  }
+  const out: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const c = corners.get(i), it = list[i];
+    if (!c) out.push(isPt(it) ? [it[0], it[1]] : it);
+    else if (i === 0) out.push(c.t2);
+    else out.push(c.t1, { arc: [c.via, c.t2] });
+  }
+  const c0 = corners.get(0);
+  if (c0) out.push(c0.t1, { arc: [c0.via, c0.t2] });
+  return out;
+}
+
+/**
+ * An arc given by its centre ({ arc: { center, to | angle, cw } }) as the via point and end the edge needs: the radius
+ * is the distance from where the outline is; counter-clockwise in (u, v) unless cw; `angle` degrees (signed: − is cw).
+ */
+function arcByCenter(at: P2, a: Args, w: string): { via: P2; to: P2 } {
+  const c = p2(a.center, `${w}: arc.center`), r = Math.hypot(at[0] - c[0], at[1] - c[1]);
+  if (!(r > 1e-9)) throw new Error(`${w}: arc.center is where the outline already is`);
+  const a0 = Math.atan2(at[1] - c[1], at[0] - c[0]);
+  let sweep: number;
+  if (a.angle !== undefined) {
+    sweep = (num(a.angle, `${w}: arc.angle`) * Math.PI) / 180;
+    if (a.cw) sweep = -Math.abs(sweep);
+  } else {
+    const to = p2(a.to, `${w}: arc.to (or angle)`), rt = Math.hypot(to[0] - c[0], to[1] - c[1]);
+    if (Math.abs(rt - r) > Math.max(1e-3, r * 1e-4)) throw new Error(`${w}: arc.to is ${r3(rt)} from the centre, the start ${r3(r)} — not on one circle`);
+    sweep = Math.atan2(to[1] - c[1], to[0] - c[0]) - a0;
+    if (a.cw) while (sweep >= -1e-9) sweep -= 2 * Math.PI;
+    else while (sweep <= 1e-9) sweep += 2 * Math.PI;
+  }
+  if (Math.abs(sweep) < 1e-6 || Math.abs(sweep) > 2 * Math.PI - 1e-6) throw new Error(`${w}: an arc between 0° and 360° (a whole circle: { circle: [cu, cv, r] })`);
+  const pt = (t: number): P2 => [c[0] + r * Math.cos(t), c[1] + r * Math.sin(t)];
+  return { via: pt(a0 + sweep / 2), to: a.to !== undefined && a.angle === undefined ? p2(a.to, w) : pt(a0 + sweep) };
+}
+
+/**
+ * Edges of an outline: a start point, then each item a point (a line to it; [u, v, r]: the corner rounded r),
+ * { arc: [via, to] } / { arc: { center, to | angle, cw } } or { curve: [p1, p2, …, to] } (a smooth curve through them).
+ * Closed: back to the start with a line if it doesn't end there.
+ */
+function outlineEdges(f: Frame, items0: unknown, closed: boolean): Edge[] {
+  const items = Array.isArray(items0) ? roundCorners(items0, closed) : items0;
   // (a whole circle: { circle: [cx, cy, r] } — on its own, or as the outline's only item)
   const circ = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "circle" in x ? (x as { circle: unknown }).circle : null);
   const c = circ(items) ?? (Array.isArray(items) && items.length === 1 ? circ(items[0]) : null);
@@ -128,7 +225,13 @@ function outlineEdges(f: Frame, items: unknown, closed: boolean): Edge[] {
       at = to;
     } else if (it && typeof it === "object" && "arc" in it) {
       const a = (it as { arc: unknown }).arc;
-      if (!Array.isArray(a) || a.length !== 2) throw new Error(`${w}: arc is [via, to]`);
+      if (a && typeof a === "object" && !Array.isArray(a)) {
+        const { via, to } = arcByCenter(at, a as Args, w);
+        edges.push(makeThreePointArc(on(f, at), on(f, via), on(f, to)));
+        at = to;
+        return;
+      }
+      if (!Array.isArray(a) || a.length !== 2) throw new Error(`${w}: arc is [via, to] or { center, to | angle, cw }`);
       const via = p2(a[0], w), to = p2(a[1], w);
       edges.push(makeThreePointArc(on(f, at), on(f, via), on(f, to)));
       at = to;
@@ -581,25 +684,77 @@ export class Agent {
         // picked `face`, else straight down), through or `depth` deep; countersink { diameter, angle } (a flat head's
         // cone), counterbore { diameter, depth } (a socket head's step) — plain cylinders and cones cut out, simple
         // booleans OpenCascade does well
-        const b = this.solid(a.target), dia = num(a.diameter, "diameter");
-        if (!(dia > 0)) throw new Error("hole: diameter > 0");
-        let dir: V3 = [0, 0, -1], ats: V3[] = [];
+        // thread "M18" + fit: printed (a thread cut, M5…M24; default), tap (the tap drill), insert (a heat-set insert's
+        // hole), clearance (the bolt passes through) — the diameter from the size; tip: a drill's cone at a blind hole's
+        // bottom (true = 118°); depth "wall": only through the first wall it meets (not on across a pocket)
+        const b = this.solid(a.target);
+        let dia = a.diameter === undefined ? NaN : num(a.diameter, "diameter"), thread: (typeof METRIC_SIZES)[number] | undefined, fit = "";
+        if (a.thread !== undefined) {
+          const name = String(a.thread).toUpperCase(), t = HOLE_SIZES.find((s) => s.name === name);
+          if (!t) throw new Error(`hole: thread is one of ${HOLE_SIZES.map((s) => s.name).join(", ")}`);
+          fit = String(a.fit ?? "printed");
+          if (fit === "printed") {
+            thread = METRIC_SIZES.find((m) => m.name === name);
+            if (!thread) throw new Error(`hole: a printed thread is M5…M24 (${name}: fit tap, insert or clearance)`);
+            dia = thread.d + 2 * num(a.clearance, "clearance", 0.3);
+          } else if (fit === "tap") dia = r3(t.d - t.pitch);
+          else if (fit === "clearance") dia = t.clear;
+          else if (fit === "insert") {
+            if (!t.insert) throw new Error(`hole: no heat-set insert size for ${name} (M2…M8) — give diameter`);
+            dia = a.diameter === undefined ? t.insert[0] : dia;
+            if (a.depth === undefined) a = { ...a, depth: t.insert[1] + 1 };
+          } else throw new Error('hole: fit is "printed", "tap", "insert" or "clearance"');
+        }
+        if (!(dia > 0)) throw new Error("hole: diameter > 0 (or thread: \"M8\" …)");
+        let dir: V3 = [0, 0, -1], ats: V3[] = [], plane: { c: V3; n: V3 } | null = null;
         if (a.face !== undefined) {
           const f = findFace(b.shape, this.pick(b.shape, a.face, "face")[0])!;
           if (f.geomType !== "PLANE") throw new Error("hole: the face must be flat (or give direction)");
-          dir = mul(unit(f.normalAt().toTuple() as V3), -1);
+          const n = unit(f.normalAt().toTuple() as V3);
+          dir = mul(n, -1);
           ats = [f.center.toTuple() as V3];
+          plane = { c: ats[0], n };
         }
         if (a.direction !== undefined) dir = unit(vec(a.direction, "direction"));
         if (a.at !== undefined) ats = Array.isArray(a.at) && Array.isArray(a.at[0]) ? (a.at as unknown[]).map((p, i) => vec(p, `at[${i}]`)) : [vec(a.at, "at")];
         if (!ats.length) throw new Error("hole: at — the point(s) on the surface (or a face: its middle)");
+        // (with a face: points anywhere are moved along the hole onto the face's plane — only the spot on it matters)
+        if (plane) {
+          const pl = plane, along = dot(dir, pl.n);
+          if (Math.abs(along) < 1e-6) throw new Error("hole: direction runs along the face");
+          ats = ats.map((p) => add(p, mul(dir, dot(add(pl.c, mul(p, -1)), pl.n) / along)));
+        }
         const [lo, hi] = b.shape.boundingBox.bounds, through = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 1;
-        const depth = a.depth === undefined ? through : num(a.depth, "depth"), lead = 0.5;
+        const wall = a.depth === "wall", depth = a.depth === undefined || wall ? through : num(a.depth, "depth"), lead = 0.5;
+        const tipDeg = a.tip === true ? 118 : a.tip === undefined || a.tip === false ? 0 : num(a.tip, "tip");
+        if (tipDeg && !(tipDeg > 30 && tipDeg < 180)) throw new Error("hole: tip is the drill's angle, 30…180° (true: 118°)");
+        if (tipDeg && (a.depth === undefined || wall)) throw new Error("hole: tip is for a blind hole — give depth");
         const tools: Solid[] = [];
         for (const p of ats) {
           // (started a little outside the surface: a cut face lying exactly on it is a poor boolean)
           const st = add(p, mul(dir, -lead)), fr = frameAlong(st, dir);
-          tools.push(makeCylinder(fr, st, dia / 2, depth + lead));
+          let len = depth + lead, cyl: Solid = makeCylinder(fr, st, dia / 2, len);
+          if (wall) {
+            // (the long drill's piece inside the solid that starts at the surface: the first wall only)
+            const pieces = solidPieces(booleanOp("intersect", b.shape as Solid, [cyl]));
+            const first = pieces.map((s) => ({ s, k: dot(add(s.boundingBox.center as V3, mul(st, -1)), dir) })).sort((x, y) => x.k - y.k)[0];
+            if (!first) throw new Error(`hole: at [${p.map(r3)}] the drill doesn't meet the solid`);
+            const [l2, h2] = first.s.boundingBox.bounds, far = Math.max(...[0, 1, 2, 3, 4, 5, 6, 7].map((m) => dot(add([m & 1 ? h2[0] : l2[0], m & 2 ? h2[1] : l2[1], m & 4 ? h2[2] : l2[2]], mul(st, -1)), dir)));
+            // (the wall's far side, as far as the drill reaches, plus a little: its own cylinder, cleaner than the piece)
+            len = Math.min(len, far + 0.2);
+            cyl = makeCylinder(fr, st, dia / 2, len);
+          }
+          if (thread) {
+            // (the thread's cutter turned from +Z onto the hole's direction and moved to its start)
+            const z: V3 = [0, 0, 1], ax = cross(z, dir), ang = (Math.acos(Math.max(-1, Math.min(1, dir[2]))) * 180) / Math.PI;
+            let cut: Solid = threadCutter({ size: thread, length: len, thread: len, clearance: num(a.clearance, "clearance", 0.3) });
+            if (ang > 1e-6) cut = rotateShape(cut, ang, [0, 0, 0], Math.hypot(...ax) > 1e-9 ? ax : [1, 0, 0]);
+            tools.push(translateShape(cut, st));
+          } else tools.push(cyl);
+          if (tipDeg) {
+            const half = (tipDeg * Math.PI) / 360, end = add(st, mul(dir, depth + lead));
+            tools.push(makeCone(frameAlong(end, dir), end, dia / 2, 0, dia / 2 / Math.tan(half)));
+          }
           if (a.countersink) {
             const cs = a.countersink as Args, D = num(cs.diameter, "countersink.diameter"), half = (num(cs.angle, "countersink.angle", 90) * Math.PI) / 360;
             if (!(D > dia)) throw new Error("hole: countersink diameter must be more than the hole's");
@@ -614,7 +769,7 @@ export class Agent {
         }
         const s2 = booleanOp("subtract", b.shape as Solid, tools);
         if (!s2.faces.length) throw new Error("hole: nothing would be left");
-        return { ...this.changed(b, s2, label), holes: ats.length };
+        return { ...this.changed(b, s2, label), holes: ats.length, diameter: r3(dia), ...(fit ? { thread: String(a.thread).toUpperCase(), fit } : {}) };
       }
       case "offset": {
         // The whole solid grown (> 0) / shrunk (< 0) square to its faces — a fit's clearance, glass standing clear of a body
@@ -1247,6 +1402,56 @@ export class Agent {
     return this.batch({ steps: rc.steps, vars, label: typeof rc.label === "string" ? rc.label : "recipe" });
   }
 
+  /**
+   * A part of a picture (a drawing's view) blown up with a labelled grid — to read positions off it in px (or in mm
+   * with scale mm per px + origin [x, y] px: u right, v up from there) for sizes the drawing doesn't give.
+   * reference { file, crop [x, y, w, h] }; size: the picture's longest side, px (1000).
+   */
+  async look(a: Args): Promise<Args> {
+    const r = (a.reference ?? {}) as Args;
+    if (typeof r.data !== "string") throw new Error("look: reference.file — a full path to a PNG / JPEG");
+    const img = await new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error("look: not a picture")); im.src = r.data as string; });
+    const [cx, cy, cw, ch] = (Array.isArray(r.crop) ? (r.crop as number[]) : [0, 0, img.width, img.height]).map(Math.round);
+    if (!(cw > 4 && ch > 4) || cx < 0 || cy < 0 || cx + cw > img.width || cy + ch > img.height) throw new Error(`look: crop inside the ${img.width}×${img.height} picture`);
+    const size = Math.min(2000, Math.max(200, num(a.size, "size", 1000))), z = size / Math.max(cw, ch), m = 36;
+    const c = document.createElement("canvas");
+    c.width = Math.round(cw * z) + m;
+    c.height = Math.round(ch * z) + m;
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.imageSmoothingQuality = "high";
+    g.drawImage(img, cx, cy, cw, ch, m, m, cw * z, ch * z);
+    // (grid every `step` px of the picture — a round number giving ~10 lines across; labels in px, or mm if scaled)
+    const mm = a.scale !== undefined, k = mm ? num(a.scale, "scale") : 1;
+    const o = mm ? p2(a.origin ?? [cx, cy + ch], "origin") : ([0, 0] as P2);
+    const nice = (x: number) => [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000].find((s) => s >= x) ?? 1000;
+    const step = num(a.grid, "grid", nice((Math.max(cw, ch) * k) / 10)) / k;
+    g.font = "11px sans-serif";
+    const lines = (from: number, len: number, draw: (p: number, v: number) => void, sign: number, org: number) => {
+      for (let t = Math.ceil((from - org) / step) * step + org; t <= from + len + 1e-9; t += step) draw(t, r3(sign * (t - org) * k));
+    };
+    lines(cx, cw, (px, v) => {
+      const X = m + (px - cx) * z;
+      g.strokeStyle = "rgba(220,0,0,0.35)";
+      g.beginPath(); g.moveTo(X + 0.5, m); g.lineTo(X + 0.5, c.height); g.stroke();
+      g.fillStyle = "#c00";
+      g.fillText(String(v), X + 2, 12 + ((Math.round((px - o[0]) / step) & 1) ? 12 : 0));
+    }, 1, o[0]);
+    lines(cy, ch, (py, v) => {
+      const Y = m + (py - cy) * z;
+      g.strokeStyle = "rgba(0,0,220,0.35)";
+      g.beginPath(); g.moveTo(m, Y + 0.5); g.lineTo(c.width, Y + 0.5); g.stroke();
+      g.fillStyle = "#00c";
+      g.fillText(String(v), 2, Y - 2);
+    }, mm ? -1 : 1, o[1]);
+    return {
+      png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, ""),
+      picture: [img.width, img.height], crop: [cx, cy, cw, ch], zoom: r3(z),
+      grid: mm ? { every: r3(step * k), units: "mm", origin: o, note: "red: u (right), blue: v (up)" } : { every: r3(step), units: "px of the picture", note: "red: x, blue: y (down)" },
+    };
+  }
+
   /** One tool by name (a batch step, or call). */
   private async run(tool: string, a: Args): Promise<Args> {
     switch (tool) {
@@ -1259,6 +1464,7 @@ export class Agent {
       case "export": return await this.export(a);
       case "check": return this.check(a);
       case "trace": return await this.trace(a);
+      case "look": return await this.look(a);
       case "section": return this.section(a);
       case "save": return await this.save(a);
       case "open": return await this.open(a);

@@ -1,30 +1,87 @@
 #!/usr/bin/env node
 /**
- * YDDD MCP server (stdio): AI assistants build in the open YDDD window. YDDD must be running — it writes its agent
- * port to ~/.config/yddd-agent.json (src/main/agentPort.ts); the commands are src/renderer/agent.ts's.
+ * YDDD MCP server (stdio): AI assistants build in the open YDDD window. YDDD writes its agent port to
+ * ~/.config/yddd-agent.json (src/main/agentPort.ts); the commands are src/renderer/agent.ts's. If YDDD isn't running,
+ * the first call starts it: $YDDD_LAUNCH (a shell command) if set, else this checkout's built app (electron .).
  *   claude mcp add yddd -- node /path/to/yddd/scripts/yddd-mcp.mjs
  * Also a command line (testing, scripts):
- *   node scripts/yddd-mcp.mjs call <tool> '<json args>' [out.png]   (view: the picture saved to out.png)
+ *   node scripts/yddd-mcp.mjs call <tool> '<json args>' [out.png]   (view / look: the picture saved to out.png)
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const AGENT_FILE = join(homedir(), ".config", "yddd-agent.json");
+const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The running YDDD's port and token, or null (no file, or its process gone — a crash leaves the file behind). */
+function agent() {
+  try {
+    const a = JSON.parse(readFileSync(AGENT_FILE, "utf8"));
+    if (a.pid) process.kill(a.pid, 0);
+    return a;
+  } catch {
+    return null;
+  }
+}
+
+async function post(a, tool, args) {
+  const res = await fetch(`http://127.0.0.1:${a.port}/`, { method: "POST", headers: { authorization: `Bearer ${a.token}`, "content-type": "application/json" }, body: JSON.stringify({ tool, args }) });
+  return await res.json();
+}
+
+// (one start at a time: calls arriving while it starts wait for the same one)
+let starting = null;
+function launch() {
+  starting ??= (async () => {
+    let cmd, argv, opts = { detached: true, stdio: "ignore", env: process.env };
+    if (process.env.YDDD_LAUNCH) [cmd, argv, opts] = ["/bin/sh", ["-c", process.env.YDDD_LAUNCH], opts];
+    else {
+      const electron = join(REPO, "node_modules", ".bin", process.platform === "win32" ? "electron.cmd" : "electron");
+      if (!existsSync(join(REPO, "dist", "main", "main.js")) || !existsSync(electron)) throw new Error(`YDDD isn't running and ${REPO} has no built app (npm run build) — open YDDD, or set YDDD_LAUNCH`);
+      [cmd, argv, opts] = [electron, ["."], { ...opts, cwd: REPO }];
+    }
+    spawn(cmd, argv, opts).unref();
+    // (up to 90 s: the window, then the kernel loaded)
+    for (let t = 0; t < 180; t++) {
+      await sleep(500);
+      const a = agent();
+      if (!a) continue;
+      try {
+        const r = await post(a, "scene", {});
+        if (!/still starting/.test(r.error ?? "")) return;
+      } catch {
+        /* (the port not open yet) */
+      }
+    }
+    throw new Error("started YDDD, but it didn't answer within 90 s — is a window open?");
+  })().finally(() => (starting = null));
+  return starting;
+}
 
 async function call(tool, args) {
-  let port, token;
-  try {
-    ({ port, token } = JSON.parse(readFileSync(AGENT_FILE, "utf8")));
-  } catch {
-    return { error: "YDDD isn't running (no ~/.config/yddd-agent.json) — open YDDD first" };
-  }
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ tool, args }) });
-    return await res.json();
-  } catch (e) {
-    return { error: `YDDD didn't answer (${e.message}) — is it still open?` };
+  for (let tries = 0; ; tries++) {
+    const a = agent();
+    if (a) {
+      try {
+        const r = await post(a, tool, args);
+        if (!/still starting/.test(r.error ?? "") || tries > 120) return r;
+        await sleep(500);
+        continue;
+      } catch (e) {
+        if (tries) return { error: `YDDD didn't answer (${e.message}) — is it still open?` };
+      }
+    }
+    if (tool === "quit") return { error: "YDDD isn't running" };
+    try {
+      await launch();
+    } catch (e) {
+      return { error: e.message };
+    }
   }
 }
 
@@ -36,10 +93,11 @@ const GUIDE = {
 - Sketch outlines are 2D on a plane: "xy" (u = X, v = Y), "xz" (seen from the front: u = X, v = Z), "yz" (u = Y, v = Z), or { origin, normal, x }. Items: points (lines), { arc: [via, to] }, { curve: [p1, …, to] }, { circle: [cu, cv, r] }; holes: a list of outlines.
 - batch: send a whole build as steps; vars make it a recipe ("$w", "=$w/2", "Box \${w}"); saveAs keeps it; recipe runs it again with other values.
 - view returns one picture from 4 sides (or views: back, left, bottom too, or { turn, up } from any angle); focus to zoom; check before export.
-- Restarting YDDD: save, then quit (quit refuses unsaved work unless discard).`,
+- Restarting YDDD: save, then quit (quit refuses unsaved work unless discard). If YDDD isn't running, the next call starts it (≤ 90 s).`,
   mechanical: `Parts from a dimensioned drawing (brackets, boxes, mounts)
-- Read the numbers; don't trace. Work out tangent points yourself (a line tangent to a circle, two arcs meeting) and write exact outlines.
-- One sketch per feature on its own plane, extruded (symmetric for a centred rib), then union. Holes: in the sketch (holes with { circle }) or afterwards with edit hole (through, depth, countersink, counterbore).
+- Read the numbers; don't trace. Rounded corners: write the corner point as [u, v, r] (R8 → [0, 51.5, 8]); arcs by their centre: { arc: { center, to } } — work out tangent points yourself only where a line meets an arc at a slant.
+- Sizes the drawing doesn't give: look at the view (look with crop, then scale + origin from a dimensioned length) and read them off the mm grid; say which sizes were read, not given.
+- One sketch per feature on its own plane, extruded (symmetric for a centred rib), then union. Holes: in the sketch (holes with { circle }) or afterwards with edit hole (through, depth, depth "wall" for one wall of a box, tip for a drill point, countersink, counterbore; face "+y" + at anywhere: moved onto the face). Threaded holes ("M18x2.5 ↧20"): thread "M18" — printed thread by default, fit insert / tap / clearance.
 - Check every size with section (axis, at, levels → the spans across) against the drawing.
 - Macros for common print parts: storage_box (+ lid, dividers), gridfinity_bin / baseplate, bolt / nut / nut_trap, text.
 - Fillet / chamfer at the end; if not every edge rounds together it goes one by one and lists the failures.`,
@@ -53,7 +111,8 @@ const GUIDE = {
 - A photo taken at an angle (a 3/4 view): view with reference.view { turn, up } — turn the view until the model sits like the photo, then compare the look (heightRatio near 1); sizes still from the straight-on views.
 - trace turns the thing's outline into a face or path: mode color for photos (told from the backdrop), mode dark + fill for line drawings (gaps shut, filled in); clean 3–12 px takes thin bits off (antennas, mirrors); tolerance 3–4 for a smoother Scrape blade; output top gives the upper edge as a blade (ends bottom: a front view down to the ground).
 - Measure, don't guess: trace … levels gives the picture's widths at heights; section … levels the model's — compare and fix the blade.
-- Several views of one drawing usually share a scale: measure one length in px and use the same mm per px for all.`,
+- Several views of one drawing usually share a scale: measure one length in px and use the same mm per px for all.
+- look blows up a crop with a grid (px, or mm once scale + origin are given) — read positions from it instead of guessing from the whole sheet.`,
   printing: `Before export
 - check together: the parts as one print — floating parts (not joined to the rest or the bed), size against the bed, overhang past 45°.
 - Parts must touch or overlap to print as one; a part buried inside another is flagged too.
@@ -71,7 +130,7 @@ const TURNED = { type: "object", properties: { turn: { type: "number" }, up: { t
 const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
 const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
 const OUTLINE = {
-  description: "A start point [u, v], then items: a point [u, v] (a straight line to it), { arc: [via, to] } (an arc through via), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes).",
+  description: "A start point [u, v], then items: a point [u, v] (a straight line to it) — [u, v, r]: that corner rounded r (between two straight lines; a closed outline's start too), { arc: [via, to] } (an arc through via) or { arc: { center: [cu, cv], to: [u, v] | angle: degrees, cw } } (round a centre from where the outline is, counter-clockwise in u, v unless cw), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes).",
 };
 const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way), "facing +y" … (every face, curved too, turned within ~45° of that way — e.g. the outer face of a glass, to thicken); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
 
@@ -112,7 +171,7 @@ const TOOLS = [
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
       "array {target, count (all, the original first), step [x,y,z]}; circular {target, count, center, axis, angle=360};",
-      "hole {target, diameter, at: [x,y,z] or [[x,y,z], …] on the surface, face (drill into a flat face — its middle if no at), direction (default: into the face, else down −Z), depth (default through), countersink {diameter, angle 90}, counterbore {diameter, depth}};",
+      "hole {target, diameter, at: [x,y,z] or [[x,y,z], …] on the surface — with face: anywhere, moved onto the face, face (drill into a flat face — its middle if no at), direction (default: into the face, else down −Z), depth (default through; \"wall\": through the first wall only, not on across a pocket), tip (a blind hole's drill point: true = 118°), countersink {diameter, angle 90}, counterbore {diameter, depth}, thread \"M3\"… \"M24\" + fit: printed (a thread cut, M5…M24, clearance 0.3 — default) | tap (tap drill) | insert (heat-set insert's hole, M2…M8, its length + 1 deep unless depth) | clearance (the bolt passes through) — the diameter from the size};",
       "offset {target, distance} — the whole solid grown (+) or shrunk (−) square to its surface: a fit's clearance, or glass grown 0.5 so it stands clear of a body (no flicker);",
       "emboss {target, face (a flat face object: create sketch without extrude, or trace) or plane + outline, mode: project (straight along direction — default: as seen from the side the face faces; it looks exactly like the outline from there: windows off a side view; side: near | both) or wrap (round the surface at true lengths: a logo on a cup; at, faces, rotate), height (0.6 above the surface; project: its back as far into it, wrap: sink 0.2 — so it joins cleanly), cut (a recess instead), join (union into the target; else new objects: glass you can colour), name, keepFace} — a panel on a curved surface, even thickness;",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
@@ -127,7 +186,7 @@ const TOOLS = [
         op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "hole", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
-        by: V3, diameter: { type: "number" }, depth: { type: "number" }, countersink: { type: "object" }, counterbore: { type: "object" }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
+        by: V3, diameter: { type: "number" }, depth: { description: 'mm, or "wall" (hole: the first wall only)' }, thread: { type: "string" }, fit: { enum: ["printed", "tap", "insert", "clearance"] }, tip: {}, countersink: { type: "object" }, counterbore: { type: "object" }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
         angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
         profile: { type: "string" }, path: { type: "string" }, toPath: { type: "boolean" }, round: { type: "boolean" },
         outlines: { type: "array", items: { type: "string" } }, smooth: { type: "boolean" },
@@ -156,6 +215,13 @@ const TOOLS = [
       mode: { enum: ["color", "dark"] }, threshold: { type: "number" }, level: { type: "number" }, fill: { type: "boolean" }, close: { type: "number" }, clean: { type: "number" }, specks: { type: "number" }, tolerance: { type: "number" },
       output: { enum: ["face", "path", "top"] }, ends: { enum: ["middle", "bottom"] }, extend: { type: "number" }, extrude: { type: "number" }, symmetric: { type: "boolean" }, depth: { type: "number" },
       levels: { type: "array", items: { type: "number" } }, name: { type: "string" } } },
+  },
+  {
+    name: "look",
+    description: "Look closely at part of a picture (a drawing's view): crop blown up (size px, 1000) with a labelled grid — px of the picture, or mm with scale (mm per px) + origin [x, y] px (u right, v up from there; grid: mm between lines). Read positions of what the drawing doesn't dimension (a base's height, a hole's centre) instead of guessing; find a scale first from a dimensioned length.",
+    inputSchema: { type: "object", required: ["reference"], properties: {
+      reference: { type: "object", required: ["file"], properties: { file: { type: "string" }, crop: { type: "array", items: { type: "number" } } } },
+      size: { type: "number" }, scale: { type: "number" }, origin: P2, grid: { type: "number" } } },
   },
   {
     name: "section",
