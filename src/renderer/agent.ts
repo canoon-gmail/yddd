@@ -1,0 +1,482 @@
+/**
+ * AI agent commands (the MCP server, scripts/yddd-mcp.mjs → the local agent port in main.ts → window.ydddAgent.call):
+ * the agent builds in the open window — every change one undo step, the user can carry on by hand. Bodies are named
+ * (as the sidebar shows them); faces / edges by name (selectors.ts), by direction ("+x" … "-z": the outermost flat face
+ * facing that way), "all", or by id (as `scene` with `detail` lists them). Sketch points are 2D in a plane
+ * ("xy" / "xz" / "yz", or { origin, normal, x }); Z is up, the print bed at Z = 0.
+ */
+import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, type Edge, type Face } from "replicad";
+import {
+  booleanOp, chamferEdges, errorMessage, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  makeSphereAt, meshForExport, mirrorShape, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
+  solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
+} from "./kernel";
+import { selectByName } from "./selectors";
+import { write3mf } from "./threemf";
+import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
+import type { Viewport } from "./viewport";
+
+/** What the agent needs of the app. */
+export interface AgentHost {
+  readonly doc: Doc;
+  readonly viewport: Viewport;
+  whenIdle(): Promise<void>;
+  toast(msg: string, kind?: "info" | "error"): void;
+  saveTo(path: string): Promise<void>;
+  openFrom(path: string): Promise<void>;
+}
+
+type Args = Record<string, unknown>;
+type P2 = [number, number];
+
+const add = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const mul = (a: V3, k: number): V3 => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a: V3): V3 => {
+  const l = Math.hypot(...a);
+  if (!(l > 1e-12)) throw new Error("a direction can't be zero");
+  return mul(a, 1 / l);
+};
+const r3 = (v: number) => Math.round(v * 1000) / 1000;
+
+function vec(v: unknown, what: string): V3 {
+  if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === "number" && isFinite(x))) throw new Error(`${what}: give [x, y, z] numbers`);
+  return v as V3;
+}
+function num(v: unknown, what: string, def?: number): number {
+  if (v === undefined && def !== undefined) return def;
+  if (typeof v !== "number" || !isFinite(v)) throw new Error(`${what}: give a number`);
+  return v;
+}
+function p2(v: unknown, what: string): P2 {
+  if (!Array.isArray(v) || v.length !== 2 || !v.every((x) => typeof x === "number" && isFinite(x))) throw new Error(`${what}: give [u, v] numbers`);
+  return v as P2;
+}
+
+/** A frame whose z is `dir` (x, y any square to it). */
+function frameAlong(origin: V3, dir: V3): Frame {
+  const z = unit(dir);
+  const x = unit(Math.abs(z[2]) < 0.9 ? cross([0, 0, 1], z) : cross(z, [0, 1, 0]));
+  return { origin, x, y: cross(z, x), z };
+}
+
+/** A sketch plane: "xy" (normal +Z), "xz" (normal −Y: seen from the front, u = X, v = Z), "yz" (normal +X: u = Y, v = Z), or { origin, normal, x }; `offset` along the normal. */
+function planeOf(p: unknown, offset = 0): Frame {
+  let f: Frame;
+  if (p === undefined || p === "xy") f = { origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+  else if (p === "xz") f = { origin: [0, 0, 0], x: [1, 0, 0], y: [0, 0, 1], z: [0, -1, 0] };
+  else if (p === "yz") f = { origin: [0, 0, 0], x: [0, 1, 0], y: [0, 0, 1], z: [1, 0, 0] };
+  else if (p && typeof p === "object") {
+    const o = p as Args, origin = vec(o.origin ?? [0, 0, 0], "plane.origin"), z = unit(vec(o.normal, "plane.normal"));
+    const x0 = o.x ? vec(o.x, "plane.x") : frameAlong(origin, z).x;
+    const x = unit(add(x0, mul(z, -dot(x0, z))));
+    f = { origin, x, y: cross(z, x), z };
+  } else throw new Error(`plane: "xy", "xz", "yz" or { origin, normal, x } (got ${JSON.stringify(p)})`);
+  return offset ? { ...f, origin: add(f.origin, mul(f.z, offset)) } : f;
+}
+const on = (f: Frame, q: P2): V3 => add(f.origin, add(mul(f.x, q[0]), mul(f.y, q[1])));
+
+/**
+ * Edges of an outline: a start point, then each item a point (a line to it), { arc: [via, to] } or
+ * { curve: [p1, p2, …, to] } (a smooth curve through them). Closed: back to the start with a line if it doesn't end there.
+ */
+function outlineEdges(f: Frame, items: unknown, closed: boolean): Edge[] {
+  if (!Array.isArray(items) || items.length < 2) throw new Error("outline: a start point and at least one more item");
+  let at = p2(items[0], "outline[0]");
+  const edges: Edge[] = [];
+  const same = (a: P2, b: P2) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-7;
+  items.slice(1).forEach((it, i) => {
+    const w = `outline[${i + 1}]`;
+    if (Array.isArray(it)) {
+      const to = p2(it, w);
+      if (!same(at, to)) edges.push(makeLine(on(f, at), on(f, to)));
+      at = to;
+    } else if (it && typeof it === "object" && "arc" in it) {
+      const a = (it as { arc: unknown }).arc;
+      if (!Array.isArray(a) || a.length !== 2) throw new Error(`${w}: arc is [via, to]`);
+      const via = p2(a[0], w), to = p2(a[1], w);
+      edges.push(makeThreePointArc(on(f, at), on(f, via), on(f, to)));
+      at = to;
+    } else if (it && typeof it === "object" && "curve" in it) {
+      const c = (it as { curve: unknown }).curve;
+      if (!Array.isArray(c) || c.length < 2) throw new Error(`${w}: curve is [p1, …, to] (2 points or more)`);
+      const pts = [at, ...c.map((q) => p2(q, w))];
+      edges.push(makeBSplineApproximation(pts.map((q) => on(f, q)), { tolerance: 1e-4, degMin: 3, degMax: 3 }));
+      at = pts[pts.length - 1];
+    } else throw new Error(`${w}: a point [u, v], { arc: [via, to] } or { curve: [p1, …, to] }`);
+  });
+  const start = p2(items[0], "outline[0]");
+  if (closed && !same(at, start)) edges.push(makeLine(on(f, at), on(f, start)));
+  return edges;
+}
+
+/** A flat face from an outline (and holes), facing the plane's normal. */
+function sketchFace(f: Frame, outline: unknown, holes: unknown): Face {
+  let face = makeFace(assembleWire(outlineEdges(f, outline, true)), Array.isArray(holes) ? holes.map((h) => assembleWire(outlineEdges(f, h, true))) : undefined);
+  if (dot(face.normalAt().toTuple() as V3, f.z) < 0) face = face.flipOrientation();
+  return face;
+}
+
+export class Agent {
+  constructor(private host: AgentHost) {}
+
+  private get doc() {
+    return this.host.doc;
+  }
+
+  private body(ref: unknown): Body {
+    if (typeof ref === "number") {
+      const b = this.doc.get(ref);
+      if (b) return b;
+    }
+    const name = String(ref ?? "").trim().toLowerCase();
+    const b = this.doc.bodies.find((x) => x.name.toLowerCase() === name);
+    if (!b) throw new Error(`no object named "${ref}" — there are: ${this.doc.bodies.map((x) => x.name).join(", ") || "none"}`);
+    return b;
+  }
+  private brep(ref: unknown): ShapeBody {
+    const b = this.body(ref);
+    if (!isBrep(b)) throw new Error(`"${b.name}" is a ${b.kind}, not a solid or face`);
+    return b;
+  }
+  private solid(ref: unknown): ShapeBody {
+    const b = this.brep(ref);
+    if (b.kind !== "solid") throw new Error(`"${b.name}" is a flat face — extrude it into a solid first`);
+    return b;
+  }
+  private path(ref: unknown): Wire {
+    const b = this.body(ref);
+    if (b.kind !== "path") throw new Error(`"${b.name}" is a ${b.kind}, not a path`);
+    return b.shape;
+  }
+
+  /** Faces (kind "face") or edges by a name / direction / "all" / ids. */
+  private pick(shape: Shape, sel: unknown, kind: "face" | "edge"): number[] {
+    if (Array.isArray(sel)) return sel.map((x) => num(x, `${kind} id`));
+    if (typeof sel === "number") return [sel];
+    const s = String(sel ?? "");
+    if (s === "all") {
+      const seams = seamEdgeIds(shape);
+      return kind === "face" ? shape.faces.map((x) => x.hashCode) : shape.edges.map((e) => e.hashCode).filter((id) => !seams.has(id));
+    }
+    const dir = /^([+-])([xyz])$/.exec(s);
+    if (dir) {
+      if (kind !== "face") throw new Error(`"${s}" picks a face, not edges — use an edge name (top_rim, bottom_rim, vertical, holes, sharp, all) or ids`);
+      const k = "xyz".indexOf(dir[2]), sg = dir[1] === "+" ? 1 : -1;
+      const flat = shape.faces.filter((x) => x.geomType === "PLANE" && sg * (x.normalAt().normalized().toTuple() as V3)[k] > 1 - 1e-6);
+      if (!flat.length) throw new Error(`no flat face faces ${s}`);
+      const best = Math.max(...flat.map((x) => sg * (x.center.toTuple() as V3)[k]));
+      return flat.filter((x) => sg * (x.center.toTuple() as V3)[k] > best - 1e-6).map((x) => x.hashCode);
+    }
+    const r = selectByName(shape, s);
+    if (r.kind !== kind) throw new Error(`"${s}" picks ${r.kind}s, not ${kind}s`);
+    if (!r.ids.length) throw new Error(`"${s}" picks nothing on this object`);
+    return r.ids;
+  }
+
+  private info(b: Body, detail = false): Args {
+    const out: Args = { name: b.name, kind: b.kind };
+    const bb = b.kind === "mesh" ? null : (b.shape as Shape | Wire).boundingBox.bounds;
+    if (bb) out.box = { min: bb[0].map(r3), max: bb[1].map(r3), size: [0, 1, 2].map((k) => r3(bb[1][k] - bb[0][k])) };
+    if (b.group) out.group = b.group;
+    if (isBrep(b)) {
+      const s = b.shape;
+      if (b.kind === "solid") {
+        try { out.volume = r3(solidVolume(s as Solid)); } catch { /* (no volume: left out) */ }
+      }
+      out.faces = s.faces.length;
+      out.edges = s.edges.length;
+      if (detail) {
+        out.faceList = s.faces.slice(0, 80).map((f) => {
+          const flat = f.geomType === "PLANE";
+          return { id: f.hashCode, type: f.geomType, center: (f.center.toTuple() as V3).map(r3), ...(flat ? { normal: (f.normalAt().normalized().toTuple() as V3).map(r3) } : {}), area: r3(measureArea(f)) };
+        });
+        const seams = seamEdgeIds(s);
+        out.edgeList = s.edges.filter((e) => !seams.has(e.hashCode)).slice(0, 120).map((e) => ({ id: e.hashCode, type: e.geomType, from: (e.startPoint.toTuple() as V3).map(r3), to: (e.endPoint.toTuple() as V3).map(r3), length: r3(e.length) }));
+        if (s.faces.length > 80 || s.edges.length > 120) out.note = "lists cut short (first 80 faces / 120 edges)";
+      }
+    }
+    return out;
+  }
+
+  /** Add new bodies (one undo step), selected; their info back. */
+  private added(made: { shape: Geom; name: string; kind: Body["kind"]; exact?: boolean }[], label: string, remove: number[] = []): Args {
+    // (a name the agent gave, kept as given if it's free — else numbered like the app's own)
+    const taken = new Set(this.doc.bodies.map((b) => b.name.toLowerCase()));
+    const bodies = made.map((m) => {
+      const b = this.doc.makeBody(m.shape, m.name, m.kind);
+      if (m.exact && !taken.has(m.name.toLowerCase())) return { ...b, name: m.name };
+      taken.add(b.name.toLowerCase());
+      return b;
+    });
+    this.doc.commit([...this.doc.bodies.filter((b) => !remove.includes(b.id)), ...bodies], `AI: ${label}`);
+    return { made: bodies.map((b) => this.info(b)) };
+  }
+  private changed(b: Body, shape: Geom, label: string): Args {
+    this.doc.replaceShapes(new Map([[b.id, shape]]), `AI: ${label}`);
+    return { changed: this.info(this.doc.get(b.id)!) };
+  }
+
+  scene(a: Args): Args {
+    if (a.detail !== undefined) return this.info(this.body(a.detail), true);
+    return { objects: this.doc.bodies.map((b) => this.info(b)), units: "mm, Z up, print bed at Z = 0" };
+  }
+
+  create(a: Args): Args {
+    const name = typeof a.name === "string" && a.name.trim() ? a.name.trim() : null;
+    const t = String(a.type);
+    const solid = (shape: Geom, base: string) => this.added([{ shape, name: name ?? base, kind: "solid", exact: !!name }], `create ${base}`);
+    const axis = a.axis ? vec(a.axis, "axis") : ([0, 0, 1] as V3);
+    switch (t) {
+      case "box": {
+        const s = vec(a.size, "size"), c = vec(a.center ?? [0, 0, 0], "center");
+        return solid(makeBox(frameAlong(c, [0, 0, 1]), c, s[0], s[1], s[2]), "Box");
+      }
+      case "cylinder": {
+        const c = vec(a.center ?? [0, 0, 0], "center");
+        return solid(makeCylinder(frameAlong(c, axis), c, num(a.radius, "radius"), num(a.height, "height")), "Cylinder");
+      }
+      case "cone": {
+        const c = vec(a.center ?? [0, 0, 0], "center");
+        return solid(makeCone(frameAlong(c, axis), c, num(a.radius, "radius"), num(a.topRadius, "topRadius", 0), num(a.height, "height")), "Cone");
+      }
+      case "sphere":
+        return solid(makeSphereAt(vec(a.center ?? [0, 0, 0], "center"), num(a.radius, "radius")), "Sphere");
+      case "sketch": {
+        const f = planeOf(a.plane, num(a.offset, "offset", 0));
+        const face = sketchFace(f, a.outline, a.holes);
+        if (a.extrude !== undefined) {
+          const d = num(a.extrude, "extrude");
+          const base = a.symmetric ? (face.clone().translate(mul(f.z, -d / 2)) as Face) : face;
+          return solid(extrudeFace(base, base.faces[0].hashCode, d), "Solid");
+        }
+        if (a.revolve) {
+          const r = a.revolve as Args, o = p2(r.origin ?? [0, 0], "revolve.origin"), d = p2(r.dir ?? [0, 1], "revolve.dir");
+          const dir = unit(add(mul(f.x, d[0]), mul(f.y, d[1])));
+          return solid(revolveFace(face, face.faces[0].hashCode, { origin: on(f, o), dir }, num(r.angle, "revolve.angle", 360)), "Revolve");
+        }
+        return this.added([{ shape: face, name: name ?? "Face", kind: "face", exact: !!name }], "create face");
+      }
+      case "path": {
+        let edges: Edge[];
+        if (Array.isArray(a.points3d)) {
+          const pts = a.points3d.map((q, i) => vec(q, `points3d[${i}]`));
+          if (pts.length < 2) throw new Error("points3d: 2 points or more");
+          edges = a.smooth ? [makeBSplineApproximation(pts, { tolerance: 1e-4, degMin: 3, degMax: 3 })] : pts.slice(1).map((q, i) => makeLine(pts[i], q));
+        } else edges = outlineEdges(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, !!a.closed);
+        return this.added([{ shape: assembleWire(edges), name: name ?? "Path", kind: "path", exact: !!name }], "create path");
+      }
+      default:
+        throw new Error(`create: type is box, cylinder, cone, sphere, sketch or path (got "${t}")`);
+    }
+  }
+
+  edit(a: Args): Args {
+    const op = String(a.op);
+    const label = op;
+    switch (op) {
+      case "fillet":
+      case "chamfer": {
+        const b = this.solid(a.target), ids = new Set(this.pick(b.shape, a.edges ?? "all", "edge"));
+        const r = num(a.radius ?? a.distance, op === "fillet" ? "radius" : "distance");
+        return this.changed(b, op === "fillet" ? filletEdges(b.shape as Solid, ids, r) : chamferEdges(b.shape as Solid, ids, r), label);
+      }
+      case "pushpull": {
+        const b = this.brep(a.target), d = num(a.distance, "distance");
+        const ids = this.pick(b.shape, a.face, "face");
+        if (b.kind === "face") return this.changed(b, extrudeFace(b.shape, ids[0], d), label);
+        let s = b.shape as Solid;
+        for (const id of ids) s = pushPull(s, id, d);
+        return this.changed(b, s, label);
+      }
+      case "union":
+      case "subtract":
+      case "intersect": {
+        const b = this.solid(a.target);
+        const tools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.solid(x));
+        if (!tools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
+        const s = booleanOp(op, b.shape as Solid, tools.map((x) => x.shape as Solid));
+        const keep = !!a.keepTools;
+        this.doc.commit(this.doc.bodies.filter((x) => keep || !tools.some((t) => t.id === x.id)).map((x) => (x.id === b.id ? withShape(x, s) : x)), `AI: ${label}`);
+        return { changed: this.info(this.doc.get(b.id)!), removed: keep ? [] : tools.map((x) => x.name) };
+      }
+      case "move":
+      case "rotate":
+      case "scale":
+      case "mirror": {
+        const b = this.body(a.target);
+        if (b.kind === "mesh") throw new Error(`${op}: "${b.name}" is a mesh — not here yet`);
+        const g = b.shape as Shape | Wire;
+        const [lo, hi] = g.boundingBox.bounds, mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
+        const s: Geom = op === "move" ? translateShape(g, vec(a.by, "by"))
+          : op === "rotate" ? rotateShape(g, num(a.angle, "angle"), vec(a.center ?? mid, "center"), vec(a.axis ?? [0, 0, 1], "axis"))
+          : op === "scale" ? scaleShape(g, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center"))
+          : mirrorShape(g, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [1, 0, 0], "normal"));
+        if (op === "mirror" && a.copy !== false) return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} mirror`, kind: b.kind, exact: typeof a.name === "string" }], label);
+        return this.changed(b, s, label);
+      }
+      case "copy": {
+        const b = this.body(a.target);
+        if (b.kind === "mesh") throw new Error(`copy: "${b.name}" is a mesh — not here yet`);
+        const s = a.by ? translateShape(b.shape as Shape | Wire, vec(a.by, "by")) : b.shape;
+        return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
+      }
+      case "shell": {
+        const b = this.solid(a.target);
+        return this.changed(b, shellSolid(b.shape as Solid, new Set(a.open === undefined ? [] : this.pick(b.shape, a.open, "face")), num(a.thickness, "thickness")), label);
+      }
+      case "sweep": {
+        const p = this.brep(a.profile), path = this.path(a.path);
+        const id = this.pick(p.shape, a.face ?? (isFaceShape(p.shape) ? "all" : undefined), "face")[0];
+        return this.added([{ shape: sweepFace(p.shape, id, path, !!a.toPath, !!a.round), name: typeof a.name === "string" ? a.name : "Sweep", kind: "solid", exact: typeof a.name === "string" }], label);
+      }
+      case "loft": {
+        if (!Array.isArray(a.outlines) || a.outlines.length < 2) throw new Error("loft: outlines — 2 or more closed paths / flat faces, in order");
+        const outs = a.outlines.map((x) => {
+          const b = this.body(x);
+          if (b.kind === "path") return b.shape;
+          if (b.kind === "face") return b.shape as Face;
+          throw new Error(`loft: "${b.name}" is a ${b.kind} — give closed paths or flat faces`);
+        });
+        return this.added([{ shape: loftOutlines(outs, !!a.smooth), name: typeof a.name === "string" ? a.name : "Loft", kind: "solid", exact: typeof a.name === "string" }], label);
+      }
+      case "scrape": {
+        // As Scrape in the app: the blade slid along the route without turning; each solid it cuts right through split
+        // there, the largest piece kept (or only `targets`)
+        const blade = this.path(a.blade), route = this.path(a.route);
+        const targets = (a.targets === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" && !b.locked) : (Array.isArray(a.targets) ? a.targets : [a.targets]).map((x) => this.solid(x))) as ShapeBody[];
+        const cutBy = (sf: Shape) => {
+          const m = new Map<number, Geom>();
+          for (const b of targets) {
+            const pieces = scrapeSplit(b.shape as Solid, sf);
+            if (pieces.length > 1) m.set(b.id, pieces[0]);
+          }
+          return m;
+        };
+        let cut = cutBy(scrapeSurface(blade, route));
+        if (!cut.size && targets.length) {
+          const d = Math.max(5, 0.05 * Math.max(...targets.map((b) => { const [lo, hi] = b.shape.boundingBox.bounds; return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
+          cut = cutBy(scrapeSurface(extendStraight(blade, d), extendStraight(route, d)));
+        }
+        if (!cut.size) throw new Error("scrape: nothing was cut — the blade must slide right through a solid (it only touches or misses them)");
+        this.doc.replaceShapes(cut, "AI: scrape");
+        return { changed: [...cut.keys()].map((id) => this.info(this.doc.get(id)!)) };
+      }
+      case "thicken": {
+        // Faces: a face object's own, or a solid's faces picked by name / ids
+        const b = this.brep(a.target);
+        const faces = this.pick(b.shape, a.faces ?? (b.kind === "face" ? "all" : undefined), "face").map((id) => findFace(b.shape, id)!).filter(Boolean);
+        const sides = { out: 0, in: 1, both: 2 } as const;
+        const side = sides[(a.side as keyof typeof sides) ?? "out"] ?? 0;
+        return this.added(thickenFaces(faces, num(a.thickness, "thickness"), side).map((s) => ({ shape: s, name: typeof a.name === "string" ? a.name : "Thicken", kind: "solid" as const, exact: typeof a.name === "string" })), label);
+      }
+      case "color": {
+        const which = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.body(x));
+        const color = String(a.color ?? "");
+        if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('color: "#rrggbb"');
+        this.doc.commit(this.doc.bodies.map((b) => (which.includes(b) ? { ...b, look: { ...b.look, color: color.toLowerCase() } } : b)), "AI: color");
+        return { colored: which.map((b) => b.name) };
+      }
+      case "delete": {
+        const gone = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.body(x));
+        this.doc.commit(this.doc.bodies.filter((b) => !gone.includes(b)), "AI: delete");
+        return { removed: gone.map((b) => b.name) };
+      }
+      case "rename": {
+        const b = this.body(a.target), to = String(a.name ?? "").trim();
+        if (!to) throw new Error("rename: name");
+        if (this.doc.bodies.some((x) => x !== b && x.name.toLowerCase() === to.toLowerCase())) throw new Error(`rename: "${to}" is taken`);
+        this.doc.commit(this.doc.bodies.map((x) => (x === b ? { ...x, name: to } : x)), "AI: rename");
+        return { renamed: to };
+      }
+      default:
+        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, delete rename or color (got "${op}")`);
+    }
+  }
+
+  /** The model from four sides (or `views`), each fitted: one PNG, 2×2, labelled (base64, no data: prefix). */
+  async view(a: Args): Promise<Args> {
+    const names = (Array.isArray(a.views) && a.views.length ? a.views : ["iso", "front", "right", "top"]) as ("iso" | "front" | "right" | "top")[];
+    const ids = a.focus === undefined ? undefined : (Array.isArray(a.focus) ? a.focus : [a.focus]).map((x) => this.body(x).id);
+    await new Promise((r) => requestAnimationFrame(r));
+    const shots = this.host.viewport.snapshots(names, ids);
+    const imgs = await Promise.all(shots.map((u) => new Promise<HTMLImageElement>((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = u; })));
+    const cell = Math.min(640, num(a.size, "size", 480));
+    const cols = imgs.length > 1 ? 2 : 1, rows = Math.ceil(imgs.length / cols);
+    const c = document.createElement("canvas");
+    c.width = cols * cell;
+    c.height = rows * cell;
+    const g = c.getContext("2d")!;
+    const LABELS: Record<string, string> = { iso: "Iso", front: "Front (looking +Y: X right, Z up)", right: "Right (looking −X: Y right, Z up)", top: "Top (looking down: X right, Y up)" };
+    imgs.forEach((im, i) => {
+      const x = (i % cols) * cell, y = Math.floor(i / cols) * cell;
+      g.fillStyle = "#33373d";
+      g.fillRect(x, y, cell, cell);
+      const k = Math.min(cell / im.width, cell / im.height), w = im.width * k, h = im.height * k;
+      g.drawImage(im, x + (cell - w) / 2, y + (cell - h) / 2, w, h);
+      g.strokeStyle = "#111";
+      g.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+      g.fillStyle = "#fff";
+      g.font = "14px sans-serif";
+      g.fillText(LABELS[names[i]] ?? names[i], x + 8, y + 20);
+    });
+    return { png: c.toDataURL("image/png").replace(/^data:image\/png;base64,/, "") };
+  }
+
+  async export(a: Args): Promise<Args> {
+    const file = String(a.file ?? "");
+    if (!file.startsWith("/")) throw new Error("export: file — a full path ending in .stl, .step or .3mf");
+    const ext = file.toLowerCase().split(".").pop();
+    const bodies = (a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => this.solid(x))) as ShapeBody[];
+    if (!bodies.length) throw new Error("export: no solids");
+    const q = { tolerance: 0.02, angle: 8 };
+    const data = ext === "stl" ? new Uint8Array(await exportStl(bodies.map((b) => b.shape as Solid), q))
+      : ext === "step" || ext === "stp" ? new Uint8Array(await exportStep(bodies.map((b) => ({ shape: b.shape, name: b.name }))))
+      : ext === "3mf" ? await write3mf(bodies.map((b) => ({ name: b.name, mesh: meshForExport(b.shape as Solid, q) })))
+      : null;
+    if (!data) throw new Error("export: .stl, .step or .3mf");
+    await (window as unknown as { yddd: { writeFile(p: string, d: Uint8Array): Promise<string> } }).yddd.writeFile(file, data);
+    return { file, bytes: data.length, objects: bodies.map((b) => b.name) };
+  }
+
+  async save(a: Args): Promise<Args> {
+    const file = String(a.file ?? this.doc.filePath ?? "");
+    if (!file.startsWith("/") || !file.endsWith(".yddd")) throw new Error("save: file — a full path ending in .yddd");
+    await this.host.saveTo(file);
+    return { saved: file };
+  }
+
+  async open(a: Args): Promise<Args> {
+    const file = String(a.file ?? "");
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("open: the open model has unsaved changes — save it first, or give discard: true");
+    await this.host.openFrom(file);
+    return { opened: file, objects: this.doc.bodies.length };
+  }
+
+  undo(): Args {
+    const label = this.doc.undo();
+    return { undone: label ?? "nothing to undo" };
+  }
+
+  /** One command (from main.ts): its result, or { error }. */
+  async call(req: { tool: string; args?: Args }): Promise<Args> {
+    await this.host.whenIdle();
+    const a = req.args ?? {};
+    try {
+      switch (req.tool) {
+        case "scene": return this.scene(a);
+        case "create": return this.create(a);
+        case "edit": return this.edit(a);
+        case "view": return await this.view(a);
+        case "export": return await this.export(a);
+        case "save": return await this.save(a);
+        case "open": return await this.open(a);
+        case "undo": return this.undo();
+        default: throw new Error(`unknown tool "${req.tool}"`);
+      }
+    } catch (e) {
+      return { error: errorMessage(e) };
+    }
+  }
+}

@@ -199,6 +199,7 @@ import {
   extendStraight,
 } from "./kernel";
 import { selectByName } from "./selectors";
+import { Agent } from "./agent";
 import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
 import { Viewport, sameItem, type Pick as VpPick, type SelItem, type SelMode, type TransformResult, type GizmoFrame, type SnapKind } from "./viewport";
 import { DrawTool, BoxTool, CylinderTool, SphereTool, ConeTool, PolygonTool, TextTool, PointMoveTool, GuideTool, DivideFaceTool, type EdgeSides, type GuideState, type TextSettings, type TextJob, type Tool, type ToolHost, type PropField } from "./tools";
@@ -9903,6 +9904,25 @@ export class App implements ToolHost {
     return { position: arr(c.position), target: arr(c.target), up: arr(c.up), fov: c.fov, ...(c.orthoDir ? { ortho: arr(c.orthoDir) } : {}) };
   }
 
+  /** Save to `path` as File → Save would (AI agents: agent.ts). */
+  async saveTo(path: string): Promise<void> {
+    await window.yddd.writeFile(path, this.modelText());
+    this.doc.filePath = path;
+    this.doc.dirty = false;
+    this.updateTitle();
+    this.dropRecovery();
+    void window.yddd.addRecent(path);
+  }
+
+  /** Open the model at `path` (AI agents: agent.ts — unsaved changes are its to check). */
+  async openFrom(path: string): Promise<void> {
+    const text = await window.yddd.readFile(path);
+    if (text === null) throw new Error(`no file at ${path}`);
+    if (!(await this.openModel(text, path))) throw new Error(`${path} wasn't opened`);
+    this.dropRecovery();
+    void window.yddd.addRecent(path);
+  }
+
   private async fileSave(saveAs: boolean): Promise<void> {
     const data = this.modelText();
     let path = this.doc.filePath;
@@ -10448,6 +10468,7 @@ async function boot(): Promise<void> {
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
+    (window as unknown as { ydddAgent: Agent }).ydddAgent = new Agent(app); // AI agents (MCP): main.ts's agent port calls it
     (window as unknown as { ydddKernel: object }).ydddKernel = { selectByName, scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));

@@ -3705,6 +3705,34 @@ export class Viewport {
     if (about) this.afterTurn(about, before, was);
   }
 
+  /**
+   * Pictures of the model from these views, each fitted (to `ids` if given) — for an AI agent to see its work (agent.ts):
+   * PNG data URLs of the canvas as drawn; the view put back after.
+   */
+  snapshots(names: ("top" | "front" | "right" | "iso")[], ids?: number[]): string[] {
+    const pos = this.camera.position.clone(), target = this.controls.target.clone(), fov = this.camera.fov, ortho = this.orthoDir?.clone() ?? null;
+    const out: string[] = [];
+    try {
+      for (const n of names) {
+        this.setView(n);
+        this.fit(ids);
+        this.updateClipPlanes();
+        this.render();
+        out.push(this.canvas.toDataURL("image/png"));
+      }
+    } finally {
+      this.camera.position.copy(pos);
+      this.controls.target.copy(target);
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+      this.orthoDir = ortho;
+      this.controls.update();
+      this.updateClipPlanes();
+      this.requestRender();
+    }
+    return out;
+  }
+
   /** Look from the opposite side (top ↔ bottom, front ↔ back, right ↔ left...); `about`: as setView's. */
   flipView(about: THREE.Vector3 | null = null): void {
     if (about) this.targetToDepthOf(about);

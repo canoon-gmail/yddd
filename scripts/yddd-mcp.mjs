@@ -1,0 +1,154 @@
+#!/usr/bin/env node
+/**
+ * YDDD MCP server (stdio): AI assistants build in the open YDDD window. YDDD must be running — it writes its agent
+ * port to ~/.config/yddd-agent.json (src/main/agentPort.ts); the commands are src/renderer/agent.ts's.
+ *   claude mcp add yddd -- node /path/to/yddd/scripts/yddd-mcp.mjs
+ * Also a command line (testing, scripts):
+ *   node scripts/yddd-mcp.mjs call <tool> '<json args>' [out.png]   (view: the picture saved to out.png)
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const AGENT_FILE = join(homedir(), ".config", "yddd-agent.json");
+
+async function call(tool, args) {
+  let port, token;
+  try {
+    ({ port, token } = JSON.parse(readFileSync(AGENT_FILE, "utf8")));
+  } catch {
+    return { error: "YDDD isn't running (no ~/.config/yddd-agent.json) — open YDDD first" };
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ tool, args }) });
+    return await res.json();
+  } catch (e) {
+    return { error: `YDDD didn't answer (${e.message}) — is it still open?` };
+  }
+}
+
+const P2 = { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 };
+const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
+const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
+const OUTLINE = {
+  type: "array",
+  description: "A start point [u, v], then items: a point [u, v] (a straight line to it), { arc: [via, to] } (an arc through via), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line.",
+};
+const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
+
+const TOOLS = [
+  {
+    name: "scene",
+    description: "List the objects in the open YDDD window (name, kind, bounding box, volume). With detail = an object's name: its faces and edges with ids, centres, normals.",
+    inputSchema: { type: "object", properties: { detail: { type: "string" } } },
+  },
+  {
+    name: "create",
+    description: "Make a new object (mm, Z up, print bed at Z = 0; one undo step). type: box (center = bottom centre, size [w, d, h]), cylinder / cone (center = base centre, radius, topRadius, height, axis), sphere (center, radius), sketch (a flat outline on a plane; with extrude: a solid — symmetric: centred on the plane; with revolve: { origin [u, v], dir [u, v], angle }: a solid turned about an axis in the plane; else a flat face), path (an open or closed line — outline on a plane, or points3d [[x,y,z]…] with smooth — for sweep / loft / scrape).",
+    inputSchema: {
+      type: "object",
+      required: ["type"],
+      properties: {
+        type: { enum: ["box", "cylinder", "cone", "sphere", "sketch", "path"] },
+        name: { type: "string" }, center: V3, size: V3, radius: { type: "number" }, topRadius: { type: "number" }, height: { type: "number" }, axis: V3,
+        plane: PLANE, offset: { type: "number", description: "move the plane along its normal" },
+        outline: OUTLINE, holes: { type: "array", items: OUTLINE }, extrude: { type: "number" }, symmetric: { type: "boolean" },
+        revolve: { type: "object", properties: { origin: P2, dir: P2, angle: { type: "number" } } },
+        closed: { type: "boolean" }, points3d: { type: "array", items: V3 }, smooth: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "edit",
+    description: [
+      "Change objects (one undo step each). op:",
+      "fillet / chamfer {target, edges, radius};",
+      "pushpull {target, face, distance} (a flat face object: extruded into a solid);",
+      "union / subtract / intersect {target, tools[], keepTools} (tools are used up unless keepTools);",
+      "move {target, by}; rotate {target, angle, axis, center}; scale {target, factor (number or [x,y,z]), center}; mirror {target, point, normal, copy=true, name};",
+      "copy {target, by, name}; shell {target, open (faces left open), thickness};",
+      "sweep {profile (face object), path, name}; loft {outlines[] (closed paths / face objects in order), smooth, name};",
+      "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
+      "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
+      "delete {target or [targets]}; rename {target, name}; color {target or [targets], color: \"#rrggbb\"}.",
+      SELECT,
+    ].join(" "),
+    inputSchema: {
+      type: "object",
+      required: ["op"],
+      properties: {
+        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "delete", "rename", "color"] },
+        target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
+        color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
+        by: V3, angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
+        profile: { type: "string" }, path: { type: "string" }, toPath: { type: "boolean" }, round: { type: "boolean" },
+        outlines: { type: "array", items: { type: "string" } }, smooth: { type: "boolean" },
+        blade: { type: "string" }, route: { type: "string" }, targets: {},
+      },
+    },
+  },
+  {
+    name: "view",
+    description: "See the model: one picture from 4 sides (iso, front, right, top), each zoomed to fit. Look after every few steps and compare with what you want. focus: object name(s) to zoom on.",
+    inputSchema: { type: "object", properties: { views: { type: "array", items: { enum: ["iso", "front", "right", "top"] } }, focus: {}, size: { type: "number" } } },
+  },
+  {
+    name: "export",
+    description: "Save solids to a file: full path ending in .stl, .step or .3mf; objects (default: every solid).",
+    inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, objects: {} } },
+  },
+  {
+    name: "save",
+    description: "Save the open model as a .yddd file (full path; default: where it was last saved).",
+    inputSchema: { type: "object", properties: { file: { type: "string" } } },
+  },
+  {
+    name: "open",
+    description: "Open a .yddd model (full path). Refused if the open model has unsaved changes, unless discard is true.",
+    inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, discard: { type: "boolean" } } },
+  },
+  { name: "undo", description: "Undo the last change (any, the user's too).", inputSchema: { type: "object", properties: {} } },
+];
+
+async function toolResult(name, args) {
+  const r = await call(name, args ?? {});
+  if (r.error) return { content: [{ type: "text", text: r.error }], isError: true };
+  if (r.png) return { content: [{ type: "image", data: r.png, mimeType: "image/png" }] };
+  return { content: [{ type: "text", text: JSON.stringify(r) }] };
+}
+
+if (process.argv[2] === "call") {
+  const [, , , tool, json, out] = process.argv;
+  const r = await call(tool, json ? JSON.parse(json) : {});
+  if (r.png) {
+    writeFileSync(out ?? "/tmp/yddd-view.png", Buffer.from(r.png, "base64"));
+    console.log(JSON.stringify({ saved: out ?? "/tmp/yddd-view.png" }));
+  } else console.log(JSON.stringify(r, null, 1));
+  process.exit(r.error ? 1 : 0);
+}
+
+// MCP over stdio: one JSON-RPC message per line
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const { id, method, params } = msg;
+  if (id === undefined) return; // notifications
+  try {
+    if (method === "initialize")
+      send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "yddd", version: "0.1.0" },
+        instructions: "Build 3D-printable models in the user's open YDDD window. Units mm, Z up, bed at Z = 0. Block out with boxes / sketches, round with fillet, carve curves with scrape (+ thicken for shells). Call view often to check your work." } });
+    else if (method === "tools/list") send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    else if (method === "tools/call") send({ jsonrpc: "2.0", id, result: await toolResult(params.name, params.arguments) });
+    else if (method === "ping") send({ jsonrpc: "2.0", id, result: {} });
+    else send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${method}` } });
+  } catch (e) {
+    send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(e?.message ?? e) } });
+  }
+});

@@ -4,6 +4,7 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { startAgentPort } from "./agentPort";
 import { registerKernelHost } from "./kernelHost";
 
 const RENDERER_DIR = path.join(__dirname, "..", "renderer");
@@ -569,6 +570,8 @@ app.whenReady().then(async () => {
   registerIpc();
   loadRecent();
   buildMenu();
+  // (AI agents: the MCP server's way in — not in test / bench runs)
+  if (!process.env.YDDD_TEST && !process.env.YDDD_BENCH) startAgentPort(() => win);
   await createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();
