@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, type Edge, type Face } from "replicad";
 import {
-  booleanOp, chamferEdges, errorMessage, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -267,8 +267,48 @@ export class Agent {
         } else edges = outlineEdges(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, !!a.closed);
         return this.added([{ shape: assembleWire(edges), name: name ?? "Path", kind: "path", exact: !!name }], "create path");
       }
+      case "text": {
+        // Letters standing on a plane (default: flat on the bed, reading along +X), extruded `depth` — one solid
+        const f = planeOf(a.plane, num(a.offset, "offset", 0)), at = a.at ? p2(a.at, "at") : ([0, 0] as P2);
+        const align = (["left", "center", "right"].includes(String(a.align)) ? a.align : "center") as "left" | "center" | "right";
+        const font = a.font === undefined ? "" : String(a.font);
+        const faces = makeTextFaces(f, on(f, at), String(a.text ?? ""), { height: num(a.height, "height", 10), align, lineSpacing: 1, letterSpacing: num(a.letterSpacing, "letterSpacing", 0), font });
+        if (!faces.length) throw new Error("text: nothing to write");
+        const d = num(a.depth, "depth", 2);
+        const letters = faces.map((x) => extrudeFace(x, x.faces[0].hashCode, d));
+        const one = letters.length > 1 ? booleanOp("union", letters[0], letters.slice(1)) : letters[0];
+        return solid(one, "Text");
+      }
+      case "gridfinity_bin": {
+        const at = vec(a.center ?? [0, 0, 0], "center");
+        const o = { width: num(a.width, "width", 2), depth: num(a.depth, "depth", 1), height: num(a.height, "height", 6), columns: num(a.columns, "columns", 1), rows: num(a.rows, "rows", 1), lip: a.lip !== false, magnets: !!a.magnets, wall: num(a.wall, "wall", 1.2) };
+        return solid(gridfinityBin(o, at), `Gridfinity bin ${o.width}×${o.depth}×${o.height}`);
+      }
+      case "gridfinity_baseplate": {
+        const at = vec(a.center ?? [0, 0, 0], "center");
+        const o = { width: num(a.width, "width", 3), depth: num(a.depth, "depth", 3), drawerWidth: num(a.drawerWidth, "drawerWidth", 0), drawerDepth: num(a.drawerDepth, "drawerDepth", 0), magnets: !!a.magnets };
+        return solid(gridfinityBaseplate(o, at), "Gridfinity baseplate");
+      }
+      case "bolt":
+      case "nut":
+      case "nut_trap": {
+        const size = METRIC_SIZES.find((m) => m.name.toLowerCase() === String(a.size ?? "M8").toLowerCase());
+        if (!size) throw new Error(`${t}: size is one of ${METRIC_SIZES.map((m) => m.name).join(", ")}`);
+        const o = { size, length: num(a.length, "length", 30), thread: num(a.thread, "thread", 20), clearance: num(a.clearance, "clearance", 0.3) };
+        const at = vec(a.center ?? [0, 0, 0], "center");
+        return solid(t === "bolt" ? boltSolid(o, at) : t === "nut" ? nutSolid(o, at) : nutTrap(o, at), `${size.name} ${t === "nut_trap" ? "nut trap" : t}`);
+      }
+      case "storage_box": {
+        // An open box: outside w × d, `height` tall, walls / floor, corners rounded `radius`; bottom at center's Z
+        const s = vec(a.size, "size"), c = vec(a.center ?? [0, 0, 0], "center");
+        // (boxFromFace: the floor under the face, the walls `height` above it)
+        // (and the walls outside it: the face is the inside)
+        const bottom = num(a.bottom, "bottom", 2), wall = num(a.wall, "wall", 2), at: V3 = [c[0], c[1], c[2] + bottom];
+        const face = makeRectFace({ origin: at, x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }, at, s[0] - 2 * wall, s[1] - 2 * wall);
+        return solid(boxFromFace(face, face.faces[0].hashCode, { wall, bottom, height: s[2] - bottom, radius: num(a.radius, "radius", 3) }), "Box");
+      }
       default:
-        throw new Error(`create: type is box, cylinder, cone, sphere, sketch or path (got "${t}")`);
+        throw new Error(`create: type is box, cylinder, cone, sphere, sketch, path, text, gridfinity_bin, gridfinity_baseplate, bolt, nut, nut_trap or storage_box (got "${t}")`);
     }
   }
 
@@ -371,6 +411,43 @@ export class Agent {
         const side = sides[(a.side as keyof typeof sides) ?? "out"] ?? 0;
         return this.added(thickenFaces(faces, num(a.thickness, "thickness"), side).map((s) => ({ shape: s, name: typeof a.name === "string" ? a.name : "Thicken", kind: "solid" as const, exact: typeof a.name === "string" })), label);
       }
+      case "array":
+      case "circular": {
+        // Copies: `count` in all (the original the first) — a row `step` apart, or round `axis` through `center`, `angle` in all (360: evenly round)
+        const b = this.body(a.target);
+        if (b.kind === "mesh") throw new Error(`${op}: "${b.name}" is a mesh — not here yet`);
+        const n = Math.round(num(a.count, "count"));
+        if (!(n >= 2 && n <= 200)) throw new Error(`${op}: count 2…200`);
+        const g = b.shape as Shape | Wire, made: { shape: Geom; name: string; kind: Body["kind"] }[] = [];
+        if (op === "array") {
+          const step = vec(a.step, "step");
+          for (let i = 1; i < n; i++) made.push({ shape: translateShape(g, mul(step, i)), name: b.name, kind: b.kind });
+        } else {
+          const total = num(a.angle, "angle", 360), each = Math.abs(Math.abs(total) - 360) < 1e-9 ? total / n : total / (n - 1);
+          const center = vec(a.center ?? [0, 0, 0], "center"), axis = vec(a.axis ?? [0, 0, 1], "axis");
+          for (let i = 1; i < n; i++) made.push({ shape: rotateShape(g, each * i, center, axis), name: b.name, kind: b.kind });
+        }
+        return this.added(made, label);
+      }
+      case "split": {
+        // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object
+        const b = this.solid(a.target), point = vec(a.point ?? [0, 0, 0], "point"), normal = vec(a.normal ?? [0, 0, 1], "normal");
+        const { above, below } = splitByPlane(b.shape as Solid, point, normal);
+        if (!above || !below) throw new Error("split: the plane doesn't cut through it");
+        const part = this.doc.makeBody(above, `${b.name} part`, "solid");
+        this.doc.commit([...this.doc.bodies.map((x) => (x.id === b.id ? withShape(x, below) : x)), part], "AI: split");
+        return { changed: this.info(this.doc.get(b.id)!), made: [this.info(part)] };
+      }
+      case "lid": {
+        // A lid for an open box (storage_box / gridfinity…): over = slips over the walls, else a lip inside
+        const b = this.solid(a.target), over = !!a.over;
+        const lid = boxLid(b.shape as Solid, { over, thickness: num(a.thickness, "thickness", 2), lipDepth: num(a.lipDepth, "lipDepth", over ? 5 : 3), lipWall: num(a.lipWall, "lipWall", 1.5), clearance: num(a.clearance, "clearance", 0.2) });
+        return this.added([{ shape: lid, name: typeof a.name === "string" ? a.name : `${b.name} lid`, kind: "solid", exact: typeof a.name === "string" }], label);
+      }
+      case "dividers": {
+        const b = this.solid(a.target);
+        return this.changed(b, boxDividers(b.shape as Solid, { columns: num(a.columns, "columns", 2), rows: num(a.rows, "rows", 1), wall: num(a.wall, "wall", 1.2), topGap: num(a.topGap, "topGap", 0) }), label);
+      }
       case "color": {
         const which = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.body(x));
         const color = String(a.color ?? "");
@@ -391,7 +468,7 @@ export class Agent {
         return { renamed: to };
       }
       default:
-        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, delete rename or color (got "${op}")`);
+        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, split, lid, dividers, delete, rename or color (got "${op}")`);
     }
   }
 
@@ -440,6 +517,38 @@ export class Agent {
     return { file, bytes: data.length, objects: bodies.map((b) => b.name) };
   }
 
+  /**
+   * Ready to print? Per solid: valid, one piece (else floating parts), on the bed (lowest Z = 0), fits the bed, and the
+   * area facing down steeper than 45° off the bed (needs support). `bed`: its size, mm (default 256).
+   */
+  check(a: Args): Args {
+    const bed = num(a.bed, "bed", 256);
+    const bodies = (a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => this.solid(x))) as ShapeBody[];
+    return {
+      objects: bodies.map((b) => {
+        const s = b.shape as Solid, [lo, hi] = s.boundingBox.bounds, issues: string[] = [];
+        // (separate pieces all on the bed are fine — letters of a text; one not reaching down to the rest's bed floats)
+        const pieces = solidPieces(s), floating = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05).length;
+        if (!isValidShape(s)) issues.push("not a valid solid");
+        if (floating) issues.push(`${floating} of its ${pieces.length} pieces float — not touching the bed`);
+        if (Math.abs(lo[2]) > 0.01) issues.push(lo[2] > 0 ? `floats ${r3(lo[2])} mm above the bed` : `goes ${r3(-lo[2])} mm below the bed`);
+        if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
+        // (downward-facing triangles steeper than 45°, not lying on the bed)
+        const t = tessellate(s).faces, v = t.vertices, ix = t.triangles;
+        let over = 0;
+        for (let i = 0; i < ix.length; i += 3) {
+          const p = [ix[i], ix[i + 1], ix[i + 2]].map((k) => [v[3 * k], v[3 * k + 1], v[3 * k + 2]] as V3);
+          const n = cross(add(p[1], mul(p[0], -1)), add(p[2], mul(p[0], -1))), len = Math.hypot(...n);
+          if (!(len > 0) || n[2] / len > -0.72) continue; // (45° itself prints: a little past it)
+          if (p.every((q) => q[2] < lo[2] + 0.05)) continue;
+          over += len / 2;
+        }
+        if (over > 1) issues.push(`${r3(over)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
+        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues };
+      }),
+    };
+  }
+
   async save(a: Args): Promise<Args> {
     const file = String(a.file ?? this.doc.filePath ?? "");
     if (!file.startsWith("/") || !file.endsWith(".yddd")) throw new Error("save: file — a full path ending in .yddd");
@@ -466,10 +575,13 @@ export class Agent {
     try {
       switch (req.tool) {
         case "scene": return this.scene(a);
-        case "create": return this.create(a);
+        case "create":
+          if (a.type === "text") await loadTextFont();
+          return this.create(a);
         case "edit": return this.edit(a);
         case "view": return await this.view(a);
         case "export": return await this.export(a);
+        case "check": return this.check(a);
         case "save": return await this.save(a);
         case "open": return await this.open(a);
         case "undo": return this.undo();
