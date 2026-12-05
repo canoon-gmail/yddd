@@ -5,7 +5,7 @@
  * facing that way), "all", or by id (as `scene` with `detail` lists them). Sketch points are 2D in a plane
  * ("xy" / "xz" / "yz", or { origin, normal, x }); Z is up, the print bed at Z = 0.
  */
-import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
+import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
   booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
@@ -85,7 +85,14 @@ const on = (f: Frame, q: P2): V3 => add(f.origin, add(mul(f.x, q[0]), mul(f.y, q
  * { curve: [p1, p2, …, to] } (a smooth curve through them). Closed: back to the start with a line if it doesn't end there.
  */
 function outlineEdges(f: Frame, items: unknown, closed: boolean): Edge[] {
-  if (!Array.isArray(items) || items.length < 2) throw new Error("outline: a start point and at least one more item");
+  // (a whole circle: { circle: [cx, cy, r] } — on its own, or as the outline's only item)
+  const circ = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "circle" in x ? (x as { circle: unknown }).circle : null);
+  const c = circ(items) ?? (Array.isArray(items) && items.length === 1 ? circ(items[0]) : null);
+  if (c) {
+    if (!Array.isArray(c) || c.length !== 3 || !c.every((v) => typeof v === "number" && isFinite(v)) || !(c[2] > 0)) throw new Error("outline: circle is [cx, cy, r], r > 0");
+    return [makeCircle(c[2], on(f, [c[0], c[1]]), f.z)];
+  }
+  if (!Array.isArray(items) || items.length < 2) throw new Error("outline: a start point and at least one more item — or { circle: [cx, cy, r] }");
   let at = p2(items[0], "outline[0]");
   const edges: Edge[] = [];
   const same = (a: P2, b: P2) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-7;
@@ -408,7 +415,32 @@ export class Agent {
       case "chamfer": {
         const b = this.solid(a.target), ids = new Set(this.pick(b.shape, a.edges ?? "all", "edge"));
         const r = num(a.radius ?? a.distance, op === "fillet" ? "radius" : "distance");
-        return this.changed(b, op === "fillet" ? filletEdges(b.shape as Solid, ids, r) : chamferEdges(b.shape as Solid, ids, r), label);
+        const round = (sh: Solid, set: Set<number>) => (op === "fillet" ? filletEdges(sh, set, r) : chamferEdges(sh, set, r));
+        try {
+          return this.changed(b, round(b.shape as Solid, ids), label);
+        } catch (e) {
+          if (ids.size < 2) throw e;
+        }
+        // All at once failed (OpenCascade often can't round every edge of a shape together): one edge at a time — each
+        // found again by its middle point, the edges' numbers change with every round — the ones that work kept, the
+        // others named by where they are
+        const mid = (sh: Shape, id: number) => { const ed = sh.edges.find((x) => x.hashCode === id)!; return ed.pointAt(0.5).toTuple() as V3; };
+        const marks = [...ids].map((id) => mid(b.shape, id));
+        let sh = b.shape as Solid;
+        const failed: V3[] = [];
+        for (const m of marks) {
+          const ed = sh.edges.reduce<{ id: number; d: number } | null>((best, x) => { const p = x.pointAt(0.5).toTuple() as V3, dd = Math.hypot(p[0] - m[0], p[1] - m[1], p[2] - m[2]); return !best || dd < best.d ? { id: x.hashCode, d: dd } : best; }, null);
+          if (!ed || ed.d > 1e-3) { failed.push(m); continue; }
+          try {
+            const next = round(sh, new Set([ed.id]));
+            if (isValidShape(next)) sh = next;
+            else failed.push(m);
+          } catch {
+            failed.push(m);
+          }
+        }
+        if (failed.length === marks.length) throw new Error(`${op}: OpenCascade couldn't round any of the ${marks.length} edges at ${r} mm — try a smaller ${op === "fillet" ? "radius" : "distance"}`);
+        return { ...this.changed(b, sh, label), done: marks.length - failed.length, failed: failed.map((p) => ({ middle: p.map(r3) })), note: `all at once failed; ${marks.length - failed.length} of ${marks.length} edges rounded one by one — the failed ones listed by their middle point (try them smaller, or leave them)` };
       }
       case "pushpull": {
         const b = this.brep(a.target), d = num(a.distance, "distance");
@@ -520,6 +552,46 @@ export class Agent {
         }
         return this.added(made, label);
       }
+      case "hole": {
+        // Holes drilled in: at points (one [x, y, z] or a list) on the surface, along `direction` (default: into the
+        // picked `face`, else straight down), through or `depth` deep; countersink { diameter, angle } (a flat head's
+        // cone), counterbore { diameter, depth } (a socket head's step) — plain cylinders and cones cut out, simple
+        // booleans OpenCascade does well
+        const b = this.solid(a.target), dia = num(a.diameter, "diameter");
+        if (!(dia > 0)) throw new Error("hole: diameter > 0");
+        let dir: V3 = [0, 0, -1], ats: V3[] = [];
+        if (a.face !== undefined) {
+          const f = findFace(b.shape, this.pick(b.shape, a.face, "face")[0])!;
+          if (f.geomType !== "PLANE") throw new Error("hole: the face must be flat (or give direction)");
+          dir = mul(unit(f.normalAt().toTuple() as V3), -1);
+          ats = [f.center.toTuple() as V3];
+        }
+        if (a.direction !== undefined) dir = unit(vec(a.direction, "direction"));
+        if (a.at !== undefined) ats = Array.isArray(a.at) && Array.isArray(a.at[0]) ? (a.at as unknown[]).map((p, i) => vec(p, `at[${i}]`)) : [vec(a.at, "at")];
+        if (!ats.length) throw new Error("hole: at — the point(s) on the surface (or a face: its middle)");
+        const [lo, hi] = b.shape.boundingBox.bounds, through = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 1;
+        const depth = a.depth === undefined ? through : num(a.depth, "depth"), lead = 0.5;
+        const tools: Solid[] = [];
+        for (const p of ats) {
+          // (started a little outside the surface: a cut face lying exactly on it is a poor boolean)
+          const st = add(p, mul(dir, -lead)), fr = frameAlong(st, dir);
+          tools.push(makeCylinder(fr, st, dia / 2, depth + lead));
+          if (a.countersink) {
+            const cs = a.countersink as Args, D = num(cs.diameter, "countersink.diameter"), half = (num(cs.angle, "countersink.angle", 90) * Math.PI) / 360;
+            if (!(D > dia)) throw new Error("hole: countersink diameter must be more than the hole's");
+            const r1 = D / 2 + lead * Math.tan(half);
+            tools.push(makeCone(fr, st, r1, dia / 2, (r1 - dia / 2) / Math.tan(half)));
+          }
+          if (a.counterbore) {
+            const cb = a.counterbore as Args, D = num(cb.diameter, "counterbore.diameter");
+            if (!(D > dia)) throw new Error("hole: counterbore diameter must be more than the hole's");
+            tools.push(makeCylinder(fr, st, D / 2, num(cb.depth, "counterbore.depth") + lead));
+          }
+        }
+        const s2 = booleanOp("subtract", b.shape as Solid, tools);
+        if (!s2.faces.length) throw new Error("hole: nothing would be left");
+        return { ...this.changed(b, s2, label), holes: ats.length };
+      }
       case "offset": {
         // The whole solid grown (> 0) / shrunk (< 0) square to its faces — a fit's clearance, glass standing clear of a body
         const b = this.solid(a.target);
@@ -607,7 +679,7 @@ export class Agent {
         return { renamed: to };
       }
       default:
-        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, offset, emboss, split, lid, dividers, delete, rename or color (got "${op}")`);
+        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, offset, hole, emboss, split, lid, dividers, delete, rename or color (got "${op}")`);
     }
   }
 

@@ -28,12 +28,47 @@ async function call(tool, args) {
   }
 }
 
+// What a new agent should know (initialize's instructions: always seen; the guide tool: the longer one, on request)
+const INSTRUCTIONS = "Build 3D-printable models in the user's open YDDD window. Units mm, Z up, print bed at Z = 0. Work in batches (one undo step; a failing step undoes the whole batch) and look with view after every few steps. Call the guide tool before a bigger job (topics: start, mechanical, freeform, from_picture, printing, troubles).";
+const GUIDE = {
+  start: `YDDD MCP — the basics
+- Objects are named; give names when you create (create … name). Faces / edges by name (top, bottom, sides, "+x"…"-z", "facing +y", top_rim, bottom_rim, vertical, holes, sharp, all) or by id (scene with detail).
+- Sketch outlines are 2D on a plane: "xy" (u = X, v = Y), "xz" (seen from the front: u = X, v = Z), "yz" (u = Y, v = Z), or { origin, normal, x }. Items: points (lines), { arc: [via, to] }, { curve: [p1, …, to] }, { circle: [cu, cv, r] }; holes: a list of outlines.
+- batch: send a whole build as steps; vars make it a recipe ("$w", "=$w/2", "Box \${w}"); saveAs keeps it; recipe runs it again with other values.
+- view returns one picture from 4 sides; focus to zoom; check before export.
+- Restarting YDDD: save, then quit (quit refuses unsaved work unless discard).`,
+  mechanical: `Parts from a dimensioned drawing (brackets, boxes, mounts)
+- Read the numbers; don't trace. Work out tangent points yourself (a line tangent to a circle, two arcs meeting) and write exact outlines.
+- One sketch per feature on its own plane, extruded (symmetric for a centred rib), then union. Holes: in the sketch (holes with { circle }) or afterwards with edit hole (through, depth, countersink, counterbore).
+- Check every size with section (axis, at, levels → the spans across) against the drawing.
+- Macros for common print parts: storage_box (+ lid, dividers), gridfinity_bin / baseplate, bolt / nut / nut_trap, text.
+- Fillet / chamfer at the end; if not every edge rounds together it goes one by one and lists the failures.`,
+  freeform: `Curved shapes (car bodies, toys, organic forms)
+- Prefer Scrape over booleans: start from a box, then edit scrape with a blade path slid along a straight route — the side profile along Y, the cross-section along X, the plan corners along Z. Each scrape keeps the largest piece. Smooth curves through evenly spaced points (uneven spacing wobbles).
+- OpenCascade booleans on bodies with many curved faces often fail or come back empty — avoid intersect / subtract of two complex solids. Simple prisms and cylinders cut from them are fine.
+- Panels on curved surfaces (windows, logos, grooves): edit emboss — project (straight along a view: its shape matches the picture) or wrap (round the surface at true lengths), raised or cut, join or apart.
+- Thin shells: thicken a face (faces "facing +y" picks curved ones). offset grows / shrinks a whole solid (a fit's clearance).`,
+  from_picture: `Modelling from a picture
+- view with reference lays a straight-on picture over the front / right / top view; give scale (mm per px) + anchor { px, at } once measured, or let it fit the model's length.
+- trace turns the thing's outline into a face or path: mode color for photos (told from the backdrop), mode dark + fill for line drawings (gaps shut, filled in); clean 3–12 px takes thin bits off (antennas, mirrors); tolerance 3–4 for a smoother Scrape blade; output top gives the upper edge as a blade (ends bottom: a front view down to the ground).
+- Measure, don't guess: trace … levels gives the picture's widths at heights; section … levels the model's — compare and fix the blade.
+- Several views of one drawing usually share a scale: measure one length in px and use the same mm per px for all.`,
+  printing: `Before export
+- check together: the parts as one print — floating parts (not joined to the rest or the bed), size against the bed, overhang past 45°.
+- Parts must touch or overlap to print as one; a part buried inside another is flagged too.
+- split cuts a model in halves on a plane (print each flat); export .stl / .3mf / .step.`,
+  troubles: `When something fails
+- "nothing is left" from a boolean: the tools covered it all, or they didn't overlap (or OpenCascade missed) — try scrape or split instead.
+- Scrape refused: the blade must slide right through the solid; a blade with tiny jogs can twist — trace with a bigger tolerance.
+- A sketch with holes must keep the holes inside the outline.
+- Undo takes back one step (a whole batch is one step).`,
+};
+
 const P2 = { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 };
 const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
 const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
 const OUTLINE = {
-  type: "array",
-  description: "A start point [u, v], then items: a point [u, v] (a straight line to it), { arc: [via, to] } (an arc through via), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line.",
+  description: "A start point [u, v], then items: a point [u, v] (a straight line to it), { arc: [via, to] } (an arc through via), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes).",
 };
 const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way), "facing +y" … (every face, curved too, turned within ~45° of that way — e.g. the outer face of a glass, to thicken); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
 
@@ -65,7 +100,7 @@ const TOOLS = [
     name: "edit",
     description: [
       "Change objects (one undo step each). op:",
-      "fillet / chamfer {target, edges, radius};",
+      "fillet / chamfer {target, edges, radius} (if they can't all be rounded together: one by one, the failed edges listed by their middle point);",
       "pushpull {target, face, distance} (a flat face object: extruded into a solid);",
       "union / subtract / intersect {target, tools[], keepTools} (tools are used up unless keepTools);",
       "move {target, by}; rotate {target, angle, axis, center}; scale {target, factor (number or [x,y,z]), center}; mirror {target, point, normal, copy=true, name};",
@@ -74,6 +109,7 @@ const TOOLS = [
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
       "array {target, count (all, the original first), step [x,y,z]}; circular {target, count, center, axis, angle=360};",
+      "hole {target, diameter, at: [x,y,z] or [[x,y,z], …] on the surface, face (drill into a flat face — its middle if no at), direction (default: into the face, else down −Z), depth (default through), countersink {diameter, angle 90}, counterbore {diameter, depth}};",
       "offset {target, distance} — the whole solid grown (+) or shrunk (−) square to its surface: a fit's clearance, or glass grown 0.5 so it stands clear of a body (no flicker);",
       "emboss {target, face (a flat face object: create sketch without extrude, or trace) or plane + outline, mode: project (straight along direction — default: as seen from the side the face faces; it looks exactly like the outline from there: windows off a side view; side: near | both) or wrap (round the surface at true lengths: a logo on a cup; at, faces, rotate), height (0.6 above the surface; project: its back as far into it, wrap: sink 0.2 — so it joins cleanly), cut (a recess instead), join (union into the target; else new objects: glass you can colour), name, keepFace} — a panel on a curved surface, even thickness;",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
@@ -85,10 +121,10 @@ const TOOLS = [
       type: "object",
       required: ["op"],
       properties: {
-        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
+        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "hole", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
-        by: V3, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: V3, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
+        by: V3, diameter: { type: "number" }, depth: { type: "number" }, countersink: { type: "object" }, counterbore: { type: "object" }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
         angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },
         profile: { type: "string" }, path: { type: "string" }, toPath: { type: "boolean" }, round: { type: "boolean" },
         outlines: { type: "array", items: { type: "string" } }, smooth: { type: "boolean" },
@@ -153,10 +189,20 @@ const TOOLS = [
     description: "Close YDDD (no save question). Refused while the model has unsaved changes — save first, or discard: true to throw them away.",
     inputSchema: { type: "object", properties: { discard: { type: "boolean" } } },
   },
+  {
+    name: "guide",
+    description: "How to model well with these tools — read before a bigger job. topic: start, mechanical, freeform, from_picture, printing, troubles (or all).",
+    inputSchema: { type: "object", properties: { topic: { enum: ["start", "mechanical", "freeform", "from_picture", "printing", "troubles", "all"] } } },
+  },
   { name: "undo", description: "Undo the last change (any, the user's too).", inputSchema: { type: "object", properties: {} } },
 ];
 
 async function toolResult(name, args) {
+  // (the guide is the server's own text: no YDDD needed)
+  if (name === "guide") {
+    const t = args?.topic ?? "start";
+    return { content: [{ type: "text", text: t === "all" ? Object.values(GUIDE).join("\n\n") : GUIDE[t] ?? `topics: ${Object.keys(GUIDE).join(", ")}, all` }] };
+  }
   const r = await call(name, args ?? {});
   if (r.error) return { content: [{ type: "text", text: r.error }], isError: true };
   if (r.png) {
@@ -168,6 +214,10 @@ async function toolResult(name, args) {
 
 if (process.argv[2] === "call") {
   const [, , , tool, json, out] = process.argv;
+  if (tool === "guide") {
+    console.log((await toolResult("guide", json ? JSON.parse(json) : {})).content[0].text);
+    process.exit(0);
+  }
   const r = await call(tool, json ? JSON.parse(json) : {});
   if (r.png) {
     writeFileSync(out ?? "/tmp/yddd-view.png", Buffer.from(r.png, "base64"));
@@ -192,7 +242,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   try {
     if (method === "initialize")
       send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "yddd", version: "0.1.0" },
-        instructions: "Build 3D-printable models in the user's open YDDD window. Units mm, Z up, bed at Z = 0. Block out with boxes / sketches, round with fillet, carve curves with scrape (+ thicken for shells). Call view often to check your work." } });
+        instructions: INSTRUCTIONS } });
     else if (method === "tools/list") send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
     else if (method === "tools/call") send({ jsonrpc: "2.0", id, result: await toolResult(params.name, params.arguments) });
     else if (method === "ping") send({ jsonrpc: "2.0", id, result: {} });
