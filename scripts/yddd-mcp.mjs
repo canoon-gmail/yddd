@@ -244,7 +244,7 @@ const TOOLS = [
   },
   {
     name: "check",
-    description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
+    description: "Ready to print? Per solid: valid, one piece (else the floating pieces, each with its size and centre — a sliver left between cuts: cut it out or join it), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
     inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" }, holes: { type: "boolean" } } },
   },
   {

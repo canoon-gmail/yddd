@@ -1156,9 +1156,17 @@ export class Agent {
       objects: bodies.map((b) => {
         const s = b.shape as Solid, [lo, hi] = s.boundingBox.bounds, issues: string[] = [];
         // (separate pieces all on the bed are fine — letters of a text; one not reaching down to the rest's bed floats)
-        const pieces = solidPieces(s), floating = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05).length;
+        // (each floating piece told by its size and centre — a sliver left between two cuts, found without sections)
+        const pieces = solidPieces(s), floats = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05);
+        const where = floats.map((x) => {
+          const [l, h] = x.boundingBox.bounds;
+          return { size: [0, 1, 2].map((k) => r3(h[k] - l[k])), center: [0, 1, 2].map((k) => r3((l[k] + h[k]) / 2)), volume: r3(solidVolume(x)) };
+        }).sort((p, q) => q.volume - p.volume);
         if (!isValidShape(s)) issues.push("not a valid solid");
-        if (floating) issues.push(`${floating} of its ${pieces.length} pieces float — not touching the bed`);
+        if (floats.length) {
+          const tell = where.slice(0, 4).map((w) => `${w.size.join(" × ")} at (${w.center.join(", ")})`).join("; ");
+          issues.push(`${floats.length} of its ${pieces.length} pieces float — not touching the bed: ${tell}${floats.length > 4 ? "; …" : ""}`);
+        }
         if (Math.abs(lo[2]) > 0.01) issues.push(lo[2] > 0 ? `floats ${r3(lo[2])} mm above the bed` : `goes ${r3(-lo[2])} mm below the bed`);
         if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
         // (downward-facing triangles steeper than 45°, not lying on the bed)
@@ -1181,7 +1189,7 @@ export class Agent {
           for (const h of list) count.set(`Ø${h.diameter} along ${h.axis}`, (count.get(`Ø${h.diameter} along ${h.axis}`) ?? 0) + 1);
           holes = { holes: list, summary: [...count].map(([k, n]) => `${n} × ${k}`).join(", ") || "no round holes" };
         }
-        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues, ...holes };
+        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues, ...holes };
       }),
     };
   }
