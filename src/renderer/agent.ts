@@ -8,7 +8,7 @@
 import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, type Edge, type Face } from "replicad";
 import {
   booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
-  makeSphereAt, meshForExport, mirrorShape, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
+  makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
@@ -159,6 +159,22 @@ export class Agent {
     if (s === "all") {
       const seams = seamEdgeIds(shape);
       return kind === "face" ? shape.faces.map((x) => x.hashCode) : shape.edges.map((e) => e.hashCode).filter((id) => !seams.has(id));
+    }
+    // "facing +y": every face, curved too, whose normal (at its middle) is within ~45° of that way — a scraped
+    // side, a glass's outer face
+    const facing = /^facing\s*([+-])([xyz])$/.exec(s);
+    if (facing) {
+      if (kind !== "face") throw new Error(`"${s}" picks faces, not edges`);
+      const k = "xyz".indexOf(facing[2]), sg = facing[1] === "+" ? 1 : -1;
+      const ids = shape.faces.filter((x) => {
+        try {
+          return sg * (x.geomType === "PLANE" ? (x.normalAt().normalized().toTuple() as V3) : normalAtUV(x, 0.5, 0.5))[k] > 0.7;
+        } catch {
+          return false;
+        }
+      }).map((x) => x.hashCode);
+      if (!ids.length) throw new Error(`no face faces ${facing[1]}${facing[2]}`);
+      return ids;
     }
     const dir = /^([+-])([xyz])$/.exec(s);
     if (dir) {
@@ -429,6 +445,11 @@ export class Agent {
         }
         return this.added(made, label);
       }
+      case "offset": {
+        // The whole solid grown (> 0) / shrunk (< 0) square to its faces — a fit's clearance, glass standing clear of a body
+        const b = this.solid(a.target);
+        return this.changed(b, offsetSolid(b.shape as Solid, num(a.distance, "distance")), label);
+      }
       case "split": {
         // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object
         const b = this.solid(a.target), point = vec(a.point ?? [0, 0, 0], "point"), normal = vec(a.normal ?? [0, 0, 1], "normal");
@@ -468,7 +489,7 @@ export class Agent {
         return { renamed: to };
       }
       default:
-        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, split, lid, dividers, delete, rename or color (got "${op}")`);
+        throw new Error(`edit: op is fillet, chamfer, pushpull, union, subtract, intersect, move, rotate, scale, mirror, copy, shell, sweep, loft, scrape, thicken, array, circular, offset, split, lid, dividers, delete, rename or color (got "${op}")`);
     }
   }
 

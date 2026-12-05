@@ -35,7 +35,7 @@ const OUTLINE = {
   type: "array",
   description: "A start point [u, v], then items: a point [u, v] (a straight line to it), { arc: [via, to] } (an arc through via), or { curve: [p1, …, to] } (a smooth curve through the points). Closed outlines close themselves with a line.",
 };
-const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
+const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way), "facing +y" … (every face, curved too, turned within ~45° of that way — e.g. the outer face of a glass, to thicken); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
 
 const TOOLS = [
   {
@@ -74,6 +74,7 @@ const TOOLS = [
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",
       "array {target, count (all, the original first), step [x,y,z]}; circular {target, count, center, axis, angle=360};",
+      "offset {target, distance} — the whole solid grown (+) or shrunk (−) square to its surface: a fit's clearance, or glass grown 0.5 so it stands clear of a body (no flicker);",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
       "lid {target (an open box), over (slips over) or a lip inside, thickness, lipDepth, lipWall, clearance 0.2}; dividers {target (an open box), columns, rows, wall, topGap};",
       "delete {target or [targets]}; rename {target, name}; color {target or [targets], color: \"#rrggbb\"}.",
@@ -83,7 +84,7 @@ const TOOLS = [
       type: "object",
       required: ["op"],
       properties: {
-        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "split", "lid", "dividers", "delete", "rename", "color"] },
+        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "split", "lid", "dividers", "delete", "rename", "color"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
         by: V3, angle: { type: "number" }, axis: V3, center: V3, factor: {}, point: V3, normal: V3, copy: { type: "boolean" }, name: { type: "string" },

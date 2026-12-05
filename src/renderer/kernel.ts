@@ -4738,6 +4738,42 @@ export function hullSpheres(a: { center: V3; r: number }, b: { center: V3; r: nu
 }
 
 /**
+ * Offset a whole solid: every face moved square to itself by `distance` — out (> 0: grown, corners rounded) or in (< 0:
+ * shrunk) — e.g. a part grown a fit's clearance, or a window's glass grown 0.5 mm so it stands clear of the body. The
+ * joined offset first (corners filled), else the simple one (each face apart, sewn).
+ */
+export function offsetSolid(shape: Solid, distance: number): Solid {
+  if (!(Math.abs(distance) > 1e-6)) throw new Error("Offset: the distance must not be 0");
+  const attempt = (join: boolean): Solid | null => {
+    const off = new oc.BRepOffsetAPI_MakeOffsetShape();
+    try {
+      if (join) off.PerformByJoin(shape.wrapped, distance, 1e-4, oc.BRepOffset_Mode.BRepOffset_Skin, false, false, oc.GeomAbs_JoinType.GeomAbs_Arc, false, new oc.Message_ProgressRange());
+      else off.PerformBySimple(shape.wrapped, distance);
+      if (!off.IsDone()) return null;
+      let solids = [...iterTopo(off.Shape(), "solid")];
+      // (the offset of a solid can come back as its shell: made a solid)
+      if (!solids.length) {
+        const shells = [...iterTopo(off.Shape(), "shell")];
+        if (shells.length !== 1) return null;
+        solids = [new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(shells[0] as never)).Solid()];
+      }
+      if (solids.length !== 1) return null;
+      let r = cast(solids[0]) as Solid;
+      if (solidVolume(r) < 0) r = cast(oc.TopoDS.Solid((r.wrapped as unknown as { Reversed(): unknown }).Reversed() as never)) as Solid;
+      const v = solidVolume(r), v0 = solidVolume(shape);
+      return isValidShape(r) && (distance > 0 ? v > v0 : v < v0 && v > 1e-9) ? r : null;
+    } catch {
+      return null;
+    } finally {
+      off.delete();
+    }
+  };
+  const r = attempt(true) ?? attempt(false);
+  if (!r) throw new Error(`Offset: OpenCascade couldn't offset this solid by ${distance} mm — try a smaller distance${distance < 0 ? " (shrinking past a thin part or a tight curve fails)" : ""}`);
+  return r;
+}
+
+/**
  * Thicken: a face (any surface — a curved one off a loft: an armour plate) made a solid `thickness` thick, square to the
  * surface everywhere: out (the way the face points), in, or half each side (`side` 0 / 1 / 2). OpenCascade's simple
  * thicken (as Curve face's): it fails where the surface curves tighter than the thickness on the inside of the bend.
