@@ -571,6 +571,8 @@ export class Agent {
     c.width = cols * cell;
     c.height = rows * cell;
     const g = c.getContext("2d")!;
+    g.fillStyle = "#33373d";
+    g.fillRect(0, 0, c.width, c.height);
     const LABELS: Record<string, string> = { iso: "Iso", front: "Front (looking +Y: X right, Z up)", right: "Right (looking −X: Y right, Z up)", top: "Top (looking down: X right, Y up)" };
     imgs.forEach((im, i) => {
       const x = (i % cols) * cell, y = Math.floor(i / cols) * cell;

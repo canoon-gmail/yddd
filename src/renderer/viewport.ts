@@ -520,7 +520,22 @@ export class Viewport {
 
   private updateClipPlanes(): void {
     const d = this.camera.position.distanceTo(this.controls.target);
-    this.camera.near = Math.max(0.01, d / 2000);
+    let near = d / 2000;
+    // A Top / Front / Right view's camera is ~17× further back (nearly orthographic): d / 2000 left the depth buffer
+    // ~0.6 mm coarse at a 120 mm model — faces 0.5 mm apart (glass on a car body) flickered through each other. The
+    // near plane moved up towards the bodies instead (their boxes as last measured: cheap), with room to spare for a
+    // preview pulled out towards the eye (still ~1000× finer than before).
+    if (this.orthoDir && this.views.size) {
+      const box = new THREE.Box3();
+      for (const v of this.views.values()) if (v.group.visible) box.expandByObject(v.mesh, false);
+      if (this.ghostRoot.children.length) box.expandByObject(this.ghostRoot, false); // (an op's preview too)
+      if (!box.isEmpty()) {
+        const s = box.getBoundingSphere(new THREE.Sphere()), dir = this.camera.getWorldDirection(new THREE.Vector3());
+        const front = s.center.clone().sub(this.camera.position).dot(dir) - s.radius * 2 - 50;
+        if (front > near) near = front;
+      }
+    }
+    this.camera.near = Math.max(0.01, near);
     this.camera.far = Math.max(10000, d * 200);
     this.camera.updateProjectionMatrix();
   }
@@ -536,6 +551,8 @@ export class Viewport {
 
   private render(): void {
     this.flushBatches();
+    // (a Top / Front / Right view's near plane follows the bodies: one added, moved or pulled up while it's shown)
+    if (this.orthoDir) this.updateClipPlanes();
     this.sizeLabelArrows();
     this.sizeGuideDashes();
     // (dimensions behind a solid hidden before drawing, not a frame later: they flickered)
