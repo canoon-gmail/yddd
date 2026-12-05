@@ -1324,6 +1324,14 @@ export function sketchFaces(outer: SketchLoop, holes: SketchLoop[], normal: V3):
   return faces.map((x) => (dot3(x.normalAt().toTuple() as V3, normal) < 0 ? x.flipOrientation() : x));
 }
 
+/** A flat face with flat faces inside it cut out as holes (as sketchFaces does), facing `normal` — an AI agent's outline. */
+export function faceWithHoles(face: Face, holes: Face[], normal: V3): Face[] {
+  if (!holes.length) return [face];
+  const faces = boolean("cut", face as unknown as Shape3D, holes as unknown as Shape3D[]).faces;
+  if (!faces.length || faces.some((x) => !isValidShape(x))) throw new Error("Sketch: could not cut the holes out");
+  return faces.map((x) => (dot3(x.normalAt().toTuple() as V3, normal) < 0 ? x.flipOrientation() : x));
+}
+
 /** Flat faces on one plane joined into one (where they touch or overlap), facing `normal`. */
 export function joinFlatFaces(faces: Face[], normal: V3): Face[] {
   if (faces.length < 2) return faces;

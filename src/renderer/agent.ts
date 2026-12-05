@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -116,9 +116,15 @@ function outlineEdges(f: Frame, items: unknown, closed: boolean): Edge[] {
 
 /** A flat face from an outline (and holes), facing the plane's normal. */
 function sketchFace(f: Frame, outline: unknown, holes: unknown): Face {
-  let face = makeFace(assembleWire(outlineEdges(f, outline, true)), Array.isArray(holes) ? holes.map((h) => assembleWire(outlineEdges(f, h, true))) : undefined);
-  if (dot(face.normalAt().toTuple() as V3, f.z) < 0) face = face.flipOrientation();
-  return face;
+  const flat = (items: unknown) => {
+    const face = makeFace(assembleWire(outlineEdges(f, items, true)));
+    return dot(face.normalAt().toTuple() as V3, f.z) < 0 ? face.flipOrientation() : face;
+  };
+  // (holes cut out of the face, as the app's Sketch does — wires added as holes kept the outline's turn and made a
+  // broken face: a bracket's base with its three holes extruded into an invalid solid)
+  const cut = faceWithHoles(flat(outline), Array.isArray(holes) ? holes.map(flat) : [], f.z);
+  if (cut.length !== 1) throw new Error("sketch: a hole cuts the outline in two — keep holes inside it");
+  return cut[0];
 }
 
 /**
@@ -167,13 +173,15 @@ function brief(r: Args): unknown {
  * [from, to] pairs along u (even-odd), and their overall [min, max] with the width.
  */
 function spansOf(pieces: [P2, P2][], levels: number[]): Args[] {
-  return levels.map((v) => {
-    const xs: number[] = [];
+  return levels.map((v0) => {
+    // (a hair off the level asked: on a hole's centre line it ran exactly through the ends of the pieces, which were
+    // then counted twice or not at all)
+    const v = v0 + 1e-7, xs: number[] = [];
     for (const [p, q] of pieces) if ((p[1] <= v) !== (q[1] <= v)) xs.push(p[0] + ((v - p[1]) / (q[1] - p[1])) * (q[0] - p[0]));
     xs.sort((x, y) => x - y);
     const spans: [number, number][] = [];
     for (let i = 0; i + 1 < xs.length; i += 2) spans.push([r3(xs[i]), r3(xs[i + 1])]);
-    return spans.length ? { at: v, from: spans[0][0], to: spans[spans.length - 1][1], width: r3(spans[spans.length - 1][1] - spans[0][0]), ...(spans.length > 1 ? { spans } : {}) } : { at: v, none: true };
+    return spans.length ? { at: v0, from: spans[0][0], to: spans[spans.length - 1][1], width: r3(spans[spans.length - 1][1] - spans[0][0]), ...(spans.length > 1 ? { spans } : {}) } : { at: v0, none: true };
   });
 }
 
