@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, deserialize, serializeShape, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -595,6 +595,22 @@ export class Agent {
       }
       case "path": {
         let edges: Edge[];
+        // (a helix from a drawing's table — exact curves, see helixFromRows — or one plain helix by diameter and pitch)
+        if (a.helix !== undefined) {
+          const hx = (a.helix ?? {}) as Args;
+          const rows: [number, number, number][] = Array.isArray(hx.rows)
+            ? hx.rows.map((r, i) => {
+                if (!Array.isArray(r) || r.length !== 3) throw new Error(`helix.rows[${i}]: [height, diameter, turns]`);
+                return [num(r[0], `helix.rows[${i}] height`), num(r[1], `helix.rows[${i}] diameter`), num(r[2], `helix.rows[${i}] turns`)];
+              })
+            : (() => {
+                const dia = num(hx.diameter, "helix.diameter (or rows)"), pitch = num(hx.pitch, "helix.pitch"), h = num(hx.height, "helix.height");
+                if (!(pitch !== 0)) throw new Error("helix.pitch: not 0 (negative: left-handed)");
+                return [[0, dia, 0], [h, dia, h / pitch]];
+              })();
+          const w = helixFromRows(vec(hx.center ?? [0, 0, 0], "helix.center"), vec(hx.axis ?? [0, 0, 1], "helix.axis"), rows, num(hx.start, "helix.start", 0));
+          return this.added([{ shape: w, name: name ?? "Helix", kind: "path", exact: !!name }], "create helix");
+        }
         if (Array.isArray(a.points3d)) {
           const pts = a.points3d.map((q, i) => vec(q, `points3d[${i}]`));
           if (pts.length < 2) throw new Error("points3d: 2 points or more");

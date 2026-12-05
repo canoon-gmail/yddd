@@ -979,6 +979,54 @@ export function makeBox(frame: Frame, center: V3, w: number, d: number, h: numbe
   return drawRoundedRectangle(w, d).sketchOnPlane(plane).extrude(Math.abs(h)) as Solid;
 }
 
+/**
+ * A helix from a table, as a drawing gives it (SolidWorks' "Helix and Spiral" table): rows [height, diameter, turns]
+ * along `axis` from `center`, each two rows one exact piece — the same diameter a helix on a cylinder, a changing one on
+ * a cone (a groove fading out where it widens) — joined into one path. Turns count from `startDeg` (degrees from the
+ * axis' x: +X for an upright axis, else square to it); negative turns: left-handed. A straight line in the surface's
+ * own (angle, height) parameters, as replicad's makeHelix — exact curves, not points fitted (a spline through points
+ * wobbled, and a Scrape along it left one groove open).
+ */
+export function helixFromRows(center: V3, axis: V3, rows: [number, number, number][], startDeg = 0): Wire {
+  const len = Math.hypot(...axis);
+  if (!(len > 1e-9)) throw new Error("helix: axis of no length");
+  const z: V3 = [axis[0] / len, axis[1] / len, axis[2] / len];
+  const ref: V3 = Math.abs(z[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
+  const d = ref[0] * z[0] + ref[1] * z[1] + ref[2] * z[2], xr: V3 = [ref[0] - d * z[0], ref[1] - d * z[1], ref[2] - d * z[2]];
+  const xl = Math.hypot(...xr), x: V3 = [xr[0] / xl, xr[1] / xl, xr[2] / xl];
+  if (rows.length < 2) throw new Error("helix: 2 rows or more — [height, diameter, turns] each");
+  const tmp: { delete(): void }[] = [];
+  const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
+  try {
+    const mw = keep(new oc.BRepBuilderAPI_MakeWire());
+    const a0 = (startDeg * Math.PI) / 180;
+    for (let i = 1; i < rows.length; i++) {
+      const [h0, d0, n0] = rows[i - 1], [h1, d1, n1] = rows[i];
+      const dh = h1 - h0, r0 = d0 / 2, r1 = d1 / 2;
+      if (!(dh > 1e-9)) throw new Error(`helix: rows ${i}–${i + 1}: the height must rise (${h0} → ${h1})`);
+      if (!(r0 > 0 && r1 > 0)) throw new Error(`helix: rows ${i}–${i + 1}: diameters > 0`);
+      if (Math.abs(n1 - n0) < 1e-9) throw new Error(`helix: rows ${i}–${i + 1}: the turns must change (a straight line up isn't a helix)`);
+      const o: V3 = [center[0] + z[0] * h0, center[1] + z[1] * h0, center[2] + z[2] * h0];
+      const ax3 = keep(new oc.gp_Ax3(keep(new oc.gp_Ax2(keep(new oc.gp_Pnt(...o)), keep(new oc.gp_Dir(...z)), keep(new oc.gp_Dir(...x))))));
+      // (a cylinder's v is the height; a cone's runs along its slant, the radius r0 + v sin(ang))
+      const ang = Math.abs(r1 - r0) < 1e-9 ? 0 : Math.atan((r1 - r0) / dh), v1 = ang ? dh / Math.cos(ang) : dh;
+      const surf = ang ? new oc.Geom_ConicalSurface(ax3, ang, r0) : new oc.Geom_CylindricalSurface(ax3, r0);
+      const seg = keep(new oc.GC_MakeSegment2d(keep(new oc.gp_Pnt2d(a0 + 2 * Math.PI * n0, 0)), keep(new oc.gp_Pnt2d(a0 + 2 * Math.PI * n1, v1))));
+      const mk = keep(new oc.BRepBuilderAPI_MakeEdge(seg.Value() as never, surf as never));
+      if (!mk.IsDone()) throw new Error(`helix: rows ${i}–${i + 1}: OpenCascade made no curve`);
+      const e = mk.Edge();
+      oc.BRepLib.BuildCurves3d(e as never);
+      mw.Add(e);
+    }
+    if (!mw.IsDone()) throw new Error("helix: its pieces didn't join");
+    const w = mw.Wire();
+    oc.BRepLib.BuildCurves3d(w as never);
+    return new Wire(w);
+  } finally {
+    for (const t of tmp) t.delete();
+  }
+}
+
 export function makeCylinder(frame: Frame, center: V3, r: number, h: number): Solid {
   // Built from one full circle (drawCircle uses two half-arcs, which would split the
   // side into two half-cylinder faces with extra edges).
