@@ -122,6 +122,47 @@ function sketchFace(f: Frame, outline: unknown, holes: unknown): Face {
 }
 
 /**
+ * A recipe's values filled in: "$w" → the variable w; "=…" → worked out ("=$w / 2 + 3": numbers, + − × ÷, brackets,
+ * variables); "${w}" inside other text → its value (names: "Wheel ${i}"). Arrays and objects all through.
+ */
+function fillIn(v: unknown, vars: Record<string, unknown>): unknown {
+  if (typeof v === "string") {
+    const whole = /^\$([A-Za-z_]\w*)$/.exec(v);
+    if (whole) {
+      if (!(whole[1] in vars)) throw new Error(`no variable "${whole[1]}"`);
+      return vars[whole[1]];
+    }
+    if (v.startsWith("=")) {
+      const expr = v.slice(1).replace(/\$([A-Za-z_]\w*)/g, (_, n: string) => {
+        const x = vars[n];
+        if (typeof x !== "number") throw new Error(`"${v}": $${n} isn't a number`);
+        return `(${x})`;
+      });
+      if (!/^[\d\s+\-*/().e]*$/.test(expr)) throw new Error(`"${v}": only numbers, + - * / ( ) and $variables`);
+      const x = Function(`"use strict"; return (${expr});`)() as number;
+      if (typeof x !== "number" || !isFinite(x)) throw new Error(`"${v}" isn't a number`);
+      return x;
+    }
+    return v.replace(/\$\{([A-Za-z_]\w*)\}/g, (_, n: string) => {
+      if (!(n in vars)) throw new Error(`no variable "${n}"`);
+      return String(vars[n]);
+    });
+  }
+  if (Array.isArray(v)) return v.map((x) => fillIn(x, vars));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillIn(x, vars)]));
+  return v;
+}
+
+/** What a step did, in a line or two (a batch's report: not every box and volume). */
+function brief(r: Args): unknown {
+  const names = (x: unknown) => (Array.isArray(x) ? x.map((b) => (b && typeof b === "object" ? (b as Args).name : b)) : x && typeof x === "object" ? [(x as Args).name] : undefined);
+  const out: Args = {};
+  for (const k of ["made", "changed", "removed", "colored", "renamed", "saved", "file"]) if (r[k] !== undefined) out[k] = k === "made" || k === "changed" ? names(r[k]) : r[k];
+  for (const k of ["spans", "sections", "issues", "ok", "up", "across"]) if (r[k] !== undefined) out[k] = r[k];
+  return Object.keys(out).length ? out : r;
+}
+
+/**
  * Where lines across at each level cross an outline given as straight pieces (any order): the spans inside, as
  * [from, to] pairs along u (even-odd), and their overall [min, max] with the width.
  */
@@ -886,27 +927,88 @@ export class Agent {
     return { undone: label ?? "nothing to undo" };
   }
 
+  /**
+   * Steps run in order as one undo step (an AI agent's whole build, or a recipe); a step that fails puts everything back
+   * as it was before the batch and says which step. `vars` fill in the steps' "$name" / "=expr" / "${name}" (fillIn).
+   * `saveAs`: once it ran, kept as a recipe file (steps as given, with their variables) to run again — `recipe`.
+   */
+  async batch(a: Args): Promise<Args> {
+    const steps = a.steps;
+    if (!Array.isArray(steps) || !steps.length) throw new Error("batch: steps — [{ tool, args }, …]");
+    const vars = (a.vars && typeof a.vars === "object" ? a.vars : {}) as Record<string, unknown>;
+    const ALLOWED = ["scene", "create", "edit", "check", "trace", "section", "export"];
+    const label = typeof a.label === "string" ? a.label : `batch of ${steps.length}`;
+    const mark = this.doc.historyMark(), results: unknown[] = [];
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i] as Args;
+      const tool = String(st?.tool ?? "");
+      let r: Args;
+      try {
+        if (!ALLOWED.includes(tool)) throw new Error(`"${tool}" can't be a step (${ALLOWED.join(", ")})`);
+        r = await this.run(tool, fillIn(st.args ?? {}, vars) as Args);
+      } catch (e) {
+        r = { error: errorMessage(e) };
+      }
+      if (r.error) {
+        this.doc.rollbackTo(mark);
+        return { error: `batch: step ${i + 1} (${tool}${(st?.args as Args)?.op ? " " + (st.args as Args).op : ""}${(st?.args as Args)?.type ? " " + (st.args as Args).type : ""}) failed: ${r.error} — nothing changed (all ${i} steps before it undone)`, done: results };
+      }
+      results.push(brief(r));
+    }
+    this.doc.squashSince(mark, `AI: ${label}`);
+    let saved: string | undefined;
+    if (typeof a.saveAs === "string") {
+      if (!a.saveAs.startsWith("/") || !a.saveAs.endsWith(".json")) throw new Error("batch: saveAs — a full path ending in .json (it ran; nothing saved)");
+      const recipe = { yddd: "recipe", label, vars, steps };
+      // (pictures as their files, not the data the agent port read them into)
+      const text = JSON.stringify(recipe, (k, v) => (k === "data" && typeof v === "string" && v.startsWith("data:") ? undefined : v), 1);
+      await (window as unknown as { yddd: { writeFile(p: string, d: string): Promise<string> } }).yddd.writeFile(a.saveAs, text);
+      saved = a.saveAs;
+    }
+    return { ok: true, steps: steps.length, label, results, ...(saved ? { recipe: saved } : {}) };
+  }
+
+  /** Run a recipe file (batch's saveAs; read by the agent port): its steps with its variables, any given here instead. */
+  async recipe(a: Args): Promise<Args> {
+    if (typeof a.data !== "string") throw new Error("recipe: file — a full path to a recipe .json");
+    let rc: Args;
+    try {
+      rc = JSON.parse(a.data) as Args;
+    } catch {
+      throw new Error("recipe: not a recipe file (not JSON)");
+    }
+    if (rc.yddd !== "recipe" || !Array.isArray(rc.steps)) throw new Error("recipe: not a recipe file");
+    const vars = { ...(rc.vars as object), ...((a.vars as object) ?? {}) };
+    return this.batch({ steps: rc.steps, vars, label: typeof rc.label === "string" ? rc.label : "recipe" });
+  }
+
+  /** One tool by name (a batch step, or call). */
+  private async run(tool: string, a: Args): Promise<Args> {
+    switch (tool) {
+      case "scene": return this.scene(a);
+      case "create":
+        if (a.type === "text") await loadTextFont();
+        return this.create(a);
+      case "edit": return this.edit(a);
+      case "view": return await this.view(a);
+      case "export": return await this.export(a);
+      case "check": return this.check(a);
+      case "trace": return await this.trace(a);
+      case "section": return this.section(a);
+      case "save": return await this.save(a);
+      case "open": return await this.open(a);
+      case "batch": return await this.batch(a);
+      case "recipe": return await this.recipe(a);
+      case "undo": return this.undo();
+      default: throw new Error(`unknown tool "${tool}"`);
+    }
+  }
+
   /** One command (from main.ts): its result, or { error }. */
   async call(req: { tool: string; args?: Args }): Promise<Args> {
     await this.host.whenIdle();
-    const a = req.args ?? {};
     try {
-      switch (req.tool) {
-        case "scene": return this.scene(a);
-        case "create":
-          if (a.type === "text") await loadTextFont();
-          return this.create(a);
-        case "edit": return this.edit(a);
-        case "view": return await this.view(a);
-        case "export": return await this.export(a);
-        case "check": return this.check(a);
-        case "trace": return await this.trace(a);
-        case "section": return this.section(a);
-        case "save": return await this.save(a);
-        case "open": return await this.open(a);
-        case "undo": return this.undo();
-        default: throw new Error(`unknown tool "${req.tool}"`);
-      }
+      return await this.run(req.tool, req.args ?? {});
     } catch (e) {
       return { error: errorMessage(e) };
     }

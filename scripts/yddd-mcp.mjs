@@ -122,6 +122,16 @@ const TOOLS = [
     inputSchema: { type: "object", required: ["axis", "at"], properties: { target: {}, axis: { enum: ["x", "y", "z"] }, at: { type: "number" }, levels: { type: "array", items: { type: "number" } } } },
   },
   {
+    name: "batch",
+    description: "Run many steps in one call as ONE undo step — a whole build. steps: [{tool, args}] with tool scene / create / edit / check / trace / section / export. If a step fails, everything is put back as before the batch and the failing step is named (fix it and send the batch again). vars: values the steps use — \"$w\" (the value), \"=$w/2+3\" (worked out), \"Wheel ${i}\" (in text). saveAs: a .json path to keep it as a recipe (steps with their variables) to run again with other values (recipe tool). Results: a line per step.",
+    inputSchema: { type: "object", required: ["steps"], properties: { steps: { type: "array", items: { type: "object", required: ["tool"], properties: { tool: { type: "string" }, args: { type: "object" } } } }, vars: { type: "object" }, label: { type: "string" }, saveAs: { type: "string" } } },
+  },
+  {
+    name: "recipe",
+    description: "Run a recipe file saved by batch (saveAs): its steps, as one undo step, with its variables — or other values given in vars (e.g. a wider box, another size).",
+    inputSchema: { type: "object", required: ["file"], properties: { file: { type: "string" }, vars: { type: "object" } } },
+  },
+  {
     name: "check",
     description: "Ready to print? Per solid: valid, one piece (else floating parts), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. Check before export.",
     inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" } } },

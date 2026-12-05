@@ -29,17 +29,45 @@ export function startAgentPort(window: () => BrowserWindow | null): void {
       if (!win || win.isDestroyed()) return reply(503, { error: "YDDD has no window open" });
       try {
         const body = JSON.parse(raw) as { tool: string; args?: Record<string, unknown> };
-        // (view's reference picture: read here — the page can't read files — and handed on as a data URL)
-        const ref = body.args?.reference as { file?: string; data?: string } | undefined;
-        if (ref?.file) {
-          const ext = path.extname(ref.file).toLowerCase().slice(1);
+        // (files the page can't read, read here: a recipe's text; every reference picture — view's, trace's, a batch
+        // step's — handed on as a data URL)
+        if (body.tool === "recipe" && body.args && typeof body.args.file === "string") {
+          try {
+            body.args.data = await readFile(body.args.file, "utf8");
+          } catch {
+            return reply(200, { error: `recipe: can't read ${body.args.file}` });
+          }
+        }
+        const refs: { file?: string; data?: string }[] = [];
+        const find = (o: unknown): void => {
+          if (Array.isArray(o)) return o.forEach(find);
+          if (!o || typeof o !== "object") return;
+          for (const [k, v] of Object.entries(o)) {
+            if (k === "reference" && v && typeof v === "object" && typeof (v as { file?: unknown }).file === "string") refs.push(v as { file: string });
+            else find(v);
+          }
+        };
+        find(body.args);
+        // (a recipe's own steps' pictures too: filled in, the recipe handed on with them)
+        let recipe: unknown = null;
+        if (typeof body.args?.data === "string" && body.tool === "recipe") {
+          try {
+            recipe = JSON.parse(body.args.data);
+            find(recipe);
+          } catch {
+            /* (not JSON: the page says so) */
+          }
+        }
+        for (const ref of refs) {
+          const ext = path.extname(ref.file!).toLowerCase().slice(1);
           const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png";
           try {
-            ref.data = `data:${mime};base64,${(await readFile(ref.file)).toString("base64")}`;
+            ref.data = `data:${mime};base64,${(await readFile(ref.file!)).toString("base64")}`;
           } catch {
             return reply(200, { error: `reference: can't read ${ref.file}` });
           }
         }
+        if (recipe && body.args) body.args.data = JSON.stringify(recipe);
         const js = `window.ydddAgent ? window.ydddAgent.call(${JSON.stringify({ tool: body.tool, args: body.args ?? {} })}) : { error: "YDDD is still starting — try again in a moment" }`;
         reply(200, await win.webContents.executeJavaScript(js, true));
       } catch (e) {

@@ -303,7 +303,7 @@ export class Doc {
     next = this.followed(next, label);
     dims = this.relinked(dims, next);
     this.undoStack.push(this.entry(label));
-    if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift();
+    if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift(), this.shifted++;
     this.redoStack = [];
     this.snapshot = next;
     this.guideList = guides;
@@ -348,6 +348,36 @@ export class Doc {
   }
 
   /** The current state as a history entry. */
+  /** Undo steps dropped off the bottom so far (MAX_HISTORY): keeps a historyMark pointing at the same step. */
+  private shifted = 0;
+
+  /** A place in the history, for squashSince / rollbackTo (an AI agent's batch: agent.ts). */
+  historyMark(): number {
+    return this.undoStack.length + this.shifted;
+  }
+
+  /** The steps since `mark` made one undo step named `label`. */
+  squashSince(mark: number, label: string): void {
+    const i = mark - this.shifted;
+    if (i < 0 || this.undoStack.length <= i) return;
+    const first = this.undoStack[i];
+    this.undoStack.length = i;
+    this.undoStack.push({ ...first, label });
+  }
+
+  /** Back to how it was at `mark`, the steps since dropped (a batch that failed part-way). */
+  rollbackTo(mark: number): void {
+    const i = Math.max(0, mark - this.shifted);
+    if (this.undoStack.length <= i) return;
+    const first = this.undoStack[i];
+    this.undoStack.length = i;
+    this.redoStack = [];
+    this.restoreEntry(first);
+    this.dirty = true;
+    this.version++;
+    this.emit();
+  }
+
   private entry(label: string): HistoryEntry {
     return { bodies: this.snapshot, guides: this.guideList, dims: this.dimList, arrays: this.arrayList, looks: this.lookMap, label };
   }
