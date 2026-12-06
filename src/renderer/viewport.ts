@@ -15,6 +15,7 @@ import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import type { Body, Dimension, Look } from "./document";
 import { deg, num } from "./format";
 import { ICONS } from "./icons";
+import { faceTessellation, meshHasFaces, type MeshTessellation } from "./meshops";
 import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
 
@@ -78,6 +79,8 @@ interface BodyView {
   projStamp: number;
   /** [firstVertex, endVertex) per face group, used to recolour faces inside a batch. */
   faceV: number[];
+  /** A mesh body's: which of its triangles each drawn one is (see MeshTessellation; none: the same order). */
+  soupOrder?: Uint32Array;
   vertexCount: number;
   chunk: Chunk | null;
   /** Where this body currently lives inside its chunk's merged mesh (null = not batched). */
@@ -207,6 +210,8 @@ export class Viewport {
   private batchRoot = new THREE.Group();
   private chunks: Chunk[] = [];
   private xfSet = new Set<number>();
+  /** Bodies drawn on their own, not batched (one being sanded: its triangles blanked as the brush takes them). */
+  private solo = new Set<number>();
   private hl = { sel: [] as SelItem[], hover: null as SelItem | null, painted: new Set<number>() };
   /** setHighlight's last hover, as given (redrawn by setHidden). */
   private hlHoverArg: SelItem | null = null;
@@ -927,7 +932,7 @@ export class Viewport {
     group.visible = !this.hidden.has(body.id);
     return {
       body, group, mesh, edges: lines, faceIds, faceStarts, faceIndex, faceAreas, edgeIds, edgeStarts, edgeCounts, edgeIndex, coils, edgePos, drawPos, softPos,
-      proj: null, projStamp: -1, faceV, vertexCount: P.length / 3, chunk: null, slot: null,
+      proj: null, projStamp: -1, faceV, vertexCount: P.length / 3, chunk: null, slot: null, soupOrder: (faces as { soupOrder?: Uint32Array }).soupOrder,
     };
   }
 
@@ -1134,7 +1139,7 @@ export class Viewport {
       const mats = this.viewMats(v.body);
       v.mesh.material = this.xfSet.has(v.body.id) ? mats.map((m) => this.seeThrough(m)) : mats;
     }
-    if (this.xfSet.has(v.body.id) || this.isPicture(v)) this.bodyRoot.add(v.group);
+    if (this.xfSet.has(v.body.id) || this.solo.has(v.body.id) || this.isPicture(v)) this.bodyRoot.add(v.group);
     else v.group.removeFromParent();
   }
 
@@ -1171,7 +1176,7 @@ export class Viewport {
       const v = this.views.get(id);
       if (!v) continue;
       v.slot = null;
-      if (v.group.visible && !this.xfSet.has(id) && !this.isPicture(v)) members.push(v);
+      if (v.group.visible && !this.xfSet.has(id) && !this.solo.has(id) && !this.isPicture(v)) members.push(v);
     }
     const tmp = new THREE.Color();
     // One merged mesh per kind and opacity (see-through bodies share a material of their own).
@@ -1678,7 +1683,7 @@ export class Viewport {
    *  middle of a face narrow on screen (another edge across from the cursor, about as near), the face. */
   drillPick(cx: number, cy: number, body: number): Pick | null {
     const hit = this.raycastFaces(cx, cy, body, this.locked);
-    if (hit?.view.body.kind === "mesh") return null; // (a mesh: always whole)
+    if (hit?.view.body.kind === "mesh" && !meshHasFaces(hit.view.body.shape)) return null; // (a mesh with no faces: always whole)
     const ok = (b: number, id: number) => b === body && !this.isCoil(b, id);
     const e = this.pickEdge(cx, cy, hit ? hit.distance : null, undefined, ok);
     const across = e && hit
@@ -1706,8 +1711,8 @@ export class Viewport {
     const path = paths?.size ? this.pickEdge(cx, cy, hit ? hit.distance : null, undefined, undefined, paths) : null;
     if (path) return { kind: "body", body: path.view.body.id, id: 0, point: path.point };
     if (!hit) return null;
-    // A mesh has no faces to pick: it is always picked whole.
-    if (mode === "body" || hit.view.body.kind === "mesh") return { kind: "body", body: hit.view.body.id, id: 0, point: hit.point };
+    // A mesh with no faces (too big to work them out) is always picked whole.
+    if (mode === "body" || (hit.view.body.kind === "mesh" && !meshHasFaces(hit.view.body.shape))) return { kind: "body", body: hit.view.body.id, id: 0, point: hit.point };
     return { kind: "face", body: hit.view.body.id, id: hit.faceId, point: hit.point };
   }
 
@@ -2935,7 +2940,7 @@ export class Viewport {
    * Preview operation results in place of the given bodies. Keys that are not
    * existing body ids (e.g. negative numbers) add a preview without hiding anything.
    */
-  showGhost(shapes: Map<number, Shape>, hide: readonly number[] = [], hideSelection = false): void {
+  showGhost(shapes: Map<number, Shape | TriMesh>, hide: readonly number[] = [], hideSelection = false): void {
     this.clearGhost();
     this.selEdges.visible = !hideSelection;
     for (const id of hide) {
@@ -2947,7 +2952,7 @@ export class Viewport {
     let k = -1;
     for (const [id, shape] of shapes) {
       // (a path's shape too: drawn as a path, lines only)
-      const view = this.buildView((isWire(shape) ? { id: k--, name: "", kind: "path", shape } : { id: k--, name: "", kind: kindOf(shape), shape }) as Body, true);
+      const view = this.buildView((isWire(shape) ? { id: k--, name: "", kind: "path", shape } : isMesh(shape) ? { id: k--, name: "", kind: "mesh", shape } : { id: k--, name: "", kind: kindOf(shape), shape }) as Body, true);
       this.ghostRoot.add(view.group);
       const orig = this.views.get(id);
       if (orig) {
@@ -3437,6 +3442,132 @@ export class Viewport {
     v.group.visible = false;
     this.markDirty(id);
   }
+
+  // ------------------------------------------------------------ Sand brush
+
+  /** The mesh under the cursor (meshes alone — what else is in front doesn't count): its point and outward direction. */
+  meshUnder(cx: number, cy: number): { body: number; point: V3; normal: V3 } | null {
+    this.setRay(cx, cy);
+    const objs: THREE.Object3D[] = [], bodyOf = new Map<THREE.Object3D, number>();
+    for (const v of this.views.values()) {
+      if (v.body.kind !== "mesh" || this.hidden.has(v.body.id)) continue;
+      objs.push(v.mesh);
+      bodyOf.set(v.mesh, v.body.id);
+      // (during a stroke: its sanded triangles too — the body's there are blanked)
+      if (this.quick?.id === v.body.id) {
+        objs.push(this.quick.mesh);
+        bodyOf.set(this.quick.mesh, v.body.id);
+      }
+    }
+    const hit = this.raycaster.intersectObjects(objs, false).find((h) => h.face);
+    if (!hit) return null;
+    const n = hit.face!.normal.clone().transformDirection(hit.object.matrixWorld);
+    return { body: bodyOf.get(hit.object)!, point: hit.point.toArray() as V3, normal: n.toArray() as V3 };
+  }
+
+  /** The Sand brush's circle on the surface (point, outward direction, radius), or none. */
+  showBrush(at: { point: V3; normal: V3; r: number } | null): void {
+    if (!at) {
+      if (this.brush) this.brush.visible = false;
+      return this.requestRender();
+    }
+    if (!this.brush) {
+      const ring: number[] = [];
+      for (let i = 0; i < 64; i++) {
+        const a = (i / 64) * Math.PI * 2, b = ((i + 1) / 64) * Math.PI * 2;
+        ring.push(Math.cos(a), Math.sin(a), 0, Math.cos(b), Math.sin(b), 0);
+      }
+      ring.push(-0.06, 0, 0, 0.06, 0, 0, 0, -0.06, 0, 0, 0.06, 0); // (a small cross in the middle)
+      const mat = new LineMaterial({ color: 0xf59e0b, linewidth: 2, depthTest: false, transparent: true, opacity: 0.9 });
+      mat.resolution.copy(this.mats.edge.resolution);
+      this.brush = new LineSegments2(new LineSegmentsGeometry().setPositions(ring), mat);
+      this.brush.renderOrder = 31;
+      this.brush.matrixAutoUpdate = false;
+      this.overlayScene.add(this.brush);
+    }
+    const n = new THREE.Vector3(...at.normal).normalize();
+    const u = new THREE.Vector3(Math.abs(n.x) < 0.9 ? 1 : 0, Math.abs(n.x) < 0.9 ? 0 : 1, 0).cross(n).normalize(), v = n.clone().cross(u);
+    this.brush.matrix.makeBasis(u.multiplyScalar(at.r), v.multiplyScalar(at.r), n).setPosition(...at.point);
+    this.brush.matrixWorldNeedsUpdate = true;
+    this.brush.visible = true;
+    this.requestRender();
+  }
+  private brush: LineSegments2 | null = null;
+
+  /**
+   * A Sand stroke on mesh `id`: the body drawn on its own, so its triangles the brush takes can be blanked in place
+   * (strokeRemove — a few numbers sent to the graphics card, not the whole mesh again), and the stroke's sanded
+   * triangles drawn beside it (strokePatch — just those). strokeEnd: back to normal.
+   */
+  strokeBegin(id: number): void {
+    const v = this.views.get(id);
+    if (!v) return;
+    this.strokeEnd();
+    const mat = v.mesh.material, patch = new THREE.Mesh(new THREE.BufferGeometry(), Array.isArray(mat) ? mat[0] : mat);
+    this.scene.add(patch);
+    const n = v.soupOrder ? v.soupOrder.length : (v.mesh.geometry.index?.count ?? 0) / 3, slot = new Int32Array(n);
+    if (v.soupOrder) v.soupOrder.forEach((t, k) => (slot[t] = k));
+    else for (let t = 0; t < n; t++) slot[t] = t;
+    this.quick = { id, mesh: patch, slot };
+    this.solo.add(id);
+    this.placeView(v);
+    this.markDirty(id);
+    this.requestRender();
+  }
+
+  /** The body's triangles (by their place in the mesh) taken by the brush: blanked. */
+  strokeRemove(tris: number[]): void {
+    const v = this.quick && this.views.get(this.quick.id), idx = v?.mesh.geometry.index;
+    if (!v || !idx || !tris.length) return;
+    const a = idx.array as Uint32Array;
+    for (const t of tris) {
+      const k = this.quick!.slot[t] * 3;
+      a[k + 1] = a[k + 2] = a[k];
+      idx.addUpdateRange(k, 3);
+    }
+    idx.needsUpdate = true;
+    this.requestRender();
+  }
+
+  /** The stroke's sanded triangles (9 numbers each), drawn flat. */
+  strokePatch(positions: ArrayLike<number>): void {
+    if (!this.quick) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(Float32Array.from(positions), 3));
+    geo.computeVertexNormals(); // (unindexed: each triangle's own — flat)
+    this.quick.mesh.geometry.dispose();
+    this.quick.mesh.geometry = geo;
+    this.requestRender();
+  }
+
+  /** The stroke's mesh as drawn before it (blanked triangles left blank — they're dropped): see strokeTessellation. */
+  strokeSource(): MeshTessellation | null {
+    const v = this.quick && this.views.get(this.quick.id);
+    if (!v) return null;
+    const g = v.mesh.geometry, n = (g.index?.count ?? 0) / 3;
+    const faceGroups = v.faceIds.map((faceId, i) => ({ start: v.faceStarts[i], count: (i + 1 < v.faceStarts.length ? v.faceStarts[i + 1] : n * 3) - v.faceStarts[i], faceId }));
+    const soupOrder = v.soupOrder ?? Uint32Array.from({ length: n }, (_, i) => i);
+    return {
+      faces: { vertices: g.getAttribute("position").array as Float32Array, normals: g.getAttribute("normal").array as Float32Array, triangles: g.index!.array as Uint32Array, faceGroups, soupOrder },
+      edges: { lines: v.edgePos, edgeGroups: v.edgeIds.map((edgeId, i) => ({ start: v.edgeStarts[i], count: v.edgeCounts[i], edgeId })) },
+    };
+  }
+
+  strokeEnd(): void {
+    if (!this.quick) return;
+    const { id, mesh } = this.quick;
+    this.quick = null;
+    this.scene.remove(mesh);
+    mesh.geometry.dispose();
+    this.solo.delete(id);
+    const v = this.views.get(id);
+    if (v) {
+      this.placeView(v);
+      this.markDirty(id);
+    }
+    this.requestRender();
+  }
+  private quick: { id: number; mesh: THREE.Mesh; slot: Int32Array } | null = null;
 
   clearGhost(): void {
     this.glowXf = null;
@@ -4241,10 +4372,12 @@ class SilhouetteGlow {
 }
 
 /**
- * A mesh body in the same form as a B-rep tessellation: one face group (id 0) with flat-shaded
- * triangles, and no edges (drawing every triangle edge would turn a fine mesh black).
+ * A mesh body in the same form as a B-rep tessellation: its faces (see meshops.ts — kept from the solid it was, or grown
+ * across an STL's gentle bends) as face groups, and edges where they meet. A mesh too big to work out faces for: one face
+ * group (id 0), flat-shaded, no edges (drawing every triangle edge would turn a fine mesh black).
  */
 function meshTessellation(m: TriMesh): ReturnType<typeof tessellate> {
+  if (meshHasFaces(m)) return faceTessellation(m) as unknown as ReturnType<typeof tessellate>;
   const P = m.positions, N = new Float32Array(P.length), n = P.length / 3;
   for (let i = 0; i < P.length; i += 9) {
     const ux = P[i + 3] - P[i], uy = P[i + 4] - P[i + 1], uz = P[i + 5] - P[i + 2];

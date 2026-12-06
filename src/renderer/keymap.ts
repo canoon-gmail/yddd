@@ -44,6 +44,7 @@ export const COMMANDS: Command[] = [
     ["edit.group", "Group"],
     ["edit.ungroup", "Ungroup"],
     ["edit.hide", "Hide the selected objects (selected edges: soft / dark)"],
+    ["edit.toMesh", "Convert to mesh solid: the selected solids made triangle meshes, faces and edges kept (Cut, Fillet, Chamfer, booleans)"],
     ["edit.clearGuides", "Clear all guides"],
   ]),
   ...grp("Select", [
@@ -80,6 +81,7 @@ export const COMMANDS: Command[] = [
     ["op.loft", "Loft: a solid through closed outlines (a circle to a slot)"],
     ["op.fitPaths", "Fit to paths: circles sized (belts made longer / shorter) to touch two paths — cross-sections between two outlines, then Loft"],
     ["op.thicken", "Thicken: a face (a loft's curved side, a face object) made a solid that thick — an armour plate"],
+    ["op.sand", "Sand: a brush for meshes — drag over a rough spot (a notch, jagged bits) to smooth it, like sandpaper"],
     ["op.scrape", "Scrape: like a clay loop tool — a path (the blade) slid along another (the route) cuts the solid (sweep cut)"],
     ["op.hull", "Hull: two spheres wrapped in one skin — an ice-cream cone, a pill (a heart: Hull, Mirror, Union, Scale Y)"],
     ["op.cut", "Cut by guide or axis"],

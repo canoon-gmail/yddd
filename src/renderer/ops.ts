@@ -1,6 +1,6 @@
 /** The operation panel's types: an op's fields, drag handles, choices and what its preview / commit give. */
 import type * as THREE from "three";
-import type { Shape, V3 } from "./kernel";
+import type { Shape, TriMesh, V3 } from "./kernel";
 import type { ShownDimension } from "./viewport";
 
 export interface OpField {
@@ -37,8 +37,8 @@ export type OpInput = HTMLInputElement | HTMLSelectElement;
 
 /** Result of a parametric operation: what to preview and how to commit it. */
 export interface OpOutcome {
-  /** Shapes to preview, keyed by the body they replace (unknown/negative keys = new bodies). */
-  ghost: Map<number, Shape>;
+  /** Shapes to preview, keyed by the body they replace (unknown/negative keys = new bodies); a mesh drawn as a mesh. */
+  ghost: Map<number, Shape | TriMesh>;
   /** Measurements on the preview (what the panel's numbers come to), shown while it is. */
   dims?: ShownDimension[];
   /**

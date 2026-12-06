@@ -16,6 +16,7 @@ import { scanGrid } from "./scan";
 import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
 import { write3mf } from "./threemf";
 import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
+import { cutMesh, meshBoolean, meshFaceToward, shellLayers } from "./meshops";
 import * as THREE from "three";
 import type { Viewport } from "./viewport";
 
@@ -709,6 +710,18 @@ export class Agent {
       case "union":
       case "subtract":
       case "intersect": {
+        const mt = this.body(a.target), mtools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.body(x));
+        if (mt.kind === "mesh" || mtools.some((x) => x.kind === "mesh")) {
+          // (meshes: Manifold, as the app's mesh booleans — all of them meshes here)
+          const odd = [mt, ...mtools].find((x) => x.kind !== "mesh");
+          if (odd) throw new Error(`${op}: "${odd.name}" is a ${odd.kind} — with meshes, every object a mesh (convert it to a mesh first)`);
+          if (!mtools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
+          const r = meshBoolean(op, mt.shape as TriMesh, mtools.map((x) => x.shape as TriMesh), [mt, ...mtools].map((x) => `"${x.name}"`));
+          if (!r) throw new Error(`${op}: nothing would be left`);
+          const keep = !!a.keepTools;
+          this.doc.commit(this.doc.bodies.filter((x) => keep || !mtools.some((t) => t.id === x.id)).map((x) => (x.id === mt.id ? withShape(x, new TriMesh(r.positions, r.faceIds ?? null)) : x)), `AI: ${label}`);
+          return { changed: this.info(this.doc.get(mt.id)!), removed: keep ? [] : mtools.map((x) => x.name) };
+        }
         const b = this.solid(a.target);
         const tools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.solid(x));
         if (!tools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
@@ -716,8 +729,11 @@ export class Agent {
         // leave the target as it was, in this step and the undo steps sharing its shape; kept tools likewise)
         const validIn = isValidShape(b.shape as Solid) && tools.every((t) => isValidShape(t.shape as Solid));
         const text = (x: Body) => serializeShape(x.shape as Solid), back = (t: string) => deserialize(t) as Solid;
-        const tText = text(b), toolTexts = validIn && tools.length > 1 ? tools.map(text) : null;
-        const s = booleanOp(op, back(tText), tools.map((x, i) => (toolTexts ? back(toolTexts[i]) : a.keepTools ? back(text(x)) : (x.shape as Solid))));
+        // (the tools as text-round-tripped copies too, always — as the target: shapes built up through a long session (a
+        // bottle after split, 8 wrap cuts, a sweep) overflowed the stack inside OpenCascade in the boolean, and broke its
+        // memory for everything after; the same parts read back from the file — flattened — joined fine)
+        const tText = text(b), toolTexts = tools.map(text);
+        const s = booleanOp(op, back(tText), toolTexts.map(back));
         // (nothing left — a subtract whose tools cover it all, an intersect of solids that don't overlap: OpenCascade
         // gives an empty shape, which mustn't replace the target)
         if (!s.faces.length) throw new Error(`${op}: nothing is left — ${op === "intersect" ? "they don't overlap (or OpenCascade missed where they do)" : op === "subtract" ? "the tools cover it all" : "OpenCascade failed"}; nothing changed`);
@@ -725,8 +741,8 @@ export class Agent {
         // or edges running exactly along each other)
         if (validIn && !isValidShape(s)) {
           // (the tools again one at a time, on fresh copies, to name the one that breaks it)
-          let acc = back(tText), culprit: string | undefined = toolTexts ? undefined : tools[0].name;
-          for (const [i, tt] of (toolTexts ?? []).entries()) {
+          let acc = back(tText), culprit: string | undefined = tools.length > 1 ? undefined : tools[0].name;
+          for (const [i, tt] of (tools.length > 1 ? toolTexts : []).entries()) {
             const nx = booleanOp(op, acc, [back(tt)]);
             if (!nx.faces.length || !isValidShape(nx)) { culprit = tools[i].name; break; }
             acc = nx;
@@ -759,6 +775,22 @@ export class Agent {
         return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
       }
       case "shell": {
+        const mb = this.body(a.target);
+        if (mb.kind === "mesh") {
+          // (a mesh: Manifold — open faces by id, or "top" / "bottom" / "+x" … the outermost flat face that way)
+          const dirs: Record<string, V3> = { top: [0, 0, 1], bottom: [0, 0, -1], "+z": [0, 0, 1], "-z": [0, 0, -1], "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0, -1, 0] };
+          const ids = new Set((Array.isArray(a.open) ? a.open : a.open === undefined ? [] : [a.open]).map((x) => {
+            if (typeof x === "number") return x;
+            const d = dirs[String(x).toLowerCase()];
+            const f = d ? meshFaceToward(mb.shape, d) : null;
+            if (f === null) throw new Error(`shell: "${mb.name}" (a mesh) has no flat face "${x}" — give top, bottom, +x … or face ids`);
+            return f;
+          }));
+          // (the slicer's way, layers half the wall high unless `layer`; no open faces: a sealed hollow)
+          const t = num(a.thickness, "thickness");
+          const res = shellLayers(mb.shape, ids, t, `"${mb.name}"`, num(a.layer, "layer", Math.max(0.2, t / 2)));
+          return { ...this.changed(mb, new TriMesh(res.positions, res.faceIds ?? null), label), ...(ids.size ? {} : { sealed: true }) };
+        }
         const b = this.solid(a.target);
         return this.changed(b, shellSolid(b.shape as Solid, new Set(a.open === undefined ? [] : this.pick(b.shape, a.open, "face")), num(a.thickness, "thickness")), label);
       }
@@ -978,6 +1010,15 @@ export class Agent {
       }
       case "split": {
         // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object
+        const mb = this.body(a.target);
+        if (mb.kind === "mesh") {
+          // (a mesh: Manifold's cut, each side closed by a flat cap — the largest piece each side)
+          const { above, below } = cutMesh(mb.shape, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [0, 0, 1], "normal"), `"${mb.name}"`);
+          if (!above.length || !below.length) throw new Error("split: the plane doesn't cut through it");
+          const part = this.doc.makeBody(new TriMesh(above[0].positions, above[0].faceIds ?? null), `${mb.name} part`, "mesh");
+          this.doc.commit([...this.doc.bodies.map((x) => (x.id === mb.id ? withShape(x, new TriMesh(below[0].positions, below[0].faceIds ?? null)) : x)), part], "AI: split");
+          return { changed: this.info(this.doc.get(mb.id)!), made: [this.info(part)] };
+        }
         const b = this.solid(a.target), point = vec(a.point ?? [0, 0, 0], "point"), normal = vec(a.normal ?? [0, 0, 1], "normal");
         const { above, below } = splitByPlane(b.shape as Solid, point, normal);
         if (!above || !below) throw new Error("split: the plane doesn't cut through it");
@@ -1186,12 +1227,15 @@ export class Agent {
     const file = String(a.file ?? "");
     if (!file.startsWith("/")) throw new Error("export: file — a full path ending in .stl, .step or .3mf");
     const ext = file.toLowerCase().split(".").pop();
-    const bodies = (a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => this.solid(x))) as ShapeBody[];
+    // (solids and meshes — STL / 3MF write meshes as they are; STEP holds solids only)
+    const bodies = a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" || b.kind === "mesh")
+      : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => { const b = this.body(x); return b.kind === "mesh" ? b : this.solid(x); });
     if (!bodies.length) throw new Error("export: no solids");
+    if ((ext === "step" || ext === "stp") && bodies.some((b) => b.kind === "mesh")) throw new Error(`export: STEP holds solids only — ${bodies.filter((b) => b.kind === "mesh").map((b) => `"${b.name}"`).join(", ")} a mesh: export STL or 3MF`);
     const q = { tolerance: 0.02, angle: 8 };
-    const data = ext === "stl" ? new Uint8Array(await exportStl(bodies.map((b) => b.shape as Solid), q))
-      : ext === "step" || ext === "stp" ? new Uint8Array(await exportStep(bodies.map((b) => ({ shape: b.shape, name: b.name }))))
-      : ext === "3mf" ? await write3mf(bodies.map((b) => ({ name: b.name, mesh: meshForExport(b.shape as Solid, q) })))
+    const data = ext === "stl" ? new Uint8Array(await exportStl(bodies.map((b) => b.shape as Solid | TriMesh), q))
+      : ext === "step" || ext === "stp" ? new Uint8Array(await exportStep(bodies.map((b) => ({ shape: b.shape as Shape, name: b.name }))))
+      : ext === "3mf" ? await write3mf(bodies.map((b) => ({ name: b.name, mesh: meshForExport(b.shape as Solid | TriMesh, q) })))
       : null;
     if (!data) throw new Error("export: .stl, .step or .3mf");
     await (window as unknown as { yddd: { writeFile(p: string, d: Uint8Array): Promise<string> } }).yddd.writeFile(file, data);

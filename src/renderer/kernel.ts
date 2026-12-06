@@ -100,8 +100,11 @@ export type V3 = [number, number, number];
 export class TriMesh {
   private box: [V3, V3] | null = null;
   private b64: string | null = null;
-  /** 9 floats per triangle (its 3 corners, counter-clockwise seen from outside), in mm. */
-  constructor(readonly positions: Float32Array) {}
+  /**
+   * 9 floats per triangle (its 3 corners, counter-clockwise seen from outside), in mm; and each triangle's face number
+   * (1, 2, 3…: Convert to mesh keeps the solid's faces, the mesh tools carry them on — see meshops.ts), or none (an STL).
+   */
+  constructor(readonly positions: Float32Array, readonly faceIds: Uint32Array | null = null) {}
 
   get triangleCount(): number {
     return this.positions.length / 9;
@@ -137,24 +140,30 @@ export class TriMesh {
         for (let k = 3; k < 6; k++) [out[i + k], out[i + k + 3]] = [out[i + k + 3], out[i + k]];
       }
     }
-    return new TriMesh(out);
+    return new TriMesh(out, this.faceIds);
   }
 
-  /** Positions as base64 (little-endian float32) for the .yddd file; cached, the mesh never changes. */
+  /** Positions as base64 (little-endian float32) for the .yddd file — then "|" and the face numbers' (uint32), if any; cached, the mesh never changes. */
   toBase64(): string {
     if (this.b64 === null) {
-      const bytes = new Uint8Array(this.positions.buffer, this.positions.byteOffset, this.positions.byteLength);
-      const parts: string[] = [];
-      for (let i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
-      this.b64 = btoa(parts.join(""));
+      const enc = (a: Float32Array | Uint32Array) => {
+        const bytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength), parts: string[] = [];
+        for (let i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+        return btoa(parts.join(""));
+      };
+      this.b64 = enc(this.positions) + (this.faceIds ? "|" + enc(this.faceIds) : "");
     }
     return this.b64;
   }
 
   static fromBase64(text: string): TriMesh {
-    const bin = atob(text), bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const m = new TriMesh(new Float32Array(bytes.buffer));
+    const dec = (t: string) => {
+      const bin = atob(t), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    };
+    const [pos, faces] = text.split("|");
+    const m = new TriMesh(new Float32Array(dec(pos)), faces ? new Uint32Array(dec(faces)) : null);
     m.b64 = text;
     return m;
   }
@@ -696,6 +705,40 @@ function heavyMeshOpts(f: Face, opts: { tolerance: number; angularTolerance: num
 }
 
 function meshFaces(shape: Shape, opts: { tolerance: number; angularTolerance: number }): { mesh: ShapeMesh; whole: boolean } {
+  const r = meshFacesOnce(shape, opts);
+  return { mesh: filledIn(shape, r.mesh, opts), whole: r.whole };
+}
+
+/**
+ * The faces OpenCascade left without triangles at the display's coarser settings (a wrapped strip's groove bottom with
+ * curved borders — the bottle's rings drawn with holes, the STL at export quality whole): meshed again alone, on a copy,
+ * at export quality, and added.
+ */
+function filledIn(shape: Shape, mesh: ShapeMesh, opts: { tolerance: number; angularTolerance: number }): ShapeMesh {
+  const drawn = new Set(mesh.faceGroups.filter((g) => g.count > 0).map((g) => g.faceId));
+  const empty = shape.faces.filter((f) => !drawn.has(f.hashCode));
+  if (!empty.length) return mesh;
+  const finer = { tolerance: Math.min(opts.tolerance, 0.02), angularTolerance: Math.min(opts.angularTolerance, (8 * Math.PI) / 180) };
+  const ids = new Set(empty.map((f) => f.hashCode));
+  const out: ShapeMesh = { vertices: [...mesh.vertices], normals: [...mesh.normals], triangles: [...mesh.triangles], faceGroups: mesh.faceGroups.filter((g) => !ids.has(g.faceId)) };
+  for (const f of empty) {
+    let m: ShapeMesh;
+    try {
+      m = extractMesh(deepCopy(f as unknown as Shape3D).wrapped, finer); // (deepCopy only copies the TopoDS shape)
+    } catch {
+      continue;
+    }
+    const v0 = out.vertices.length / 3, t0 = out.triangles.length;
+    for (const x of m.vertices) out.vertices.push(x);
+    for (const x of m.normals) out.normals.push(x);
+    for (const x of m.triangles) out.triangles.push(x + v0);
+    const count = m.faceGroups.reduce((n, g) => n + g.count, 0);
+    if (count) out.faceGroups.push({ start: t0, count, faceId: f.hashCode });
+  }
+  return out;
+}
+
+function meshFacesOnce(shape: Shape, opts: { tolerance: number; angularTolerance: number }): { mesh: ShapeMesh; whole: boolean } {
   const faces = shape.faces;
   const stand = faces.map((f) => (f.geomType === "EXTRUSION_SURFACE" ? extrusionStandIn(f) : null));
   const heavy = faces.map((f, i) => (stand[i] ? null : heavyMeshOpts(f, opts)));
@@ -10509,7 +10552,29 @@ export function meshForExport(shape: Solid | TriMesh, quality: StlQuality): Inde
   return { positions: Float32Array.from(pos), triangles: Uint32Array.from(tri) };
 }
 
-/** Edges of a welded mesh not shared by exactly two triangles: 0 for a closed (watertight) mesh, else its gaps. */
+/**
+ * A solid as a mesh that keeps its faces (Convert to mesh): each triangle numbered by the face it came from (1, 2, 3… —
+ * see meshops.ts), so the mesh still has the solid's faces and edges to pick. Meshed on a copy (see exportStl).
+ */
+export function solidToMesh(shape: Solid, quality: StlQuality): TriMesh {
+  const m = deepCopy(shape).mesh({ tolerance: quality.tolerance, angularTolerance: (quality.angle * Math.PI) / 180 });
+  const T = m.triangles, V = m.vertices, n = T.length / 3;
+  const positions = new Float32Array(n * 9), faceIds = new Uint32Array(n), ids = new Map<number, number>();
+  for (const g of m.faceGroups) {
+    let id = ids.get(g.faceId);
+    if (id === undefined) ids.set(g.faceId, (id = Math.min(ids.size + 1, 65535)));
+    for (let t = g.start / 3; t < (g.start + g.count) / 3; t++) faceIds[t] = id;
+  }
+  for (let t = 0; t < n; t++)
+    for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) positions[t * 9 + c * 3 + k] = V[T[t * 3 + c] * 3 + k];
+  return new TriMesh(positions, faceIds);
+}
+
+/**
+ * Edges of a welded mesh used by an odd number of triangles: 0 for a closed (watertight) mesh, else its gaps. (An edge
+ * of 4 — two surfaces touching along a line, as Manifold's booleans leave where a cut just meets a groove — is closed:
+ * the mesh tools' results had "701 open edges" and no gap.)
+ */
 export function openEdgeCount(m: IndexedMesh): number {
   const uses = new Map<number, number>(), n = m.positions.length / 3, T = m.triangles;
   for (let t = 0; t < T.length; t += 3)
@@ -10518,7 +10583,7 @@ export function openEdgeCount(m: IndexedMesh): number {
       uses.set(key, (uses.get(key) ?? 0) + 1);
     }
   let open = 0;
-  for (const c of uses.values()) if (c !== 2) open++;
+  for (const c of uses.values()) if (c % 2) open++;
   return open;
 }
 

@@ -3,6 +3,8 @@
  * operation panel, outliner, file I/O, keyboard shortcuts and native menu.
  */
 import ClipperLib from "clipper-lib";
+import manifoldModule from "manifold-3d";
+import manifoldWasm from "manifold-3d/manifold.wasm?url";
 import "./settings";
 import "./migrate";
 import "./style.css";
@@ -64,6 +66,7 @@ import {
   exportStep,
   exportStl,
   meshForExport,
+  solidToMesh,
   stlTriangleCount,
   type StlQuality,
   importStep,
@@ -225,6 +228,7 @@ import * as macros from "./macros";
 import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, swatchStyle, withTextOf, type DimMove } from "./bodies";
+import { closeGaps, cutMesh, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
 import { HISTORY_BYTES, SAVED_HISTORY, type SavedHistory, type SavedStep } from "./savefile";
 import { closeSymbols, openSymbols } from "./symbols";
 import { addImage, imagesOf, loadImages, PICTURE_TYPES, type PictureRecord } from "./picture";
@@ -327,6 +331,8 @@ const STL_SOLID_MAX = 20000;
 
 /** Last STL export quality (localStorage). */
 const STL_QUALITY_KEY = "yddd.stlQuality";
+/** Convert to mesh's last quality (its own: an export's needn't be a mesh's). */
+const MESH_QUALITY_KEY = "yddd.meshQuality";
 
 
 /** A body as saved in a .yddd file (see App.savedBody). */
@@ -426,7 +432,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0 };
+  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -1043,6 +1049,7 @@ export class App implements ToolHost {
       case "op.loft": return this.opLoft();
       case "op.fitPaths": return this.fitToPaths();
       case "op.thicken": return this.opThicken();
+      case "op.sand": return this.opSand();
       case "op.hull": return this.opHull();
       case "op.scrape": return this.opScrape();
       case "op.cut": return this.startCut();
@@ -1086,6 +1093,7 @@ export class App implements ToolHost {
       case "edit.group": return this.groupSelected();
       case "edit.ungroup": return this.ungroupSelected();
       case "edit.hide": return this.hideSelected();
+      case "edit.toMesh": return this.convertToMesh();
       case "body.unlock": return this.located !== null ? this.lockBodies([this.located], false) : undefined;
       case "edit.selectAll":
         this.setMode("body");
@@ -1342,9 +1350,10 @@ export class App implements ToolHost {
   /** The last click on an edge (to tell a double click). */
   private lastEdgeClick: { body: number; id: number; at: number } | null = null;
 
-  /** Edge `item` and the edges running on from it smoothly (see edgeChain); [] if its body has no B-rep. */
+  /** Edge `item` and the edges running on from it smoothly (see edgeChain, meshEdgeChain); [] if its body has neither a B-rep nor mesh faces. */
   private edgeChainOf(item: SelItem): SelItem[] {
     const b = this.doc.get(item.body);
+    if (b?.kind === "mesh" && meshHasFaces(b.shape)) return meshEdgeChain(b.shape, item.id).map((id) => ({ kind: "edge" as const, body: item.body, id }));
     if (!b || !isBrep(b)) return [];
     try {
       return edgeChain(b.shape, item.id).map((id) => ({ kind: "edge" as const, body: item.body, id }));
@@ -1379,10 +1388,10 @@ export class App implements ToolHost {
       this.setSelection([]);
       return;
     }
-    // Two or more selected, right-clicked on one of them: the booleans, that one the target (the selection stays)
+    // Two or more selected, right-clicked on one of them: a menu for them all (the selection stays)
     if (!e.shiftKey && !e.ctrlKey && this.selection.length >= 2) {
       const ids = this.selectedBodyIds();
-      if (ids.length >= 2 && ids.includes(pick.body) && this.selection.every((s) => s.kind === "body")) return this.booleanMenu(e, pick.body, ids);
+      if (ids.length >= 2 && ids.includes(pick.body) && this.selection.every((s) => s.kind === "body")) return this.selectionMenu(e, ids);
     }
     const item: SelItem = { kind: "body", body: pick.body, id: 0 };
     this.setMode("body");
@@ -1391,28 +1400,24 @@ export class App implements ToolHost {
       this.setSelection(exists ? this.selection.filter((s) => !sameItem(s, item)) : [...this.selection, item]);
     } else {
       this.setSelection([item]);
+      // (an OpenCascade solid: selected, and its menu — not while an op's panel is open)
+      const b = this.doc.get(pick.body);
+      if (b?.kind === "solid" && isBrep(b) && !this.op) this.selectionMenu(e, [pick.body]);
     }
   }
 
-  /**
-   * Right-click on one of several selected objects: Union / Subtract / Intersect with that one as the target (Subtract:
-   * the others taken from it; Union / Intersect: it keeps its name). All solids or all flat faces — else greyed, saying so.
-   */
-  private booleanMenu(e: PointerEvent, target: number, ids: number[]): void {
+  /** Right-click on a solid, or on one of several selected objects: Convert to mesh solid (the solids among them) — greyed with no solid. */
+  private selectionMenu(e: PointerEvent, ids: number[]): void {
     this.closeBooleanMenu();
-    const name = this.doc.get(target)?.name ?? "";
-    const flat = this.faceBodiesIn(ids), mixed = flat.length > 0 && flat.length < ids.length;
-    const what = flat.length ? "faces" : "solids";
+    const solids = ids.filter((id) => this.doc.get(id)?.kind === "solid").length;
     const menu = document.createElement("div");
     menu.className = "mb-drop bool-menu";
     const esc = (t: string) => t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-    const items: [BooleanOp, string, string, string][] = [
-      ["union", "Union", "bool.union", `Join the ${ids.length} ${what} into "${name}"`],
-      ["subtract", "Subtract from this", "bool.subtract", `Take the other ${what} away from "${name}"`],
-      ["intersect", "Intersect", "bool.intersect", `Keep only where the ${what} overlap (as "${name}")`],
+    const items: [string, string, string][] = [
+      ["edit.toMesh", "Convert to mesh solid", solids ? `The ${solids} solid${solids > 1 ? "s" : ""} made triangle meshes — their faces and edges kept (Cut, Fillet, Chamfer, booleans; no Push/Pull, Shell)` : "Convert to mesh: no solid selected"],
     ];
-    menu.innerHTML = `<div class="bool-menu-title">${ids.length} ${what} · target: ${esc(name)}</div>` + items.map(([op, label, cmd, tip]) =>
-      `<div class="mb-item${mixed ? " off" : ""}" data-op="${op}" title="${esc(mixed ? `Booleans: all solids or all flat faces — "${flat[0].name}" is a flat face` : tip)}"><span class="mb-label">${label}</span><span class="mb-key">${esc((this.keys[cmd] ?? []).find((k) => !/Mouse\d|Drag$/.test(k)) ?? "")}</span></div>`).join("");
+    menu.innerHTML = `<div class="bool-menu-title">${ids.length > 1 ? `${ids.length} objects selected` : esc(this.doc.get(ids[0])?.name ?? "")}</div>` + items.map(([cmd, label, tip]) =>
+      `<div class="mb-item${solids ? "" : " off"}" data-cmd="${cmd}" title="${esc(tip)}"><span class="mb-label">${label}</span><span class="mb-key">${esc((this.keys[cmd] ?? []).find((k) => !/Mouse\d|Drag$/.test(k)) ?? "")}</span></div>`).join("");
     document.body.appendChild(menu);
     // (by the cursor, kept inside the window)
     const w = menu.offsetWidth, h = menu.offsetHeight;
@@ -1425,7 +1430,7 @@ export class App implements ToolHost {
       const row = (ev.target as HTMLElement).closest<HTMLElement>(".mb-item");
       if (!row || row.classList.contains("off")) return;
       this.closeBooleanMenu();
-      this.boolean(row.dataset.op as BooleanOp, target);
+      if (row.dataset.cmd === "edit.toMesh") this.convertToMesh();
     });
     // (Esc, a click / right-click elsewhere, the view turning, the window losing focus: closed)
     const away = (ev: Event) => {
@@ -2498,7 +2503,7 @@ export class App implements ToolHost {
   /** Outcome that replaces body shapes in place (fillet, shell, join push/pull...). */
   private replaceOutcome(shapes: Map<number, Geom>, label: string): OpOutcome {
     return {
-      ghost: new Map([...shapes].filter((e): e is [number, Shape] => !isMesh(e[1]))),
+      ghost: shapes as Map<number, Shape | TriMesh>, // (a path drawn as a path, a mesh as a mesh)
       commit: () => {
         this.doc.replaceShapes(shapes, label);
         return { select: [...shapes.keys()] };
@@ -3092,9 +3097,37 @@ export class App implements ToolHost {
   private opEdges(kind: "fillet" | "chamfer"): void {
     const isFillet = kind === "fillet";
     const title = isFillet ? "Fillet" : "Chamfer";
+    // Meshes' edges: their own way (Manifold — see meshRound); with solids' edges too (a box dragged over a mesh car body
+    // and its solid bumpers), both in one go, one size: the meshes' rounded beside the solids' exact ones
+    const meshPer = this.meshEdgePicks();
+    if (meshPer.size && this.selection.every((s) => this.doc.get(s.body)?.kind === "mesh")) return this.meshRound(kind);
+    if (meshPer.size && !manifoldReady()) return this.toast(`${title}: the mesh tools are still loading — try again in a moment`, "error");
+    // (a mesh that can't be done — none of its edges at this size, gaps in it — skipped with a note: the solids' edges
+    // still go ahead; it had stopped the whole preview)
+    let meshNotes: string[] = [];
+    const meshResults = (r: number): [number, Geom][] => {
+      meshNotes = [];
+      return [...meshPer].flatMap(([id, edges]): [number, Geom][] => {
+        const b = this.doc.get(id);
+        if (b?.kind !== "mesh") return [];
+        try {
+          const res = roundMeshEdges(kind, b.shape, edges ?? meshEdges(b.shape).keys(), r, `"${b.name}"`);
+          return [[id, new TriMesh(res.positions, res.faceIds ?? null)]];
+        } catch (e) {
+          meshNotes.push(errorMessage(e));
+          return [];
+        }
+      });
+    };
+    const withMeshNotes = (o: OpOutcome): OpOutcome => {
+      if (!meshNotes.length) return o;
+      const note = `Mesh left as it was — ${meshNotes.join(" · ")}`;
+      return { ...o, warn: o.warn ? { ...o.warn, text: `${o.warn.text} ${note}` } : { text: note } };
+    };
     const perBody = new Map<number, Set<number> | null>();
     const perBodyFaces = new Map<number, Set<number>>();
     for (const s of this.selection) {
+      if (meshPer.has(s.body)) continue; // (the meshes': meshResults)
       if (s.kind === "body") perBody.set(s.body, null);
       else if (s.kind === "edge") {
         const set = perBody.get(s.body);
@@ -3154,14 +3187,15 @@ export class App implements ToolHost {
       return { shape, edges };
     };
     /** The bodies' new shapes as the preview; edges it can't do at this size left sharp — the panel says so, with the largest size that does them all. */
-    const outcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>, r: number): OpOutcome => {
+    const outcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>, r: number): OpOutcome => withMeshNotes(solidOutcome(got, r));
+    const solidOutcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>, r: number): OpOutcome => {
       let skipped = 0, asked = 0, largest: number | null = null;
       for (const g of got.values()) {
         skipped += g.skipped;
         asked += g.asked;
         if (g.skipped && g.largest !== null) largest = Math.min(largest ?? Infinity, g.largest);
       }
-      const done = this.replaceOutcome(new Map([...got].map(([id, g]) => [id, g.shape])), title);
+      const done = this.replaceOutcome(new Map<number, Geom>([...[...got].map(([id, g]): [number, Geom] => [id, g.shape]), ...meshResults(r)]), title);
       const first = firstLook;
       firstLook = false;
       const unit = isFillet ? "R " : "";
@@ -3248,16 +3282,179 @@ export class App implements ToolHost {
       },
       drag: dragFor(wholeSolids ? this.defaults.edgesWhich : undefined),
       // (many edges: OpenCascade takes its time — a 171-edge gear ~1.1 s)
-      slow: [...perBody].reduce((n, [id, picked]) => n + (picked?.size ?? (this.doc.get(id)?.shape as Shape | undefined)?.edges?.length ?? 0), 0) >= SLOW_EDGES,
+      slow: [...perBody].reduce((n, [id, picked]) => n + (picked?.size ?? (this.doc.get(id)?.shape as Shape | undefined)?.edges?.length ?? 0), 0) >= SLOW_EDGES
+        || [...meshPer.keys()].reduce((n, id) => { const b = this.doc.get(id); return n + (b?.kind === "mesh" ? b.shape.triangleCount : 0); }, 0) > 50_000,
     };
     this.startOp(spec);
+  }
+
+  /**
+   * Fillet / Chamfer on meshes (see roundMeshEdges): the selected edges, the edges round selected faces, or (a whole mesh
+   * selected) all its edges. One size for all; the preview is the real result.
+   */
+  /** The meshes' edges in the selection: picked ones, those round picked faces; null — a whole mesh: all its edges. */
+  private meshEdgePicks(): Map<number, Set<number> | null> {
+    const per = new Map<number, Set<number> | null>(); // (null: all its edges)
+    const faces = new Map<number, Set<number>>();
+    for (const s of this.selection) {
+      if (this.doc.get(s.body)?.kind !== "mesh") continue;
+      if (s.kind === "body") per.set(s.body, null);
+      else if (s.kind === "edge" && per.get(s.body) !== null) per.set(s.body, (per.get(s.body) ?? new Set<number>()).add(s.id));
+      else if (s.kind === "face") faces.set(s.body, (faces.get(s.body) ?? new Set<number>()).add(s.id));
+    }
+    for (const [id, fs] of faces) {
+      const b = this.doc.get(id), set = per.get(id);
+      if (set === null || b?.kind !== "mesh") continue;
+      // (a face's edges: one side in the faces picked, the other not)
+      const rim = [...meshEdges(b.shape).keys()].filter((e) => { const [x, y] = edgeFaces(e); return fs.has(x) !== fs.has(y); });
+      per.set(id, new Set([...(set ?? []), ...rim]));
+    }
+    return per;
+  }
+
+  private meshRound(kind: "fillet" | "chamfer"): void {
+    const isFillet = kind === "fillet", title = isFillet ? "Fillet" : "Chamfer";
+    if (!manifoldReady()) return this.toast(`${title}: the mesh tools are still loading — try again in a moment`, "error");
+    const per = this.meshEdgePicks();
+    for (const id of per.keys()) {
+      const b = this.doc.get(id);
+      if (b?.kind === "mesh" && !meshHasFaces(b.shape)) return this.toast(`${title}: "${b.name}" is too big a mesh to find its edges in`, "error");
+    }
+    const spec: OpSpec = {
+      title,
+      label: title,
+      fields: [{ key: "r", label: isFillet ? "Radius (mm)" : "Distance (mm)", value: isFillet ? this.defaults.fillet : this.defaults.chamfer, step: 0.1, min: 0 }],
+      compute: ({ r }) => {
+        if (r <= 0) throw new Error("value must be greater than 0");
+        const out = new Map<number, TriMesh>();
+        for (const [id, edges] of per) {
+          const b = this.doc.get(id);
+          if (b?.kind !== "mesh") continue;
+          const res = roundMeshEdges(kind, b.shape, edges ?? meshEdges(b.shape).keys(), r, `"${b.name}"`);
+          out.set(id, new TriMesh(res.positions, res.faceIds ?? null));
+        }
+        return this.replaceOutcome(out, title);
+      },
+      remember: ({ r }) => {
+        if (isFillet) this.defaults.fillet = r;
+        else this.defaults.chamfer = r;
+      },
+      // (a big mesh — a curved solid converted at Fine: ~1.5 s a try at 340k triangles)
+      slow: [...per.keys()].reduce((n, id) => { const b = this.doc.get(id); return n + (b?.kind === "mesh" ? b.shape.triangleCount : 0); }, 0) > 50_000,
+    };
+    this.startOp(spec);
+  }
+
+  /**
+   * Sand: a brush — a circle on the mesh under the cursor (meshes only); drag over a mesh and it's sanded under the
+   * circle, dab by dab (see SandStroke): notches and jagged bits smoothed away, the mesh stays closed. One stroke (press to
+   * let go) is one undo step, drawn quickly meanwhile. Size and Strength in its panel ([ / ] the size); Esc or Done ends it.
+   */
+  private opSand(): void {
+    if (!this.doc.bodies.some((b) => b.kind === "mesh" && !this.hidden.has(b.id)))
+      return this.toast("Sand works on meshes — right-click a solid → Convert to mesh solid first", "error");
+    // (the brush doesn't use the selection: cleared — a selected mesh flickered between its selected colour and the
+    // stroke's quick drawing at every stroke)
+    this.setSelection([]);
+    const st = { r: this.defaults.sandSize, s: this.defaults.sand };
+    let stroke: { id: number; base: TriMesh; work: SandStroke; r: number; last: V3 | null } | null = null;
+    let pending: PointerEvent | null = null, queued = false, lastAt: { point: V3; normal: V3 } | null = null;
+    const panel = this.toolPanel("Sand", { label: "Done", primary: true }, () => this.endTool());
+    panel.set(
+      `<label>Size (radius, mm) <input type="number" data-k="r" step="0.5" min="0.2" value="${st.r}"></label>` +
+        `<label>Strength (1–10) <input type="number" data-k="s" step="1" min="1" max="10" value="${st.s}"></label>` +
+        (isPro() ? "" : `<div class="tp-tip">Drag over a mesh: it's sanded under the circle — notches and jagged bits smoothed away.</div><div class="tp-tip">[ / ] smaller / bigger · each stroke one Undo · Esc done</div>`),
+    );
+    const showBrush = () => this.viewport.showBrush(lastAt ? { ...lastAt, r: st.r } : null);
+    panel.body.addEventListener("input", (ev) => {
+      const i = ev.target as HTMLInputElement, v = Number(i.value);
+      if (!(v > 0)) return;
+      if (i.dataset.k === "r") st.r = this.defaults.sandSize = Math.max(0.2, v);
+      else st.s = this.defaults.sand = Math.min(10, Math.max(1, Math.round(v)));
+      showBrush();
+    });
+    const setSize = (r: number) => {
+      st.r = this.defaults.sandSize = Math.max(0.2, +r.toFixed(2));
+      const inp = panel.body.querySelector<HTMLInputElement>('input[data-k="r"]');
+      if (inp) inp.value = String(st.r);
+      showBrush();
+    };
+    const hoverAt = (e: PointerEvent) => {
+      const at = this.viewport.meshUnder(e.clientX, e.clientY);
+      lastAt = at && { point: at.point, normal: at.normal };
+      showBrush();
+      this.viewport.canvas.style.cursor = at ? "none" : "crosshair"; // (over a mesh: the circle is the cursor)
+      return at;
+    };
+    const dab = (at: { body: number; point: V3 }) => {
+      if (!stroke || stroke.id !== at.body) return;
+      // (a dab every quarter of the radius moved)
+      if (stroke.last && Math.hypot(...(stroke.last.map((x, k) => x - at.point[k]) as V3)) < 0.25 * st.r) return;
+      stroke.last = at.point;
+      // (only the triangles under the brush: blanked in the body's drawing, the sanded ones drawn beside it)
+      this.viewport.strokeRemove(stroke.work.dab(at.point, stroke.r, 2 + st.s));
+      this.viewport.strokePatch(stroke.work.patchP);
+    };
+    const finish = () => {
+      const s = stroke;
+      stroke = null;
+      if (!s) return;
+      const b = this.doc.get(s.id);
+      if (b && b.shape === s.base && s.work.dabs.length) {
+        // (the new drawing made from the one on screen — removed triangles out, the stroke's in, edges near it again:
+        // not the whole mesh worked out again)
+        const res = s.work.result(), mesh = new TriMesh(res.positions, res.faceIds), src = this.viewport.strokeSource();
+        if (src) presetTessellation(mesh, strokeTessellation(src, s.work, res));
+        this.doc.replaceShapes(new Map([[s.id, mesh]]), "Sand");
+      }
+      this.viewport.strokeEnd();
+    };
+    this.startTool({
+      name: "Sand",
+      move: (e) => {
+        pending = e;
+        if (queued) return;
+        queued = true;
+        // (one pick and dab a frame: a dab on a big mesh takes a few tens of ms)
+        requestAnimationFrame(() => {
+          queued = false;
+          if (this.tool?.name !== "Sand" || !pending) return;
+          const ev = pending, at = hoverAt(ev);
+          if (stroke && ev.buttons & 1 && at) dab(at);
+        });
+      },
+      down: (e) => {
+        const at = hoverAt(e), b = at && this.doc.get(at.body);
+        if (!at || b?.kind !== "mesh") return;
+        if (b.locked) return this.toast(`"${b.name}" is locked — unlock it to sand it`, "error");
+        stroke = { id: b.id, base: b.shape, work: new SandStroke(b.shape, st.r, facesOf(b.shape).reduce((x, f) => Math.max(x, f), 0) + 1), r: st.r, last: null };
+        this.viewport.strokeBegin(b.id);
+        dab(at);
+      },
+      up: () => finish(),
+      key: (e) => {
+        if (e.key === "[" || e.key === "]") {
+          setSize(e.key === "[" ? st.r / 1.25 : st.r * 1.25);
+          return true;
+        }
+        return false;
+      },
+      dispose: () => {
+        finish();
+        panel.remove();
+        this.viewport.showBrush(null);
+      },
+    });
   }
 
   private opShell(): void {
     const faces = this.selection.filter((s) => s.kind === "face");
     const bodies = new Set(faces.map((f) => f.body));
+    // (a whole mesh selected, no faces: a sealed hollow inside it)
+    const whole = this.selection.length === 1 && this.selection[0].kind === "body" ? this.doc.get(this.selection[0].body) : undefined;
+    if (!faces.length && whole?.kind === "mesh") return this.meshShell(whole.id, new Set());
     if (!faces.length || bodies.size !== 1) {
-      this.toast("Shell: select the face(s) to open on one solid (Face mode, key 2)", "error");
+      this.toast("Shell: select the face(s) to open on one solid (Face mode, key 2) — or a whole mesh: a sealed hollow inside", "error");
       return;
     }
     const bodyId = faces[0].body;
@@ -3265,7 +3462,46 @@ export class App implements ToolHost {
       this.toast("Shell works on solids — Push/Pull the flat face first", "error");
       return;
     }
+    if (this.doc.get(bodyId)?.kind === "mesh") return this.meshShell(bodyId, new Set(faces.map((f) => f.id)));
     this.shellOp(bodyId, new Set(faces.map((f) => f.id)), "Shell");
+  }
+
+  /**
+   * Shell on a mesh, the slicer's way (see shellLayers): the selected faces opened (none: a sealed hollow), walls
+   * Thickness thick (always inward), the inside clean in layers; the preview is the real result.
+   */
+  private meshShell(bodyId: number, ids: Set<number>): void {
+    if (!manifoldReady()) return this.toast("Shell: the mesh tools are still loading — try again in a moment", "error");
+    const b0 = this.doc.get(bodyId);
+    if (b0?.kind !== "mesh" || !meshHasFaces(b0.shape)) return this.toast(`Shell: "${b0?.name}" is too big a mesh to find its faces in`, "error");
+    // The preview Shell's quick draft (Viewport.showGhostShell — instant); the layered shell, slow on a big mesh (the
+    // bottle: tens of seconds), made only on Apply, behind the busy dialog
+    this.startOp({
+      title: "Shell",
+      label: "Shell",
+      note: ids.size ? "Preview: a quick draft — the clean layered inside is made on Apply" : "Sealed: a closed hollow inside — made on Apply (no preview)",
+      fields: [{ key: "t", label: "Thickness (mm)", value: this.defaults.shell, step: 0.5, min: 0 }],
+      compute: ({ t }) => {
+        if (t <= 0) throw new Error("thickness must be greater than 0");
+        const commit = () => {
+          const b = this.doc.get(bodyId);
+          if (b?.kind !== "mesh") throw new Error("the mesh is gone");
+          // (layers half the wall high, at least 0.2 mm)
+          const res = shellLayers(b.shape, ids, t, `"${b.name}"`, Math.max(0.2, t / 2));
+          this.doc.replaceShapes(new Map([[bodyId, new TriMesh(res.positions, res.faceIds ?? null)]]), ids.size ? "Shell" : "Shell (sealed)");
+          if (!ids.size) this.toast("Shell: sealed — a closed hollow inside (no way in: slicers print it as is)");
+          return { select: [bodyId] };
+        };
+        // (the busy dialog painted before the work holds the app)
+        const commitAsync = async () => {
+          await new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+          return commit();
+        };
+        const drawn = ids.size > 0 && this.viewport.showGhostShell(bodyId, ids, t);
+        return drawn ? { ghost: new Map(), drawn: true, commit, commitAsync } : { ghost: new Map(), commit, commitAsync };
+      },
+      remember: ({ t }) => (this.defaults.shell = t),
+    });
   }
 
   /**
@@ -4602,7 +4838,7 @@ export class App implements ToolHost {
    * once it has both it cuts by the plane through the line.
    */
   private startCut(): void {
-    let ids = this.selectedBodyIds().filter((id) => { const b = this.doc.get(id); return !!b && isBrep(b); });
+    let ids = this.selectedBodyIds().filter((id) => { const b = this.doc.get(id); return !!b && (isBrep(b) || b.kind === "mesh"); });
     // (a straight path selected with them: the line)
     const selPath = this.selectedBodyIds().find((id) => this.straightPath(id));
     // Only curved paths selected (Nut and bolt's coil): nothing to cut — said, no panel
@@ -4675,7 +4911,7 @@ export class App implements ToolHost {
     /** Add solids / flat faces to the pick (a click on a picked one takes it out); with a line chosen, cut unless `more`. */
     const add = (picked: number[], more: boolean) => {
       if (picked.length === 1 && this.straightPath(picked[0])) return setLine({ path: picked[0] }); // (a path's row in the Bodies panel)
-      const bad = picked.map((id) => this.doc.get(id)).find((b) => b && !isBrep(b));
+      const bad = picked.map((id) => this.doc.get(id)).find((b) => b && !isBrep(b) && b.kind !== "mesh");
       if (bad?.kind === "path") return this.toast(`Cut: "${bad.name}" isn't one straight line — only a straight path can be the cut line (a path can't be cut)`, "error");
       if (bad) return this.toast(`Cut: "${bad.name}" can't be cut — pick a solid or a flat face`, "error");
       if (picked.length === 1 && ids.includes(picked[0])) ids = ids.filter((id) => id !== picked[0]);
@@ -4996,7 +5232,7 @@ export class App implements ToolHost {
   }
 
   private async cutBodies(ids: number[], line: CutLine, say: ((text: string) => Promise<void>) | null, turn = 0): Promise<void> {
-    const kept = new Map<number, Shape>();
+    const kept = new Map<number, Shape | TriMesh>();
     const cutOff: Body[] = [];
     const facePieces: number[] = [];
     const uppers = new Map<number, Body>(); // solid id → its upper piece
@@ -5011,9 +5247,9 @@ export class App implements ToolHost {
       const order = [...ids.filter((id) => !like.has(id)), ...ids.filter((id) => like.has(id))];
       for (const [i, id] of order.entries()) {
         const body = this.doc.get(id)!;
-        if (body.kind === "face") continue;
+        if (body.kind === "face" || body.kind === "mesh") continue; // (cut below)
         const same = like.get(id);
-        if (!same) {
+        if (!same || !halves.has(same.from)) {
           if (say && i) await say(`Cutting ${i + 1} of ${ids.length}…`);
           if (say && this.bgKernel.ready) {
             const r = await this.bgKernel.run({ op: "cut", brep: serializeShape(this.solidOf(id, "Cut")), point, normal });
@@ -5032,6 +5268,18 @@ export class App implements ToolHost {
           const made = rest.map((f) => inGroupOf(this.doc.makeBody(f, "Face", "face"), body));
           cutOff.push(...made);
           facePieces.push(id, ...made.map((b) => b.id));
+          continue;
+        }
+        if (body.kind === "mesh") {
+          // (Manifold: each side's pieces closed with a flat cap, largest first)
+          const { above, below } = cutMesh(body.shape, point, normal, `"${body.name}"`);
+          if (!above.length || !below.length) throw new Error(`Cut: the cut plane does not pass through "${body.name}"`);
+          const mesh = (r: RawMesh) => new TriMesh(r.positions, r.faceIds ?? null);
+          const [low, ...lowRest] = below.map(mesh), [top, ...topRest] = above.map(mesh);
+          kept.set(id, low);
+          lowerExtra.set(id, lowRest.map((p) => inGroupOf(this.doc.makeBody(p, "Mesh", "mesh"), body)));
+          uppers.set(id, inGroupOf(this.doc.makeBody(top, "Mesh", "mesh"), body));
+          upperExtra.push(...topRest.map((p) => inGroupOf(this.doc.makeBody(p, "Mesh", "mesh"), body)));
           continue;
         }
         const { above, below } = halves.get(id)!;
@@ -5061,7 +5309,7 @@ export class App implements ToolHost {
           const top = (id: number) => uppers.get(id)!.id;
           const made = new Map([...uppers.values()].map((b) => [b.id, b.shape as Shape]));
           const halves: [ArrayRecord, (id: number) => Shape][] = [
-            [rec, (id) => kept.get(id)!],
+            [rec, (id) => kept.get(id) as Shape],
             [{ ...rec, group: newGroup!, sources: rec.sources.map(top), copies: rec.copies.map(top) }, (id) => made.get(id)!],
           ];
           return halves.map(([r, shapeOf]) => this.recutRecord(r, rec, shapeOf));
@@ -5236,6 +5484,7 @@ export class App implements ToolHost {
     const target = this.doc.get(targetId)!;
     const tools = toolIds.map((id) => this.doc.get(id)!);
     if (target.kind === "face" || tools.some((b) => b.kind === "face")) return this.applyFaceBoolean(op, target, tools, label, keep);
+    if (target.kind === "mesh" || tools.some((b) => b.kind === "mesh")) return this.applyMeshBoolean(op, target, tools, label, keep);
     // A heavy one (`background`) in the background kernel: the app stays live, the busy dialog's Stop ends it
     // (mended: the background kernel's result, valid there, can come back here failing the check — see mended)
     const result = mended(background && this.bgKernel.ready
@@ -5268,6 +5517,37 @@ export class App implements ToolHost {
     this.doc.commit(next, label);
     this.toast(extra.length ? `${label}: "${name}" split into ${parts.length} solids` : `${label}: ${name}`);
     return [targetId, ...extra.map((b) => b.id)];
+  }
+
+  /**
+   * Union / Subtract / Intersect with a mesh among them (Manifold — see meshBoolean): solids meshed first (their faces
+   * kept), the result a mesh in the target's place — the target's faces keep their numbers. The tools are used up
+   * (unless `keep`); pieces apart: one object each, largest first.
+   */
+  private applyMeshBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): number[] | null {
+    if (!manifoldReady()) throw new Error(`${label}: the mesh tools are still loading — try again in a moment`);
+    const asMesh = (b: Body): TriMesh => {
+      if (b.kind === "mesh") return b.shape;
+      if (b.kind !== "solid") throw new Error(notEditable(label, b));
+      return meshOfSolid(b.shape as Solid);
+    };
+    const res = meshBoolean(op, asMesh(target), tools.map(asMesh), [target, ...tools].map((b) => `"${b.name}"`));
+    if (!res) throw new Error(op === "intersect" ? "result is empty (they don't overlap)" : "result is empty");
+    const parts = meshPieces(res, `"${target.name}"`).map((r) => new TriMesh(r.positions, r.faceIds ?? null));
+    if (op === "union" && parts.length > 1) {
+      // (as for solids: one body is one piece — apart ones aren't joined)
+      this.toast(`"${target.name}" and ${tools.length === 1 ? `"${tools[0].name}"` : "the others"} don't touch — nothing to join`, "error");
+      return null;
+    }
+    const joined = [target, ...tools].map((b) => b.name).join("+");
+    const name = op === "union" ? (joined.length <= 60 ? joined : `${target.name} + ${tools.length} more`) : target.name;
+    // (a new body: a solid target can't become a mesh in place — see withShape)
+    const first: Body = { ...this.doc.makeBody(parts[0], "Mesh", "mesh"), name, ...(target.group ? { group: target.group } : {}), ...(target.look ? { look: target.look } : {}) };
+    const extra = parts.slice(1).map((m) => inGroupOf(this.doc.makeBody(m, name, "mesh"), target));
+    const removed = new Set(keep ? [] : tools.map((b) => b.id));
+    this.doc.commit(this.doc.bodies.filter((b) => !removed.has(b.id)).flatMap((b) => (b.id === target.id ? [first, ...extra] : [b])), label);
+    this.toast(extra.length ? `${label}: "${name}" split into ${parts.length} meshes` : `${label}: ${name} (a mesh)`);
+    return [first.id, ...extra.map((b) => b.id)];
   }
 
   /**
@@ -8643,6 +8923,47 @@ export class App implements ToolHost {
     this.toast(allSoft ? `${n} edge${n > 1 ? "s" : ""} drawn dark again` : `${n} edge${n > 1 ? "s" : ""} made soft — drawn in the solid's colour · select them and Ctrl+H again: dark`);
   }
 
+  /**
+   * Convert to mesh: the selected solids made triangle meshes (one undo step) — name, group and look kept, and their faces
+   * (so their edges: Cut, Fillet, Chamfer go on on the mesh — see meshops.ts). Meshed at STL export's Fine quality, gaps
+   * closed (see meshOfSolid).
+   */
+  private convertToMesh(): void {
+    const ids = this.selectedBodyIds().filter((id) => this.doc.get(id)?.kind === "solid");
+    if (!ids.length) return this.toast("Convert to mesh: select one or more solids", "error");
+    void this.convertToMeshAsk(ids);
+  }
+
+  /** The quality asked first (Draft / Normal / Fine — curves keep it for good), then converted behind the busy dialog. */
+  private async convertToMeshAsk(ids: number[]): Promise<void> {
+    const solids = ids.map((id) => this.doc.get(id)!.shape as Solid);
+    const big = solids.reduce((n, s) => n + s.faces.length, 0) > 150 || solids.some((s) => !isPolyhedral(s) && s.faces.some((f) => f.geomType === "BSPLINE_SURFACE"));
+    const q = await this.stlQualityDialog(solids, "mesh", {
+      title: `Convert to mesh solid — quality`,
+      button: "Convert",
+      key: MESH_QUALITY_KEY,
+      start: { tolerance: 0.005, angle: 3 },
+      note: "Curves keep this smoothness for good — a mesh can't be made finer later. Finer: smoother, but heavier to work on (Fillet, Sand) and bigger files.",
+      hints: ["light, curves faceted", "smooth enough for most prints", "smoothest curves — heavy on big parts"],
+      countOnAsk: big,
+    });
+    if (!q) return;
+    this.runBusy(true, `Converting ${ids.length > 1 ? `${ids.length} solids` : `"${this.doc.get(ids[0])?.name ?? ""}"`} to a mesh…`, () => this.convertToMeshNow(ids, q));
+  }
+
+  private convertToMeshNow(ids: number[], q: StlQuality): void {
+    if (ids.some((id) => this.doc.get(id)?.kind !== "solid")) return; // (changed meanwhile)
+    const made = new Map<number, Body>();
+    for (const id of ids) {
+      const b = this.doc.get(id)!;
+      made.set(id, { ...this.doc.makeBody(meshOfSolid(b.shape as Solid, q), "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) });
+    }
+    this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), "Convert to mesh");
+    this.setMode("body");
+    this.setSelection([...made.values()].map((b) => ({ kind: "body", body: b.id, id: 0 })));
+    this.toast(`${ids.length > 1 ? `${ids.length} solids` : made.get(ids[0])!.name} made a mesh — its faces and edges kept: Cut, Fillet, Chamfer and booleans go on on it`);
+  }
+
   /** Ctrl+Shift+G: the groups of the selected objects are taken apart (the objects stay). */
   private ungroupSelected(): void {
     const groups = new Set(this.selectedBodyIds().map((id) => this.doc.get(id)?.group).filter((g): g is string => !!g));
@@ -9409,7 +9730,7 @@ export class App implements ToolHost {
         hints = b?.kind === "face"
           ? `${job("op.pushpull", "P", "push/pull into a new solid")} · ${job("xf.move", "G", "move")} · ${job("xf.rotate", "R", "rotate")} · ${job("xf.scale", "S", "scale")}`
           : b?.kind === "mesh"
-          ? `${job("xf.move", "G", "move")} · ${job("xf.rotate", "R", "rotate")} · ${job("xf.scale", "S", "scale")} · ${job("edit.duplicate", "Shift+D", "duplicate")} · File → Export STL (exported with the solids)<br>A mesh can't be edited (no faces or edges)`
+          ? `${job("xf.move", "G", "move")} · ${job("xf.rotate", "R", "rotate")} · ${job("xf.scale", "S", "scale")} · ${job("op.cut", "C", "cut by guide")} · ${job("op.fillet", "F", "fillet all edges")} · ${job("edit.duplicate", "Shift+D", "duplicate")}<br>A mesh: its edges (Edge mode) filleted / chamfered, cut, booleans — no Push/Pull, Shell, exact sizes`
           : `${job("xf.move", "G", "move")} · ${job("xf.rotate", "R", "rotate")} · ${job("xf.scale", "S", "scale")} · ${job("op.cut", "C", "cut by guide")} · ${job("op.fillet", "F", "fillet all edges")} · ${job("edit.duplicate", "Shift+D", "duplicate")}`;
         if (b?.group) hints += `<br>Double-click it: its whole group (${escapeHtml(b.group)})`;
       } else {
@@ -9621,7 +9942,7 @@ export class App implements ToolHost {
       ["Modify menu", "Sweep: a flat face (the profile) runs along a path or guide line into a solid — a flat ring (Offset → Make ring) makes a tube. Uses what is selected (a face, a path, a guide line); the panel then waits: click the profile face and the path / guide line (what a click would pick lights up). The profile moves onto the nearest end of the path, square to it (Turn profile: its angle round the path; Profile size %: sweep it smaller or larger, the face itself stays; End size % makes the far end smaller / larger, evenly on the way — a spout along a curved path; a straight path: Twist ° turns it evenly on the way — a propeller blade); one already sitting on the path end stays put (tick Centre to centre it). Corners: sharp or round where a path turns."],
       ["O with edges selected", "Offset edges: new flat strip centred on the selected straight edges, the distance to each side, in the plane of the adjacent face (tick “Other face” for the other plane); closed loops of edges (a circle, a whole outline with arcs) give a ring on each: Distance + outside the loop, − inside (3 mm to start; curved edges: closed loops only)"],
       ["Toolbar → Guide line", `Guide line: click a reference edge, slide across a face (type / Tab: distance, %, count), Enter adds — or click two points (corners / midpoints / centres; Ctrl: edges, guides, axes) for a guide between them (in Top / Front / Right view: click anywhere — on a face, or on the grid) — near an X / Y / Z direction it locks on (red / green / blue) · click a guide + Del removes · more than 4 at once (Count): one group in the Bodies panel — click it to select them all (Del removes), the eye hides them · ${this.viewport.autoSnap ? "tools snap to guides" : "Ctrl snaps to guides"}`],
-      ["Shift+U · − · Shift+I  (also Num+ · Shift+S)", "Union · Subtract · Intersect (first selected = target) — or right-click one of the selected: a menu with them, that one the target (Subtract takes the others away from it)"],
+      ["Shift+U · − · Shift+I  (also Num+ · Shift+S)", "Union · Subtract · Intersect (first selected = target)"],
       ["+ (Shift+=)", "Label: click the point the arrow points at, then where its text goes — it reads \"Label\"; double-click the text to type your own (Enter done, Esc keeps the old) · click its text + Del removes it"],
             ["=", "Measure: click 2 points for the length (ΔX ΔY ΔZ, slope; off a corner or edge the 2nd point locks onto X / Y / Z when moved nearly along it), a 3rd for the angle at the 2nd — shown in the corner panel; Esc clears a result, Esc again (or Cancel) exits · Tab: add a dimension — of the angle (3 points clicked; move to size its arc), of the length between the 2 clicked points, or (none clicked) of the straight edge under the cursor, or the radius of the circle / arc under it (move to set its distance, or where a radius points, click to place; click its text + Del removes it) · hover a point (corner / midpoint / centre: X Y Z), an edge (length; circle / arc: radius, Ø, angle) or a face (area; rectangle sides, cylinder radius / height, sphere radius...) · Esc done"],
       ["G · R", "Move · Rotate gizmo — while moving, click a round edge (circle / arc): slide along its axis (a dashed line) — or a slanted straight edge: slide along it, the blue arrow in mm steps, Tab: the distance along it"],
@@ -10248,15 +10569,22 @@ export class App implements ToolHost {
    * STL quality before exporting: Draft / Normal / Fine presets or custom values, with the
    * resulting triangle count and file size. Remembers the last choice. Null if cancelled.
    */
-  private stlQualityDialog(solids: (Solid | TriMesh)[], format = "STL"): Promise<StlQuality | null> {
+  /**
+   * Draft / Normal / Fine / custom mesh quality, with a triangle count — STL / 3MF export's, and (`opts`) Convert to
+   * mesh's: its own title, button, note, remembered choice, hints; its count only on asking for a big solid (meshing a
+   * car body at Fine to count is a job in itself, each time a preset is clicked).
+   */
+  private stlQualityDialog(solids: (Solid | TriMesh)[], format = "STL", opts?: { title: string; button: string; key: string; start: StlQuality; note: string; hints: [string, string, string]; countOnAsk: boolean }): Promise<StlQuality | null> {
+    const hints = opts?.hints ?? ["quick test prints, previews", "most 3D printing", "resin printers, smooth curves"];
     const PRESETS: { name: string; q: StlQuality; hint: string }[] = [
-      { name: "Draft", q: { tolerance: 0.1, angle: 15 }, hint: "quick test prints, previews" },
-      { name: "Normal", q: { tolerance: 0.02, angle: 8 }, hint: "most 3D printing" },
-      { name: "Fine", q: { tolerance: 0.005, angle: 3 }, hint: "resin printers, smooth curves" },
+      { name: "Draft", q: { tolerance: 0.1, angle: 15 }, hint: hints[0] },
+      { name: "Normal", q: { tolerance: 0.02, angle: 8 }, hint: hints[1] },
+      { name: "Fine", q: { tolerance: 0.005, angle: 3 }, hint: hints[2] },
     ];
-    let last: StlQuality = PRESETS[1].q;
+    const KEY = opts?.key ?? STL_QUALITY_KEY;
+    let last: StlQuality = opts?.start ?? PRESETS[1].q;
     try {
-      const saved = JSON.parse(localStorage.getItem(STL_QUALITY_KEY) ?? "null") as StlQuality | null;
+      const saved = JSON.parse(localStorage.getItem(KEY) ?? "null") as StlQuality | null;
       if (saved && saved.tolerance > 0 && saved.angle > 0) last = saved;
     } catch {
       // keep Normal
@@ -10267,13 +10595,14 @@ export class App implements ToolHost {
       dlg.id = "props-dlg";
       dlg.noValidate = true;
       dlg.innerHTML =
-        `<h4>Export ${format} — quality</h4>` +
+        `<h4>${opts ? escapeHtml(opts.title) : `Export ${format} — quality`}</h4>` +
+        (opts ? `<div class="op-note">${escapeHtml(opts.note)}</div>` : "") +
         `<div class="stl-presets">${PRESETS.map((p, i) => `<label class="stl-preset"><input type="radio" name="preset" value="${i}"><span><b>${p.name}</b> <small>${p.q.tolerance} mm · ${p.q.angle}° — ${p.hint}</small></span></label>`).join("")}` +
         `<label class="stl-preset"><input type="radio" name="preset" value="custom"><span><b>Custom</b></span></label></div>` +
         `<label><span>Surface accuracy (mm)</span><input type="number" data-k="tolerance" step="0.005" min="0.0005"></label>` +
         `<label><span>Angle (°)</span><input type="number" data-k="angle" step="1" min="0.5"></label>` +
         `<div class="stl-estimate">…</div>` +
-        `<div class="op-buttons"><button type="button" class="btn" data-act="cancel">Cancel</button><button type="submit" class="btn primary">Export…</button></div>`;
+        `<div class="op-buttons"><button type="button" class="btn" data-act="cancel">Cancel</button><button type="submit" class="btn primary">${opts ? escapeHtml(opts.button) : "Export…"}</button></div>`;
       const radios = [...dlg.querySelectorAll<HTMLInputElement>("input[name=preset]")];
       const tol = dlg.querySelector<HTMLInputElement>("input[data-k=tolerance]")!, ang = dlg.querySelector<HTMLInputElement>("input[data-k=angle]")!;
       const est = dlg.querySelector<HTMLElement>(".stl-estimate")!;
@@ -10284,18 +10613,29 @@ export class App implements ToolHost {
       let timer = 0;
       const estimate = () => {
         clearTimeout(timer);
+        if (opts?.countOnAsk) {
+          // (a big solid: counted only when asked)
+          est.innerHTML = `<button type="button" class="btn" data-act="count">Count triangles</button>`;
+          est.querySelector("button")!.addEventListener("click", () => {
+            est.textContent = "…";
+            setTimeout(count, 30);
+          });
+          return;
+        }
         est.textContent = "…";
-        timer = window.setTimeout(() => {
-          const q = read();
-          if (!q) return void (est.textContent = "Accuracy ≥ 0.0005 mm, angle 0.5–60°");
-          try {
-            const n = stlTriangleCount(solids, q);
-            const mb = (84 + 50 * n) / 1e6;
-            est.textContent = `≈ ${n.toLocaleString()} triangles · ${mb < 0.1 ? `${Math.max(1, Math.round(mb * 1000))} KB` : `${mb.toFixed(1)} MB`}`;
-          } catch (e) {
-            est.textContent = errorMessage(e);
-          }
-        }, 250);
+        timer = window.setTimeout(count, 250);
+      };
+      const count = () => {
+        const q = read();
+        if (!q) return void (est.textContent = "Accuracy ≥ 0.0005 mm, angle 0.5–60°");
+        try {
+          const n = stlTriangleCount(solids, q);
+          // (a mesh in the .yddd file: 36 bytes a triangle + its face number, as base64 text)
+          const mb = opts ? (n * 40 * 4) / 3 / 1e6 : (84 + 50 * n) / 1e6, size = mb < 0.1 ? `${Math.max(1, Math.round(mb * 1000))} KB` : `${mb.toFixed(1)} MB`;
+          est.textContent = `≈ ${n.toLocaleString()} triangles · ${opts ? `about ${size} in the file` : size}`;
+        } catch (e) {
+          est.textContent = errorMessage(e);
+        }
       };
       const show = (q: StlQuality) => {
         tol.value = String(q.tolerance);
@@ -10316,7 +10656,7 @@ export class App implements ToolHost {
         e.preventDefault();
         const q = read();
         if (!q) return this.toast("STL quality: accuracy at least 0.0005 mm, angle 0.5–60°", "error");
-        localStorage.setItem(STL_QUALITY_KEY, JSON.stringify(q));
+        localStorage.setItem(KEY, JSON.stringify(q));
         close(q);
       });
       dlg.querySelector("[data-act=cancel]")!.addEventListener("click", () => close(null));
@@ -10463,6 +10803,16 @@ export class App implements ToolHost {
   }
 }
 
+/**
+ * A solid as a mesh for the mesh tools: at `quality` (Convert asks; Fine otherwise — curves stay as smooth for good, a
+ * mesh can't be made finer later), its faces kept, and the gaps a tolerant solid leaves (B-spline faces meeting up to ~0.5 mm apart, each
+ * meshed from its own surface) zipped shut — the mesh tools need a closed mesh.
+ */
+function meshOfSolid(shape: Solid, quality: StlQuality = { tolerance: 0.005, angle: 3 }): TriMesh {
+  const m = solidToMesh(shape, quality), closed = closeGaps(m);
+  return closed ? new TriMesh(closed.positions, closed.faceIds) : m;
+}
+
 // ================================================================ bootstrap
 
 /** Start-up timing (the clock time, ms), in the console — YDDD_STARTUP=1 prints them in the terminal, from the app's start. */
@@ -10474,13 +10824,15 @@ async function boot(): Promise<void> {
     startupMark("page loaded");
     await initKernel();
     startupMark("kernel ready");
+    // Manifold (the mesh tools) loads meanwhile — not waited for
+    manifoldModule({ locateFile: () => manifoldWasm }).then(useManifold, (e) => console.warn("Manifold (mesh tools) didn't load:", e));
     inchFields();
     const app = new App();
     startupMark("window built");
     requestAnimationFrame(() => requestAnimationFrame(() => startupMark("first frame")));
     (window as unknown as { ydddApp: App }).ydddApp = app; // handy for debugging in DevTools
     (window as unknown as { ydddAgent: Agent }).ydddAgent = new Agent(app); // AI agents (MCP): main.ts's agent port calls it
-    (window as unknown as { ydddKernel: object }).ydddKernel = { selectByName, scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps }; // used by the tests and npm run bench:ops
+    (window as unknown as { ydddKernel: object }).ydddKernel = { selectByName, scrapeSurface, scrapeSplit, extendPath, extendEnds, shellSharpEdges, thickenFaces, loftOutlines, loftPipe, guideSpans, offsetFaces, offsetFacesQuick, sideWallFaceIds, facesBorderEdgeIds, curveFacesOnto, linkSimilarCopies, liesOnSolid, edgeFaceIds, closeShapes, pathEnds, lineWire, probePoints, isValidShape, serializeShape, deserialize, rotateShape, translateShape, scaleShape, pushPull, makeCylinder, makeCone, sweepFace, pointCenter, pullToPoint, solidTips, roundTip, tipRadiusMax, gridfinityBin, gridfinityBaseplate, boltSolid, nutSolid, threadCutter, labelledCutter, nutTrap, METRIC_SIZES, guidePlaneNormal, roughBounds, optimalBounds, wrappedTextFaces, makeBox, importStl, parseStl, exportStl, importStep, exportStep, solidVolume, faceInfo, booleanOp, tessellate, splitFaceByLine, makeCircleFace, makeRectFace, makePolygonFace, makeTextFaces, loadTextFont, BUILT_IN_FONTS, boxFromFace, boxLid, boxDividers, offsetRing, roundSome, meshForExport, write3mf, revolveFace, extrudeFace, extrudeFaceScaled, edgeLoopFace, offsetFace, makeSphereAt, mirrorShape, sketchPath, filletEdges, chamferEdges, shellSolid, shellWallReport, sectionShell, beltFace, splitByPlane, solidPieces, roundRim, resizeRounds, fillRounds, holeAt, edgeChain, circleOf, fillHoles, resizeHoles, seamEdgeIds, smoothSurfaceFaces, standInTessellation, needsBackgroundMesh, lastShellSteps: () => shellSteps, meshops: { manifoldReady, meshEdges, cutMesh, roundMeshEdges, meshBoolean, meshPieces, solidToMesh, sandMesh, closeGaps } }; // used by the tests and npm run bench:ops
     loading.remove();
     const stress = Number(new URLSearchParams(location.search).get("stress"));
     if (stress > 0) app.loadStressScene(Math.min(stress, 50000));

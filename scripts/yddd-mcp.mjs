@@ -110,8 +110,13 @@ const GUIDE = {
 - Prefer Scrape over booleans: start from a box, then edit scrape with a blade path slid along a straight route — the side profile along Y, the cross-section along X, the plan corners along Z. Each scrape keeps the largest piece. Smooth curves through evenly spaced points (uneven spacing wobbles).
 - OpenCascade booleans on bodies with many curved faces often fail or come back empty — avoid intersect / subtract of two complex solids. Simple prisms and cylinders cut from them are fine.
 - Panels on curved surfaces (windows, logos, grooves): edit emboss — project (straight along a view: its shape matches the picture) or wrap (round the surface at true lengths), raised or cut, join or apart.
-- Spiral grooves round a body: a route from create path with helix (rows straight from a drawing's helix table — exact, unlike points fitted with smooth), then scrape a small level circle blade along it (it doesn't turn, and a level circle looks the same from every side round an upright axis), or emboss wrap a slanted strip (even depth).
-- Thin shells: thicken a face (faces "facing +y" picks curved ones). offset grows / shrinks a whole solid (a fit's clearance).`,
+- Grooves round a body (a bottle's spirals and rings): emboss wrap cut — a flat strip drawn on plane "xz" (u = the distance round the surface, v = the height), wrapped at true lengths onto the surface at at = [x, y, z] (the strip's middle goes there), cut height deep. One strip per groove, one call each (save between). Reliable even on a body with many grooves.
+  - A spiral (a drawing's helix table): unrolled, a helix is a straight line — u from 0 to radius × turns × 2π, v up its height; a lens-shaped strip along it (width 0 at the ends, full in the middle) makes a groove tapering to points, as such drawings show (even depth).
+  - A ring all round (a wavy one: v = z0 − a·cos(n·u / r)): 4 strips, each a quarter round plus a little overlap, at 4 points 90° apart — one strip going (almost) all the way round is refused. Start each quarter where the wave repeats, so the same strip fits all four.
+  - Draw strip edges as { curve: [...] } through ~25 points, not as long point lists: a 100-point outline made ~100 faces per strip (~450 per ring) and every later cut got heavier until YDDD crashed.
+  - Scrape along a helix route (create path helix + a small level circle blade) cuts one or two grooves well (true round section, fading depth) — from about the third on a body OpenCascade's split fails ("not a valid solid", "nothing was cut"): use emboss wrap for more.
+- Thin shells: thicken a face (faces "facing +y" picks curved ones). offset grows / shrinks a whole solid (a fit's clearance).
+- Long builds with many cuts on one curved body: save after every few steps (a crash loses only what wasn't saved); cut a heavy body's light part alone — split it on a plane between the features, cut that half, union the halves again.`,
   from_picture: `Modelling from a picture
 - view with reference lays a straight-on picture over the front / right / top view; give scale (mm per px) + anchor { px, at } once measured, or let it fit the model's length.
 - A photo taken at an angle (a 3/4 view): view with reference.view { turn, up } — turn the view until the model sits like the photo, then compare the look (heightRatio near 1); sizes still from the straight-on views.
@@ -122,13 +127,17 @@ const GUIDE = {
   printing: `Before export
 - check together: the parts as one print — floating parts (not joined to the rest or the bed), size against the bed, overhang past 45°.
 - Parts must touch or overlap to print as one; a part buried inside another is flagged too.
-- split cuts a model in halves on a plane (print each flat); export .stl / .3mf / .step.`,
+- split cuts a model in halves on a plane (print each flat); export .stl / .3mf / .step.
+- A hollow vessel (a bottle, a vase): keep it a solid and print in the slicer's vase mode (one outer wall) — shell on a body with many curved faces (grooves) usually fails; for a real wall, shell the plain body first, then cut the grooves shallower than the wall.`,
   troubles: `When something fails
 - "nothing is left" from a boolean: the tools covered it all, or they didn't overlap (or OpenCascade missed) — try scrape or split instead.
 - Scrape refused: the blade must slide right through the solid; a blade with tiny jogs can twist — trace with a bigger tolerance.
 - A sketch with holes must keep the holes inside the outline.
 - "the result isn't a valid solid — X breaks it": X only touches the target face to face, or an edge runs exactly along one of the target's; make it overlap 0.1 mm or more (reach into the plate) and send the batch again.
-- Undo takes back one step (a whole batch is one step).`,
+- Undo takes back one step (a whole batch is one step).
+- A cut taking minutes, or YDDD's window crashing / restarting: the body has too many faces (check its count in scene) — save often; split it and cut the light half; draw strips with { curve } (see freeform). After a crash: open the saved file and go on.
+- "Maximum call stack size exceeded" on union / check of big solids built up through a long session, or after it "operation does not support unaligned accesses": OpenCascade's memory is broken — save, restart YDDD (quit, then any call starts it), open the file and send the step again (the same parts read back from the file join fine).
+- A face drawn with a hole (see-through) but check fine: only the screen's quick mesh — the export is whole.`,
 };
 
 const P2 = { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 };
@@ -175,7 +184,7 @@ const TOOLS = [
       "pushpull {target, face, distance} (a flat face object: extruded into a solid);",
       "union / subtract / intersect {target, tools[], keepTools} (tools are used up unless keepTools);",
       "move {target, by}; rotate {target, angle, axis, center}; scale {target, factor (number or [x,y,z]), center}; mirror {target, point, normal, copy=true, name};",
-      "copy {target, by, name}; shell {target, open (faces left open), thickness};",
+      "copy {target, by, name}; shell {target, open (faces left open), thickness} — a mesh too: open top / +x … or face ids, none = a sealed hollow; made the slicer way, the inside clean in layers (layer mm, at most and by default thickness / 2);",
       "sweep {profile (face object), path, name}; loft {outlines[] (closed paths / face objects in order), smooth, name};",
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
       "thicken {target, faces, thickness, side: out | in | both, name} — faces of a solid (e.g. a scraped curved face) or a face object made into a new solid shell;",

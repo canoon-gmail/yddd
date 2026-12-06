@@ -8,6 +8,7 @@ YDDD's own code is MIT (see `LICENSE`). It ships with these parts, each under it
 | replicad-opencascadejs (the OCCT wasm build setup) | `node_modules`, and the build `vendor/occt` is made from | LGPL-2.1 | `licenses/LGPL-2.1.txt` |
 | replicad | `node_modules` | MIT, © QuaroTech Sàrl | `licenses/replicad-MIT.txt` |
 | Three.js | `node_modules` | MIT, © three.js authors | `licenses/three-MIT.txt` |
+| Manifold (manifold-3d, mesh booleans), built to WebAssembly | `node_modules` | Apache-2.0, © The Manifold Authors | `licenses/manifold-Apache-2.0.txt` |
 | Noto Sans / Serif / Sans Thai fonts | `vendor/fonts` | SIL Open Font License 1.1, © Google LLC | `licenses/OFL-1.1.txt` |
 | Pacifico font | `vendor/fonts` | SIL Open Font License 1.1, © 2018 The Pacifico Project Authors | `licenses/OFL-1.1.txt` |
 | Lobster font | `vendor/fonts` | SIL Open Font License 1.1, © 2010 The Lobster Project Authors, Reserved Font Name "Lobster" | `licenses/OFL-1.1.txt` |

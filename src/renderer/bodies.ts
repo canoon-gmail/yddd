@@ -49,8 +49,8 @@ export function movedDims(dims: readonly Dimension[], moves: ReadonlyMap<number,
   });
 }
 
-/** Why an editing command can't run on a mesh body (an imported STL). */
-export const meshOnly = (action: string, name: string) => `${action}: "${name}" is a mesh (imported STL) — it can be moved, rotated, scaled, copied and exported, not edited`;
+/** Why an editing command can't run on a mesh body (an imported STL, a converted solid). */
+export const meshOnly = (action: string, name: string) => `${action}: "${name}" is a mesh — it can be moved, rotated, scaled, copied, cut, filleted, chamfered and joined (booleans), not edited this way`;
 /** Why an editing command can't run on a mesh or a path. */
 export const notEditable = (action: string, b: Body) =>
   b.kind === "path" ? `${action}: "${b.name}" is a path (open lines from a sketch) — it can be moved, rotated, scaled, copied and deleted, not edited` : meshOnly(action, b.name);

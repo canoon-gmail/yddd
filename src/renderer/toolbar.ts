@@ -122,9 +122,12 @@ export const NOT_RECENT = new Set(["Select", "History", "View", "X-ray"]);
  * Loft and Array copy have their own buttons in the viewport's corner.
  */
 export const NOT_RECENT_CMDS = new Set(["xf.move", "op.revolve", "edit.circular", "op.sweep", "op.loft", "op.scrape", "edit.array"]);
-export const RECENT_ITEMS = new Map(
-  TOOLBAR.filter((g) => !NOT_RECENT.has(g.title)).flatMap((g) => g.items.filter((it) => !NOT_RECENT_CMDS.has(it.cmd)).map((it) => [it.cmd, it] as const)),
-);
+/** Tools not on the toolbar that go into the recent strip once used (Sand: menu / "/" only). */
+const RECENT_EXTRA = [{ cmd: "op.sand", icon: "sand", label: "Sand" }];
+export const RECENT_ITEMS = new Map([
+  ...TOOLBAR.filter((g) => !NOT_RECENT.has(g.title)).flatMap((g) => g.items.filter((it) => !NOT_RECENT_CMDS.has(it.cmd)).map((it) => [it.cmd, it] as const)),
+  ...RECENT_EXTRA.map((it) => [it.cmd, it] as const),
+]);
 export const RECENT_MAX = 10;
 /** v2: the strip saved before "tool.line" became "tool.divideFace" is dropped (see loadRecent). */
 export const RECENT_KEY = "yddd.recentCmds.v2";
