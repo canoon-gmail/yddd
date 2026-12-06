@@ -115,7 +115,13 @@
       "target": [
         "zip"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "native/rustmesh/win",
+          "to": "rustmesh"
+        }
+      ]
     }
   },
   "dependencies": {

@@ -115,6 +115,7 @@ const GUIDE = {
   - A ring all round (a wavy one: v = z0 − a·cos(n·u / r)): 4 strips, each a quarter round plus a little overlap, at 4 points 90° apart — one strip going (almost) all the way round is refused. Start each quarter where the wave repeats, so the same strip fits all four.
   - Draw strip edges as { curve: [...] } through ~25 points, not as long point lists: a 100-point outline made ~100 faces per strip (~450 per ring) and every later cut got heavier until YDDD crashed.
   - Scrape along a helix route (create path helix + a small level circle blade) cuts one or two grooves well (true round section, fading depth) — from about the third on a body OpenCascade's split fails ("not a valid solid", "nothing was cut"): use emboss wrap for more.
+- A car / toy vehicle from a side view (~/cargreen.yddd): the side profile (hood, windshield, roof, rear deck — { curve }s) on "xz", extruded symmetric a little wider than the car; scrape along X with the cross-section (straight sides, the cabin leaning in, a rounded roof, rounded bottom edges); scrape along Z with the plan as a closed rounded rectangle (rounded corners); cylinders across subtracted for the wheel arches; wheels (a tire cylinder, its rims filleted, then a hub joined) and axles through the body, so wheels and body print as one; bumpers as filleted boxes reaching into the body; windows: emboss project, side both (both sides at once), raised 0.4 as separate glass panels; door lines: emboss project cut, a thin outline (0.4 wide) — colour each part.
 - Thin shells: thicken a face (faces "facing +y" picks curved ones). offset grows / shrinks a whole solid (a fit's clearance).
 - Long builds with many cuts on one curved body: save after every few steps (a crash loses only what wasn't saved); cut a heavy body's light part alone — split it on a plane between the features, cut that half, union the halves again.`,
   from_picture: `Modelling from a picture
@@ -123,17 +124,21 @@ const GUIDE = {
 - trace turns the thing's outline into a face or path: mode color for photos (told from the backdrop), mode dark + fill for line drawings (gaps shut, filled in); clean 3–12 px takes thin bits off (antennas, mirrors); tolerance 3–4 for a smoother Scrape blade; output top gives the upper edge as a blade (ends bottom: a front view down to the ground).
 - Measure, don't guess: trace … levels gives the picture's widths at heights; section … levels the model's — compare and fix the blade.
 - Several views of one drawing usually share a scale: measure one length in px and use the same mm per px for all.
-- look blows up a crop with a grid (px, or mm once scale + origin are given) — read positions from it instead of guessing from the whole sheet.`,
+- look blows up a crop with a grid (px, or mm once scale + origin are given) — read positions from it instead of guessing from the whole sheet.
+- trace mode color loses parts the colour of the backdrop: white / glassy windows on a white sheet left a car's cabin full of holes and its top edge useless. Then read the outline off a look grid (mm) and draw it — { curve } through the points — instead of tracing.
+- Set the anchor from trace's own across / up (the thing's extent in mm), not by eye: a car's ground guessed 20 px off put everything 4 mm too high.
+- view with reference needs a solid in the model to lay the picture over (paths alone: "nothing to compare with") — make the first solid, then compare.`,
   printing: `Before export
 - check together: the parts as one print — floating parts (not joined to the rest or the bed), size against the bed, overhang past 45°.
 - Parts must touch or overlap to print as one; a part buried inside another is flagged too.
 - split cuts a model in halves on a plane (print each flat); export .stl / .3mf / .step.
-- A hollow vessel (a bottle, a vase): keep it a solid and print in the slicer's vase mode (one outer wall) — shell on a body with many curved faces (grooves) usually fails; for a real wall, shell the plain body first, then cut the grooves shallower than the wall.`,
+- A hollow vessel (a bottle, a vase): the exact shell on a body with many curved faces (grooves) usually fails — make it a mesh (edit mesh, quality fine) and shell that (open top, thickness): the slicer's way in layers, clean inside, a part thinner than 2 walls (a thread) left solid; with one flat face (or a tube's two) open it runs in rustmesh — the grooved bottle in under a second. Or keep it solid and print in the slicer's vase mode (one outer wall).`,
   troubles: `When something fails
 - "nothing is left" from a boolean: the tools covered it all, or they didn't overlap (or OpenCascade missed) — try scrape or split instead.
 - Scrape refused: the blade must slide right through the solid; a blade with tiny jogs can twist — trace with a bigger tolerance.
 - A sketch with holes must keep the holes inside the outline.
 - "the result isn't a valid solid — X breaks it": X only touches the target face to face, or an edge runs exactly along one of the target's; make it overlap 0.1 mm or more (reach into the plate) and send the batch again.
+- fillet edges "all" on a solid made of several joined (a tire with its hub unioned on) can come out invalid without an error — only check shows it. Fillet the simple part first, then union; check together before export.
 - Undo takes back one step (a whole batch is one step).
 - A cut taking minutes, or YDDD's window crashing / restarting: the body has too many faces (check its count in scene) — save often; split it and cut the light half; draw strips with { curve } (see freeform). After a crash: open the saved file and go on.
 - "Maximum call stack size exceeded" on union / check of big solids built up through a long session, or after it "operation does not support unaligned accesses": OpenCascade's memory is broken — save, restart YDDD (quit, then any call starts it), open the file and send the step again (the same parts read back from the file join fine).
