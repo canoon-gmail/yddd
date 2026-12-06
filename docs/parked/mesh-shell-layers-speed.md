@@ -37,6 +37,22 @@ That test cut at an upright wall without the overlap — on a slope the overlap 
 - Progress: a dialog with the bands done (feedback: slow jobs show a progress dialog).
 - The final union of the bands + nothing else on the main thread; the subtract happens per band, in the workers.
 
+## First, cheapest: a one-sweep slicer (as slicers do — asked about Bambu Studio's speed, 2026-12-06)
+
+`sliced.slice(z)` per layer walks the whole mesh each time (the bottle: ~490 passes over 240k triangles). Instead:
+triangles sorted by their lowest Z once, a list of those crossing the current height kept while going up; each crossing
+triangle cut to a segment, the segments chained into closed outlines by the welded corners, handed to CrossSection
+(fill rule Positive) — everything after unchanged. The same outlines exactly (a slice is a slice), only found faster.
+Risks: corners exactly on the height (already sliced 1e-5 off), edges of 4 (surfaces touching, as Manifold leaves),
+meshes with gaps — outlines that don't close. So: a layer whose outlines don't close sliced by Manifold as now (never
+worse than today). Test: each layer's area against Manifold's slice on the box and the stadium. Gain unknown — how the
+142 s split between slicing and the final 3D subtract was never measured (no timing on the bottle here); if the
+subtract dominates, the parallel bands below matter more.
+
+Why Bambu Studio is so fast, for the record: it stays 2D (walls / infill / top-bottom are outline offsets, the output
+toolpaths, no 3D boolean), slices in one sweep, native C++ on all cores. For a hollow print alone the slicer needs no
+model: 0 % infill, N walls, bottom layers on, top off (or vase mode).
+
 ## Other speed-ups to weigh at the same time
 
 - Slice / offset once per Shell panel, reuse while only the thickness changes? (The slices don't depend on t; the

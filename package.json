@@ -89,6 +89,12 @@
           "name": "YDDD model",
           "mimeType": "application/x-yddd"
         }
+      ],
+      "extraResources": [
+        {
+          "from": "native/rustmesh/linux",
+          "to": "rustmesh"
+        }
       ]
     },
     "deb": {

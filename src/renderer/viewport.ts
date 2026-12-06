@@ -574,6 +574,7 @@ export class Viewport {
     this.renderOverlay();
     this.renderInset();
     this.placeLockIcons();
+    this.placeMeshTags();
     const key = this.camera.matrixWorld.elements.join() + this.camera.projectionMatrix.elements.join() + this.canvas.width + "x" + this.canvas.height;
     if (key !== this.viewKey) {
       this.viewKey = key;
@@ -1386,6 +1387,50 @@ export class Viewport {
       const off = !at || p.z < -1 || p.z > 1;
       el.style.display = off ? "none" : "";
       if (!off) el.style.transform = `translate(${((p.x + 1) / 2) * this.width}px, ${((1 - p.y) / 2) * this.height}px) translate(-50%, -50%)`;
+    }
+  }
+
+  /** Selected mesh bodies: a "Mesh" tag over the top of each. */
+  private meshTagBox: HTMLElement | null = null;
+  private meshTags: { el: HTMLElement; id: number }[] = [];
+
+  setMeshTags(ids: readonly number[]): void {
+    if (ids.length === this.meshTags.length && ids.every((id, i) => this.meshTags[i].id === id)) return;
+    if (!this.meshTagBox) {
+      this.meshTagBox = document.createElement("div");
+      this.meshTagBox.id = "mesh-tags";
+      this.canvas.parentElement!.appendChild(this.meshTagBox);
+    }
+    this.meshTagBox.innerHTML = "";
+    this.meshTags = ids.map((id) => {
+      const el = document.createElement("div");
+      el.className = "mesh-tag";
+      el.textContent = "Mesh";
+      el.style.background = `#${COLORS.mesh.toString(16).padStart(6, "0")}`; // (the mesh bodies' own colour)
+      this.meshTagBox!.appendChild(el);
+      return { el, id };
+    });
+    this.requestRender();
+  }
+
+  /** Keep the mesh tags above their bodies (after every render): across, the box's middle; up, its highest corner on screen. */
+  private placeMeshTags(): void {
+    const p = new THREE.Vector3();
+    for (const { el, id } of this.meshTags) {
+      const v = this.views.get(id);
+      // (the drawn box follows a body being moved: it's the geometry's own box times the body's matrix)
+      const box = v?.group.visible ? this.drawnBox(id) : null;
+      if (box) box.getCenter(p).project(this.camera);
+      const off = !box || p.z < -1 || p.z > 1;
+      el.style.display = off ? "none" : "";
+      if (off) continue;
+      const x = ((p.x + 1) / 2) * this.width;
+      let top = Infinity;
+      for (let k = 0; k < 8; k++) {
+        p.set(k & 1 ? box.max.x : box.min.x, k & 2 ? box.max.y : box.min.y, k & 4 ? box.max.z : box.min.z).project(this.camera);
+        top = Math.min(top, ((1 - p.y) / 2) * this.height);
+      }
+      el.style.transform = `translate(${x}px, ${top}px) translate(-50%, calc(-100% - 6px))`;
     }
   }
 

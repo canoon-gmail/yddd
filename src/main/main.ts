@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { startAgentPort } from "./agentPort";
 import { registerKernelHost } from "./kernelHost";
+import { registerRustmesh } from "./rustmesh";
 
 const RENDERER_DIR = path.join(__dirname, "..", "renderer");
 // Test runs keep their own settings / storage: they can run next to the user's open YDDD and leave its settings alone.
@@ -567,6 +568,7 @@ app.whenReady().then(async () => {
   takeSettings();
   // (the background kernel's own process, one per window: see kernelHost.ts)
   registerKernelHost(DEV_URL ?? "app://y3d/");
+  registerRustmesh();
   registerIpc();
   loadRecent();
   buildMenu();

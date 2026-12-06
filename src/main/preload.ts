@@ -38,6 +38,9 @@ contextBridge.exposeInMainWorld("yddd", {
    * comes as a "yddd-kernel-port" window message ("yddd-kernel-port:1" for slot 1… — see kernelWorker.ts).
    */
   kernelStart: (slot = 0) => ipcRenderer.send("kernel-start", slot),
+  /** rustmesh (see main/rustmesh.ts): whether its binary is there; one job — a raw-* mode, its request bytes → the answer's. */
+  rustmeshAvailable: () => ipcRenderer.invoke("rustmesh-available") as Promise<boolean>,
+  rustmeshRun: (mode: string, request: Uint8Array) => ipcRenderer.invoke("rustmesh-run", mode, request) as Promise<Uint8Array>,
   /** An extra kernel process ended (its job done). */
   kernelEnd: (slot: number) => ipcRenderer.send("kernel-end", slot),
   /** A background kernel process died on its own (not ended on purpose). */

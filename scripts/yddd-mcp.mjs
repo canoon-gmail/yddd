@@ -182,8 +182,8 @@ const TOOLS = [
       "Change objects (one undo step each). op:",
       "fillet / chamfer {target, edges, radius} (if they can't all be rounded together: one by one, the failed edges listed by their middle point);",
       "pushpull {target, face, distance} (a flat face object: extruded into a solid);",
-      "union / subtract / intersect {target, tools[], keepTools} (tools are used up unless keepTools);",
-      "move {target, by}; rotate {target, angle, axis, center}; scale {target, factor (number or [x,y,z]), center}; mirror {target, point, normal, copy=true, name};",
+      "union / subtract / intersect {target, tools[], keepTools} (tools are used up unless keepTools) — with a mesh among them: Manifold, solids meshed first, the result a mesh (pieces apart: one object each);",
+      "move {target, by}; rotate {target, angle, axis, center}; scale {target, factor (number or [x,y,z]), center}; mirror {target, point, normal, copy=true, name} — solids, paths and meshes alike (a mesh keeps its faces; scaling a shelled mesh scales its walls too);",
       "copy {target, by, name}; shell {target, open (faces left open), thickness} — a mesh too: open top / +x … or face ids, none = a sealed hollow; made the slicer way, the inside clean in layers (layer mm, at most and by default thickness / 2);",
       "sweep {profile (face object), path, name}; loft {outlines[] (closed paths / face objects in order), smooth, name};",
       "scrape {blade (path), route (path), targets?} — the blade slid along the route without turning cuts each solid it passes right through, the larger piece kept (like a clay loop tool: block out, then scrape the curves);",
@@ -194,6 +194,7 @@ const TOOLS = [
       "emboss {target, face (a flat face object: create sketch without extrude, or trace) or plane + outline, mode: project (straight along direction — default: as seen from the side the face faces; it looks exactly like the outline from there: windows off a side view; side: near | both) or wrap (round the surface at true lengths: a logo on a cup; at, faces, rotate), height (0.6 above the surface; project: its back as far into it, wrap: sink 0.2 — so it joins cleanly), cut (a recess instead), join (union into the target; else new objects: glass you can colour), name, keepFace} — a panel on a curved surface, even thickness;",
       "split {target, point, normal} — cut in two by a plane (print in halves), the normal's side a new object;",
       "lid {target (an open box), over (slips over) or a lip inside, thickness, lipDepth, lipWall, clearance 0.2}; dividers {target (an open box), columns, rows, wall, topGap};",
+      "mesh {target or [targets], quality: draft | normal | fine (default)} — solids made mesh solids (as Convert to mesh: faces and edges kept; one way — curves keep that smoothness): for the mesh tools (shell the slicer way, fillet, booleans with Manifold) when the exact ones get stuck;",
       "delete {target or [targets]}; rename {target, name}; color {target or [targets], color: \"#rrggbb\"}.",
       SELECT,
     ].join(" "),
@@ -201,7 +202,8 @@ const TOOLS = [
       type: "object",
       required: ["op"],
       properties: {
-        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "hole", "emboss", "split", "lid", "dividers", "delete", "rename", "color"] },
+        op: { enum: ["fillet", "chamfer", "pushpull", "union", "subtract", "intersect", "move", "rotate", "scale", "mirror", "copy", "shell", "sweep", "loft", "scrape", "thicken", "array", "circular", "offset", "hole", "emboss", "split", "lid", "dividers", "mesh", "delete", "rename", "color"] },
+        quality: { enum: ["draft", "normal", "fine"] },
         target: {}, tools: {}, keepTools: { type: "boolean" }, edges: {}, face: {}, faces: {}, open: {},
         color: { type: "string" }, radius: { type: "number" }, distance: { type: "number" }, thickness: { type: "number" }, side: { enum: ["out", "in", "both"] },
         by: V3, diameter: { type: "number" }, depth: { description: 'mm, or "wall" (hole: the first wall only)' }, thread: { type: "string" }, fit: { enum: ["printed", "tap", "insert", "clearance"] }, tip: {}, countersink: { type: "object" }, counterbore: { type: "object" }, pattern: { type: "object", properties: { circle: { type: "object", properties: { radius: { type: "number" }, count: { type: "number" }, start: { type: "number" } } } } }, mode: { enum: ["project", "wrap"] }, height: { type: "number" }, cut: { type: "boolean" }, join: { type: "boolean" }, direction: V3, side: { enum: ["near", "both"] }, at: { description: "[x,y,z] or a list of them" }, rotate: { type: "number" }, keepFace: { type: "boolean" }, sink: { type: "number" }, plane: {}, outline: { type: "array" }, offset: { type: "number" },
@@ -243,7 +245,7 @@ const TOOLS = [
   },
   {
     name: "section",
-    description: "Measure a cross-section of solids (Cut by guide's plane cut, nothing changed): the plane square to axis (x / y / z) at a value; returns per solid its area, extent across (u) and up (v) — x: u = Y, v = Z; y: u = X, v = Z; z: u = X, v = Y — and at each of levels (v values) the spans across: e.g. a car's width at several heights, a wall's thickness, whether a part fits.",
+    description: "Measure a cross-section of solids and meshes (Cut by guide's plane cut, nothing changed): the plane square to axis (x / y / z) at a value; returns per solid its area, extent across (u) and up (v) — x: u = Y, v = Z; y: u = X, v = Z; z: u = X, v = Y — and at each of levels (v values) the spans across: e.g. a car's width at several heights, a wall's thickness, whether a part fits.",
     inputSchema: { type: "object", required: ["axis", "at"], properties: { target: {}, axis: { enum: ["x", "y", "z"] }, at: { type: "number" }, levels: { type: "array", items: { type: "number" } } } },
   },
   {
@@ -258,7 +260,7 @@ const TOOLS = [
   },
   {
     name: "check",
-    description: "Ready to print? Per solid: valid, one piece (else the floating pieces, each with its size and centre — a sliver left between cuts: cut it out or join it), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
+    description: "Ready to print? Per solid or mesh (a mesh: closed — no gaps — instead of valid; holes: solids only): valid, one piece (else the floating pieces, each with its size and centre — a sliver left between cuts: cut it out or join it), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
     inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" }, holes: { type: "boolean" } } },
   },
   {

@@ -37,6 +37,8 @@ interface YDDDApi {
   closeNow(): void;
   /** A (fresh) background kernel process in `slot` (0: the background kernel): its channel comes as a "yddd-kernel-port" window message ("…:1" for slot 1…). */
   kernelStart(slot?: number): void;
+  rustmeshAvailable(): Promise<boolean>;
+  rustmeshRun(mode: string, request: Uint8Array): Promise<Uint8Array>;
   /** An extra kernel process ended (its job done). */
   kernelEnd?(slot: number): void;
   /** A background kernel process died on its own. */

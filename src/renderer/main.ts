@@ -228,7 +228,8 @@ import * as macros from "./macros";
 import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, swatchStyle, withTextOf, type DimMove } from "./bodies";
-import { closeGaps, cutMesh, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
+import { rustBoolean, rustShell } from "./rustmesh";
+import { closeGaps, cutMesh, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
 import { HISTORY_BYTES, SAVED_HISTORY, type SavedHistory, type SavedStep } from "./savefile";
 import { closeSymbols, openSymbols } from "./symbols";
 import { addImage, imagesOf, loadImages, PICTURE_TYPES, type PictureRecord } from "./picture";
@@ -1500,6 +1501,7 @@ export class App implements ToolHost {
 
   private refreshSelection(): void {
     this.viewport.setHighlight(this.located !== null ? [{ kind: "body", body: this.located, id: 0 }] : this.selection, this.hover);
+    this.viewport.setMeshTags(this.selectedBodyIds().filter((id) => this.doc.get(id)?.kind === "mesh"));
     this.updateDots();
     this.renderProps(); // (first: it sets the Bodies panel's height — the outliner scrolls a row to its middle)
     this.renderOutliner();
@@ -3470,15 +3472,15 @@ export class App implements ToolHost {
    * Shell on a mesh, the slicer's way (see shellLayers): the selected faces opened (none: a sealed hollow), walls
    * Thickness thick (always inward), the inside clean in layers; the preview is the real result.
    */
-  private meshShell(bodyId: number, ids: Set<number>): void {
-    if (!manifoldReady()) return this.toast("Shell: the mesh tools are still loading — try again in a moment", "error");
+  private meshShell(bodyId: number, ids: Set<number>, name: "Shell" | "Tube" = "Shell"): void {
+    if (!manifoldReady()) return this.toast(`${name}: the mesh tools are still loading — try again in a moment`, "error");
     const b0 = this.doc.get(bodyId);
-    if (b0?.kind !== "mesh" || !meshHasFaces(b0.shape)) return this.toast(`Shell: "${b0?.name}" is too big a mesh to find its faces in`, "error");
+    if (b0?.kind !== "mesh" || !meshHasFaces(b0.shape)) return this.toast(`${name}: "${b0?.name}" is too big a mesh to find its faces in`, "error");
     // The preview Shell's quick draft (Viewport.showGhostShell — instant); the layered shell, slow on a big mesh (the
     // bottle: tens of seconds), made only on Apply, behind the busy dialog
     this.startOp({
-      title: "Shell",
-      label: "Shell",
+      title: name,
+      label: name,
       note: ids.size ? "Preview: a quick draft — the clean layered inside is made on Apply" : "Sealed: a closed hollow inside — made on Apply (no preview)",
       fields: [{ key: "t", label: "Thickness (mm)", value: this.defaults.shell, step: 0.5, min: 0 }],
       compute: ({ t }) => {
@@ -3488,12 +3490,21 @@ export class App implements ToolHost {
           if (b?.kind !== "mesh") throw new Error("the mesh is gone");
           // (layers half the wall high, at least 0.2 mm)
           const res = shellLayers(b.shape, ids, t, `"${b.name}"`, Math.max(0.2, t / 2));
-          this.doc.replaceShapes(new Map([[bodyId, new TriMesh(res.positions, res.faceIds ?? null)]]), ids.size ? "Shell" : "Shell (sealed)");
+          this.doc.replaceShapes(new Map([[bodyId, new TriMesh(res.positions, res.faceIds ?? null)]]), ids.size ? name : "Shell (sealed)");
           if (!ids.size) this.toast("Shell: sealed — a closed hollow inside (no way in: slicers print it as is)");
           return { select: [bodyId] };
         };
-        // (the busy dialog painted before the work holds the app)
+        // (rustmesh first — one flat face opened: the same inside, seconds not minutes; else ours, the busy dialog painted
+        // before the work holds the app)
         const commitAsync = async () => {
+          const b = this.doc.get(bodyId);
+          if (b?.kind !== "mesh") throw new Error("the mesh is gone");
+          const fast = await rustShell(b.shape, ids, t, Math.max(0.2, t / 2));
+          if (fast) {
+            if (this.doc.get(bodyId) !== b) return null; // (changed meanwhile)
+            this.doc.replaceShapes(new Map([[bodyId, new TriMesh(fast.positions, fast.faceIds)]]), name);
+            return { select: [bodyId] };
+          }
           await new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0)));
           return commit();
         };
@@ -3511,6 +3522,12 @@ export class App implements ToolHost {
   private opTube(): void {
     const faces = this.selection.filter((s) => s.kind === "face");
     const b = faces.length === 1 ? this.doc.get(faces[0].body) : undefined;
+    if (b?.kind === "mesh") {
+      // (a mesh: the flat face facing back at the far end, both opened — the layered mesh Shell)
+      const other = meshTubeOtherEnd(b.shape, faces[0].id);
+      if (other === null) return this.toast("Tube: no flat face at the other end, facing the other way — select a flat end face", "error");
+      return this.meshShell(b.id, new Set([faces[0].id, other]), "Tube");
+    }
     if (!b || b.kind === "face" || b.kind === "path" || !isBrep(b)) return this.toast("Tube: select one flat end face of a solid (Face mode, key 2) — it and the face at the other end are opened", "error");
     const other = tubeOtherEnd(b.shape as Solid, faces[0].id);
     if (other === null) return this.toast("Tube: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
@@ -5484,7 +5501,7 @@ export class App implements ToolHost {
     const target = this.doc.get(targetId)!;
     const tools = toolIds.map((id) => this.doc.get(id)!);
     if (target.kind === "face" || tools.some((b) => b.kind === "face")) return this.applyFaceBoolean(op, target, tools, label, keep);
-    if (target.kind === "mesh" || tools.some((b) => b.kind === "mesh")) return this.applyMeshBoolean(op, target, tools, label, keep);
+    if (target.kind === "mesh" || tools.some((b) => b.kind === "mesh")) return await this.applyMeshBoolean(op, target, tools, label, keep);
     // A heavy one (`background`) in the background kernel: the app stays live, the busy dialog's Stop ends it
     // (mended: the background kernel's result, valid there, can come back here failing the check — see mended)
     const result = mended(background && this.bgKernel.ready
@@ -5524,14 +5541,17 @@ export class App implements ToolHost {
    * kept), the result a mesh in the target's place — the target's faces keep their numbers. The tools are used up
    * (unless `keep`); pieces apart: one object each, largest first.
    */
-  private applyMeshBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): number[] | null {
+  private async applyMeshBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): Promise<number[] | null> {
     if (!manifoldReady()) throw new Error(`${label}: the mesh tools are still loading — try again in a moment`);
     const asMesh = (b: Body): TriMesh => {
       if (b.kind === "mesh") return b.shape;
       if (b.kind !== "solid") throw new Error(notEditable(label, b));
       return meshOfSolid(b.shape as Solid);
     };
-    const res = meshBoolean(op, asMesh(target), tools.map(asMesh), [target, ...tools].map((b) => `"${b.name}"`));
+    // (rustmesh's exact booleans first — see rustmesh.ts; else Manifold)
+    const a = asMesh(target), bs = tools.map(asMesh);
+    const fast = await rustBoolean(op, a, bs);
+    const res = fast ? (fast.faceIds.length ? fast : null) : meshBoolean(op, a, bs, [target, ...tools].map((b) => `"${b.name}"`));
     if (!res) throw new Error(op === "intersect" ? "result is empty (they don't overlap)" : "result is empty");
     const parts = meshPieces(res, `"${target.name}"`).map((r) => new TriMesh(r.positions, r.faceIds ?? null));
     if (op === "union" && parts.length > 1) {

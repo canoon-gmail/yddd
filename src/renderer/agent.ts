@@ -9,14 +9,15 @@ import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine,
 import {
   booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
-  solidVolume, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
+  solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
 import { scanGrid } from "./scan";
 import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
 import { write3mf } from "./threemf";
 import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
-import { cutMesh, meshBoolean, meshFaceToward, shellLayers } from "./meshops";
+import { rustBoolean, rustShell } from "./rustmesh";
+import { closeGaps, cutMesh, meshBoolean, meshFaceToward, meshPieces, meshReport, meshSection, shellLayers } from "./meshops";
 import * as THREE from "three";
 import type { Viewport } from "./viewport";
 
@@ -494,7 +495,7 @@ export class Agent {
 
   private info(b: Body, detail = false): Args {
     const out: Args = { name: b.name, kind: b.kind };
-    const bb = b.kind === "mesh" ? null : (b.shape as Shape | Wire).boundingBox.bounds;
+    const bb = (b.shape as Shape | Wire | TriMesh).boundingBox.bounds;
     if (bb) out.box = { min: bb[0].map(r3), max: bb[1].map(r3), size: [0, 1, 2].map((k) => r3(bb[1][k] - bb[0][k])) };
     if (b.group) out.group = b.group;
     if (isBrep(b)) {
@@ -712,15 +713,27 @@ export class Agent {
       case "intersect": {
         const mt = this.body(a.target), mtools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.body(x));
         if (mt.kind === "mesh" || mtools.some((x) => x.kind === "mesh")) {
-          // (meshes: Manifold, as the app's mesh booleans — all of them meshes here)
-          const odd = [mt, ...mtools].find((x) => x.kind !== "mesh");
-          if (odd) throw new Error(`${op}: "${odd.name}" is a ${odd.kind} — with meshes, every object a mesh (convert it to a mesh first)`);
+          // (a mesh among them: Manifold, as the app's mesh booleans — solids meshed first at Fine, their faces kept and
+          // gaps closed; the result a mesh in the target's place, pieces apart one object each, largest first)
           if (!mtools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
-          const r = meshBoolean(op, mt.shape as TriMesh, mtools.map((x) => x.shape as TriMesh), [mt, ...mtools].map((x) => `"${x.name}"`));
-          if (!r) throw new Error(`${op}: nothing would be left`);
+          const asMesh = (x: Body): TriMesh => {
+            if (x.kind === "mesh") return x.shape;
+            if (x.kind !== "solid") throw new Error(`${op}: "${x.name}" is a ${x.kind} — solids and meshes only`);
+            return this.meshOfSolidBody(x);
+          };
+          // (rustmesh's, worked out just before by run — else Manifold)
+          const fast = this.fastBoolean;
+          this.fastBoolean = null;
+          const r = fast ? (fast.faceIds.length ? fast : null) : meshBoolean(op, asMesh(mt), mtools.map(asMesh), [mt, ...mtools].map((x) => `"${x.name}"`));
+          if (!r) throw new Error(op === "intersect" ? `${op}: nothing left — they don't overlap` : `${op}: nothing would be left`);
+          const parts = meshPieces(r, `"${mt.name}"`).map((x) => new TriMesh(x.positions, x.faceIds ?? null));
+          if (op === "union" && parts.length > 1) throw new Error(`union: "${mt.name}" and ${mtools.length === 1 ? `"${mtools[0].name}"` : "the others"} don't touch — nothing to join (overlap them a little)`);
+          // (a new body: a solid target can't turn into a mesh in place)
+          const first: Body = { ...this.doc.makeBody(parts[0], "Mesh", "mesh"), name: mt.name, ...(mt.group ? { group: mt.group } : {}), ...(mt.look ? { look: mt.look } : {}) };
+          const extra = parts.slice(1).map((m) => this.doc.makeBody(m, mt.name, "mesh"));
           const keep = !!a.keepTools;
-          this.doc.commit(this.doc.bodies.filter((x) => keep || !mtools.some((t) => t.id === x.id)).map((x) => (x.id === mt.id ? withShape(x, new TriMesh(r.positions, r.faceIds ?? null)) : x)), `AI: ${label}`);
-          return { changed: this.info(this.doc.get(mt.id)!), removed: keep ? [] : mtools.map((x) => x.name) };
+          this.doc.commit(this.doc.bodies.filter((x) => keep || !mtools.some((t) => t.id === x.id)).flatMap((x) => (x.id === mt.id ? [first, ...extra] : [x])), `AI: ${label}`);
+          return { changed: this.info(first), ...(extra.length ? { made: extra.map((x) => this.info(x)), note: `came apart: ${parts.length} pieces, largest first` } : {}), removed: keep ? [] : mtools.map((x) => x.name), by: fast ? "rustmesh" : "manifold" };
         }
         const b = this.solid(a.target);
         const tools = (Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.solid(x));
@@ -757,9 +770,9 @@ export class Agent {
       case "rotate":
       case "scale":
       case "mirror": {
+        // (a mesh too: its points moved — faces kept; a mirror turns its triangles round so it stays the right way out)
         const b = this.body(a.target);
-        if (b.kind === "mesh") throw new Error(`${op}: "${b.name}" is a mesh — not here yet`);
-        const g = b.shape as Shape | Wire;
+        const g = b.shape as Shape | Wire | TriMesh;
         const [lo, hi] = g.boundingBox.bounds, mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
         const s: Geom = op === "move" ? translateShape(g, vec(a.by, "by"))
           : op === "rotate" ? rotateShape(g, num(a.angle, "angle"), vec(a.center ?? mid, "center"), vec(a.axis ?? [0, 0, 1], "axis"))
@@ -770,8 +783,7 @@ export class Agent {
       }
       case "copy": {
         const b = this.body(a.target);
-        if (b.kind === "mesh") throw new Error(`copy: "${b.name}" is a mesh — not here yet`);
-        const s = a.by ? translateShape(b.shape as Shape | Wire, vec(a.by, "by")) : b.shape;
+        const s = a.by ? translateShape(b.shape as Shape | Wire | TriMesh, vec(a.by, "by")) : b.shape;
         return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
       }
       case "shell": {
@@ -1043,6 +1055,20 @@ export class Agent {
         this.doc.commit(this.doc.bodies.map((b) => (which.includes(b) ? { ...b, look: { ...b.look, color: color.toLowerCase() } } : b)), "AI: color");
         return { colored: which.map((b) => b.name) };
       }
+      case "mesh": {
+        // Convert to mesh (as the app's): solids made mesh solids at a quality — their faces kept, gaps closed
+        const qs: Record<string, { tolerance: number; angle: number }> = { draft: { tolerance: 0.1, angle: 15 }, normal: { tolerance: 0.02, angle: 8 }, fine: { tolerance: 0.005, angle: 3 } };
+        const q = qs[String(a.quality ?? "fine").toLowerCase()];
+        if (!q) throw new Error('mesh: quality — "draft", "normal" or "fine" (default)');
+        const list = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.solid(x));
+        const made = new Map<number, Body>();
+        for (const b of list) {
+          const m = solidToMesh(b.shape as Solid, q), closed = closeGaps(m);
+          made.set(b.id, { ...this.doc.makeBody(closed ? new TriMesh(closed.positions, closed.faceIds) : m, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) });
+        }
+        this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), `AI: ${label}`);
+        return { changed: [...made.values()].map((b) => ({ ...this.info(b), triangles: (b.shape as TriMesh).triangleCount })) };
+      }
       case "delete": {
         const gone = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.body(x));
         this.doc.commit(this.doc.bodies.filter((b) => !gone.includes(b)), "AI: delete");
@@ -1248,10 +1274,40 @@ export class Agent {
    */
   check(a: Args): Args {
     const bed = num(a.bed, "bed", 256);
-    const bodies = (a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => this.solid(x))) as ShapeBody[];
-    if (a.together) return this.checkTogether(bodies, bed);
+    // (solids and meshes: a mesh named, or every one when none are)
+    const picked = a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" || b.kind === "mesh") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => { const b = this.body(x); return b.kind === "mesh" ? b : this.solid(x); });
+    const bodies = picked.filter((b) => b.kind === "solid") as ShapeBody[], meshes = picked.filter((b) => b.kind === "mesh");
+    if (a.together) {
+      if (meshes.length) throw new Error(`check together: solids only for now — ${meshes.map((b) => `"${b.name}"`).join(", ")} a mesh`);
+      return this.checkTogether(bodies, bed);
+    }
+    if (a.holes && meshes.length && !bodies.length) throw new Error("check holes: solids only (round holes are read from exact faces) — a mesh has none to read");
     return {
-      objects: bodies.map((b) => {
+      objects: [...bodies.map((b) => this.checkSolid(b, bed, !!a.holes)), ...meshes.map((b) => this.checkMesh(b, bed))],
+    };
+  }
+
+  /** check for one mesh: closed (no gaps), its pieces (floating ones with size and centre), on the bed, fits, overhangs. */
+  private checkMesh(b: Body, bed: number): Args {
+    const m = b.shape as TriMesh, [lo, hi] = m.boundingBox.bounds, issues: string[] = [];
+    const r = meshReport(m, lo[2], `"${b.name}"`);
+    if (r.open) issues.push(`not closed — ${r.open} open edge${r.open === 1 ? "" : "s"} (gaps in the mesh: a slicer may refuse it or print it wrong)`);
+    const floats = (r.pieces ?? []).filter((x) => x.lo[2] > lo[2] + 0.05);
+    const where = floats.map((x) => ({ size: [0, 1, 2].map((k) => r3(x.hi[k] - x.lo[k])), center: [0, 1, 2].map((k) => r3((x.lo[k] + x.hi[k]) / 2)), volume: r3(x.volume) }));
+    if (floats.length) {
+      const tell = where.slice(0, 4).map((w) => `${w.size.join(" × ")} at (${w.center.join(", ")})`).join("; ");
+      issues.push(`${floats.length} of its ${r.pieces!.length} pieces float — not touching the bed: ${tell}${floats.length > 4 ? "; …" : ""}`);
+    }
+    if (Math.abs(lo[2]) > 0.01) issues.push(lo[2] > 0 ? `floats ${r3(lo[2])} mm above the bed` : `goes ${r3(-lo[2])} mm below the bed`);
+    if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
+    if (r.overhang > 1) issues.push(`${r3(r.overhang)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
+    return { name: b.name, kind: "mesh", triangles: m.triangleCount, ...(r.pieces && r.pieces.length > 1 ? { pieces: r.pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(r.volume), ok: !issues.length, issues };
+  }
+
+  /** check for one solid (see check). */
+  private checkSolid(b: ShapeBody, bed: number, withHoles: boolean): Args {
+    const a = { holes: withHoles };
+    return [b].map((b) => {
         const s = b.shape as Solid, [lo, hi] = s.boundingBox.bounds, issues: string[] = [];
         // (separate pieces all on the bed are fine — letters of a text; one not reaching down to the rest's bed floats)
         // (each floating piece told by its size and centre — a sliver left between two cuts, found without sections)
@@ -1288,8 +1344,7 @@ export class Agent {
           holes = { holes: list, summary: [...count].map(([k, n]) => `${n} × ${k}`).join(", ") || "no round holes" };
         }
         return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues, ...holes };
-      }),
-    };
+    })[0];
   }
 
   /**
@@ -1446,12 +1501,24 @@ export class Agent {
     const n = [0, 0, 0] as V3, point = [0, 0, 0] as V3;
     n[k] = 1;
     point[k] = at;
-    const targets = (a.target === undefined ? this.doc.bodies.filter((b) => b.kind === "solid") : (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.solid(x))) as ShapeBody[];
+    const targets = a.target === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" || b.kind === "mesh") : (Array.isArray(a.target) ? a.target : [a.target]).map((x) => { const b = this.body(x); return b.kind === "mesh" ? b : this.solid(x); });
     const out: Args[] = [];
     for (const b of targets) {
-      const [lo, hi] = b.shape.boundingBox.bounds;
+      const [lo, hi] = (b.shape as Shape | TriMesh).boundingBox.bounds;
       if (!(lo[k] < at && at < hi[k])) continue;
-      const { below } = splitByPlane(b.shape as Solid, point, n);
+      if (b.kind === "mesh") {
+        // (a mesh: its triangles cut straight — the lines and the area they close)
+        const { lines, area } = meshSection(b.shape, k, at);
+        if (!lines.length) continue;
+        const us = lines.flatMap((l) => [l[0][0], l[1][0]]), vs = lines.flatMap((l) => [l[0][1], l[1][1]]);
+        out.push({
+          name: b.name, area: r3(area),
+          across: [r3(Math.min(...us)), r3(Math.max(...us))], up: [r3(Math.min(...vs)), r3(Math.max(...vs))],
+          ...(Array.isArray(a.levels) ? { spans: spansOf(lines, a.levels.map((x) => num(x, "levels"))) } : {}),
+        });
+        continue;
+      }
+      const { below } = splitByPlane((b as ShapeBody).shape as Solid, point, n);
       if (!below) continue;
       const faces = below.faces.filter((f) => f.geomType === "PLANE" && (f.normalAt().normalized().toTuple() as V3)[k] > 0.999 && Math.abs((f.center.toTuple() as V3)[k] - at) < 1e-3);
       if (!faces.length) continue;
@@ -1678,6 +1745,44 @@ export class Agent {
     };
   }
 
+  /** A mesh boolean's result from rustmesh, worked out before edit (async) — edit's mesh branch takes it (null: Manifold). */
+  private fastBoolean: { positions: Float32Array; faceIds: Uint32Array } | null = null;
+
+  /** rustmesh's boolean of edit's args (solids meshed as edit does), or null when it can't (edit then uses Manifold). */
+  private async rustBooleanOf(a: Args): Promise<{ positions: Float32Array; faceIds: Uint32Array } | null> {
+    try {
+      const all = [this.body(a.target), ...(Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.body(x))];
+      if (all.some((x) => x.kind !== "mesh" && x.kind !== "solid") || all.length < 2) return null;
+      const meshes = all.map((x) => (x.kind === "mesh" ? x.shape : this.meshOfSolidBody(x)));
+      return await rustBoolean(a.op as "union" | "subtract" | "intersect", meshes[0], meshes.slice(1));
+    } catch (e) {
+      // (a refusal of rustmesh's own: said by edit's Manifold try too, or it works there)
+      console.warn("rustmesh boolean:", e);
+      return null;
+    }
+  }
+
+  private meshOfSolidBody(x: Body): TriMesh {
+    const m = solidToMesh(x.shape as Solid, { tolerance: 0.005, angle: 3 }), closed = closeGaps(m);
+    return closed ? new TriMesh(closed.positions, closed.faceIds) : m;
+  }
+
+  /** edit shell on a mesh: through rustmesh when it can (one flat face opened, installed), else as edit's (shellLayers). */
+  private async meshShellFast(a: Args): Promise<Args> {
+    const mb = this.body(a.target);
+    if (mb.kind !== "mesh" || a.open === undefined || a.layer !== undefined) return this.edit(a);
+    const dirs: Record<string, V3> = { top: [0, 0, 1], bottom: [0, 0, -1], "+z": [0, 0, 1], "-z": [0, 0, -1], "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0, -1, 0] };
+    // (one face: Shell; two facing opposite ways — a tube's ends: rustmesh's Tube)
+    const list = Array.isArray(a.open) ? a.open : [a.open];
+    if (list.length !== 1 && list.length !== 2) return this.edit(a);
+    const fs = list.map((x) => (typeof x === "number" ? x : dirs[String(x).toLowerCase()] ? meshFaceToward(mb.shape, dirs[String(x).toLowerCase()]) : null));
+    if (fs.some((f) => f === null)) return this.edit(a);
+    const t = num(a.thickness, "thickness");
+    const r = await rustShell(mb.shape, new Set(fs as number[]), t, Math.max(0.2, t / 2));
+    if (!r) return this.edit(a);
+    return { ...this.changed(mb, new TriMesh(r.positions, r.faceIds), "shell"), by: "rustmesh", ...(typeof r.report.elapsed_ms === "number" ? { ms: r.report.elapsed_ms } : {}) };
+  }
+
   /** One tool by name (a batch step, or call). */
   private async run(tool: string, a: Args): Promise<Args> {
     switch (tool) {
@@ -1685,7 +1790,22 @@ export class Agent {
       case "create":
         if (a.type === "text") await loadTextFont();
         return this.create(a);
-      case "edit": return this.edit(a);
+      case "edit":
+        // (Shell on a mesh: rustmesh first — async — see rustshell.ts)
+        if (a.op === "shell" && typeof a.target !== "object" && this.doc.bodies.some((b) => b.kind === "mesh" && (b.id === a.target || b.name.toLowerCase() === String(a.target ?? "").trim().toLowerCase()))) return await this.meshShellFast(a);
+        if (a.op === "union" || a.op === "subtract" || a.op === "intersect") {
+          const isMesh = (x: unknown) => this.doc.bodies.some((b) => b.kind === "mesh" && (b.id === x || b.name.toLowerCase() === String(x ?? "").trim().toLowerCase()));
+          if (isMesh(a.target) || (Array.isArray(a.tools) ? a.tools : [a.tools]).some(isMesh)) {
+            // (meshes: rustmesh's exact booleans first — async — handed to edit's mesh branch as the result)
+            this.fastBoolean = await this.rustBooleanOf(a);
+            try {
+              return this.edit(a);
+            } finally {
+              this.fastBoolean = null;
+            }
+          }
+        }
+        return this.edit(a);
       case "view": return await this.view(a);
       case "export": return await this.export(a);
       case "check": return this.check(a);

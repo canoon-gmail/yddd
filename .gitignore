@@ -10,3 +10,6 @@ birdhouse-tutorial.*
 # YouTube upload credentials (scripts/upload-youtube.mjs)
 client_secret*.json
 token.json
+
+# rustmesh binaries packed into releases (built in ~/rustmesh — scripts/rustmesh-bin.sh)
+native/

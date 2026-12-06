@@ -150,6 +150,8 @@ body.pro .op-help, body.pro #measure-panel .tip, body.pro #measure-panel .intro 
 #lock-icons { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
 .lock-icon { position: absolute; left: 0; top: 0; color: #fff; opacity: 0.45; filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.6)); }
 .lock-icon svg { width: 18px; height: 18px; display: block; }
+#mesh-tags { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
+.mesh-tag { position: absolute; left: 0; top: 0; padding: 1px 6px; border-radius: 4px; color: #2a1f3d; font-size: 11px; font-weight: 600; white-space: nowrap; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4); }
 .ol-array { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; display: flex; }
 .ol-array svg { width: 16px; height: 16px; }
 .ol-array.off { color: var(--muted); opacity: 0.45; }

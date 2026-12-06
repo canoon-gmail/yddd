@@ -1125,10 +1125,17 @@ export function meshPieces(m: RawMesh, what: string): RawMesh[] {
     for (const p of parts) p.delete();
     return [m];
   }
-  const out = parts.map((p) => ({ p, v: p.volume() })).sort((a, b) => b.v - a.v).map(({ p }) => fromManifold(p, keepOf(faces))!);
+  // (specks of no volume — a few degenerate triangles an imported mesh carries: ~/test7.yddd's car had one, 0 mm³, and
+  // its union with the bottle was refused as two pieces apart — dropped, as Cut drops them)
+  const all = parts.map((p) => ({ p, v: p.volume() })).sort((a, b) => b.v - a.v), tiny = SPECK * all.reduce((t, x) => t + Math.abs(x.v), 0);
+  const kept = all.filter(({ v }) => v > tiny);
+  const out = kept.map(({ p }) => fromManifold(p, keepOf(faces))!);
   for (const p of parts) p.delete();
-  return out;
+  return out.length ? out : [m];
 }
+
+/** A piece this small a part of the whole volume (or less) is a speck, not a piece. */
+const SPECK = 1e-7;
 
 // ---------------------------------------------------------------- Fillet / Chamfer
 
@@ -1278,7 +1285,112 @@ function cutter(kind: "fillet" | "chamfer", ch: Chain, r: number, face: number):
 
 // ---------------------------------------------------------------- booleans
 
+/**
+ * A mesh with its near-duplicate points collapsed (edges under `tol` mm — Manifold's simplify): an exact boolean's
+ * result (rustmesh) can keep two points 1e-6 mm apart where cuts cross, and the mesh tools weld at 1e-5 — Sand folded
+ * there and left the spot rough (the Sand test's notch, cut by rustmesh: an edge of 9.5e-7 mm). Faces kept.
+ */
+export function tidyMesh(m: RawMesh, tol: number, what: string): { positions: Float32Array; faceIds: Uint32Array } {
+  const faces = facesOf(m), man = toManifold(m, faces, what), lean = man.simplify(tol);
+  man.delete();
+  const out = fromManifold(lean, keepOf(faces));
+  lean.delete();
+  return out ?? { positions: m.positions, faceIds: faces };
+}
+
+// ---------------------------------------------------------------- Check / section (for the AI agents)
+
+/**
+ * A mesh's print report: edges used an odd number of times (gaps — an edge of 4 is surfaces touching, closed), its
+ * volume, its pieces (Manifold's decompose — null if it isn't closed), and the area facing down past ~45° not lying on
+ * the bed at `ground` (the same rule as the solids' check).
+ */
+export function meshReport(m: RawMesh, ground: number, what: string): { open: number; volume: number; pieces: { lo: V3; hi: V3; volume: number }[] | null; overhang: number } {
+  const P = m.positions, { verts, corners } = weld(P), nv = verts.length / 3;
+  let open = 0;
+  for (const tris of edgeTris(corners, nv).values()) if (tris.length % 2) open++;
+  let volume = 0, overhang = 0;
+  for (let i = 0; i < P.length; i += 9) {
+    volume += (P[i] * (P[i + 4] * P[i + 8] - P[i + 5] * P[i + 7]) - P[i + 1] * (P[i + 3] * P[i + 8] - P[i + 5] * P[i + 6]) + P[i + 2] * (P[i + 3] * P[i + 7] - P[i + 4] * P[i + 6])) / 6;
+    const n = cross([P[i + 3] - P[i], P[i + 4] - P[i + 1], P[i + 5] - P[i + 2]], [P[i + 6] - P[i], P[i + 7] - P[i + 1], P[i + 8] - P[i + 2]]), len = Math.hypot(...n);
+    // (45° itself prints: a little past it)
+    if (!(len > 0) || n[2] / len > -0.72) continue;
+    if (P[i + 2] < ground + 0.05 && P[i + 5] < ground + 0.05 && P[i + 8] < ground + 0.05) continue;
+    overhang += len / 2;
+  }
+  let pieces: { lo: V3; hi: V3; volume: number }[] | null = null;
+  if (!open) {
+    try {
+      const man = toManifold(m, facesOf(m), what), parts = man.decompose();
+      man.delete();
+      const all = parts.map((x) => {
+        const b = x.boundingBox(), v = x.volume();
+        x.delete();
+        return { lo: [b.min[0], b.min[1], b.min[2]] as V3, hi: [b.max[0], b.max[1], b.max[2]] as V3, volume: v };
+      }).sort((a, b) => b.volume - a.volume);
+      // (specks of no volume not counted — see meshPieces)
+      const tiny = SPECK * all.reduce((t, x) => t + Math.abs(x.volume), 0);
+      pieces = all.filter((x) => x.volume > tiny);
+    } catch {
+      pieces = null;
+    }
+  }
+  return { open, volume, pieces, overhang };
+}
+
+/**
+ * The mesh cut by the plane square to axis `k` (0 x, 1 y, 2 z) at `at`: each triangle across it gives a line from point
+ * to point, in the plane's (u, v) — u, v the other two axes in order — pointed round the cut by the triangle's normal,
+ * so the area adds up from the lines alone (no joining them into outlines: a hole's lines run the other way).
+ */
+export function meshSection(m: RawMesh, k: number, at: number): { lines: [[number, number], [number, number]][]; area: number } {
+  const P = m.positions, [ku, kv] = k === 0 ? [1, 2] : k === 1 ? [0, 2] : [0, 1], lines: [[number, number], [number, number]][] = [];
+  let twice = 0;
+  for (let i = 0; i < P.length; i += 9) {
+    const pts: V3[] = [];
+    for (let e = 0; e < 3; e++) {
+      const a = i + e * 3, c = i + ((e + 1) % 3) * 3, da = P[a + k] - at, dc = P[c + k] - at;
+      if ((da < 0 && dc >= 0) || (da >= 0 && dc < 0)) {
+        const s2 = da / (da - dc);
+        pts.push([P[a] + s2 * (P[c] - P[a]), P[a + 1] + s2 * (P[c + 1] - P[a + 1]), P[a + 2] + s2 * (P[c + 2] - P[a + 2])]);
+      }
+    }
+    if (pts.length !== 2) continue;
+    const n = cross([P[i + 3] - P[i], P[i + 4] - P[i + 1], P[i + 5] - P[i + 2]], [P[i + 6] - P[i], P[i + 7] - P[i + 1], P[i + 8] - P[i + 2]]);
+    const ek: V3 = [0, 0, 0];
+    ek[k] = 1;
+    // (the line's way round: along the triangle's normal × the plane's)
+    const d = cross(n, ek);
+    let [p, q] = pts;
+    if (dot(sub(q, p), d) < 0) [p, q] = [q, p];
+    const pu: [number, number] = [p[ku], p[kv]], qu: [number, number] = [q[ku], q[kv]];
+    lines.push([pu, qu]);
+    twice += pu[0] * qu[1] - qu[0] * pu[1];
+  }
+  return { lines, area: Math.abs(twice) / 2 };
+}
+
 // ---------------------------------------------------------------- Shell
+
+/**
+ * Tube's other end on a mesh: the flat face `faceId` (an end) — the outermost flat face facing the other way (see
+ * meshFaceToward), or null if the face isn't flat or nothing faces back.
+ */
+export function meshTubeOtherEnd(m: RawMesh, faceId: number): number | null {
+  const faces = facesOf(m), P = m.positions;
+  let n: V3 = [0, 0, 0], first: V3 | null = null;
+  for (let tr = 0; tr < faces.length; tr++) {
+    if (faces[tr] !== faceId) continue;
+    const u = triNormal(P, tr);
+    if (!u[0] && !u[1] && !u[2]) continue;
+    if (first && dot(first, u) < 0.9998) return null; // (not flat)
+    first ??= u;
+    n = add(n, u);
+  }
+  if (!first) return null;
+  const other = meshFaceToward(m, mul(unit(n), -1));
+  return other === faceId ? null : other;
+}
 
 /**
  * Shell the slicer's way: the mesh cut in layers `h` apart along Z; each layer's inside outline is where its
