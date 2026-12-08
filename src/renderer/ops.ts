@@ -86,7 +86,16 @@ export interface OpDrag {
   /** Shown with the value while dragging (default: % with a `unit`, else mm). */
   units?: string;
   mul?: string;
-  look?: "arrow" | "box" | "ring" | "grip";
+  look?: "arrow" | "box" | "ring" | "grip" | "square" | "plane";
+  /**
+   * Drawn as a gizmo, the size of the move one on screen: at `at` (else origin), a "square" look on an arm along `dir`
+   * (a line, GIZMO_PX long) — dragged, the value times how much further / nearer the head is than when grabbed; a "ring"
+   * at the middle, the same by the cursor's distance from it; a "plane" square between two arms (`dir` their diagonal,
+   * the other axis in `also`), the same along that diagonal (e.g. Scale: X / Y / Z, two axes, and even in 3D).
+   */
+  gizmo?: boolean;
+  /** A "plane" gizmo handle's two axes (unit): drawn as the move gizmo's plane squares, flat in their plane. */
+  plane?: [V3, V3];
   color?: string;
   line?: boolean;
   title?: string;

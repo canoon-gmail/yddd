@@ -1538,6 +1538,35 @@ export function meshFaceToward(m: RawMesh, dir: V3): number | null {
   return best;
 }
 
+/**
+ * A flat face's plane (Sketch on it, K): its middle (area-weighted), outward normal and reach (the farthest corner from
+ * the middle) — or null if the face isn't there or isn't flat (a curved face's facets).
+ */
+export function meshFlatFace(m: RawMesh, faceId: number): { center: V3; normal: V3; radius: number } | null {
+  const faces = facesOf(m), P = m.positions;
+  let n: V3 = [0, 0, 0], c: V3 = [0, 0, 0], area = 0, first: V3 | null = null;
+  const tris: number[] = [];
+  for (let tr = 0; tr < faces.length; tr++) {
+    if (faces[tr] !== faceId) continue;
+    const u = triNormal(P, tr);
+    if (!u[0] && !u[1] && !u[2]) continue;
+    if (first && dot(first, u) < 0.9998) return null; // (not flat)
+    first ??= u;
+    const o = tr * 9, a: V3 = [P[o], P[o + 1], P[o + 2]];
+    const e1: V3 = [P[o + 3] - a[0], P[o + 4] - a[1], P[o + 5] - a[2]], e2: V3 = [P[o + 6] - a[0], P[o + 7] - a[1], P[o + 8] - a[2]];
+    const w = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 2;
+    n = add(n, mul(u, w));
+    for (let k = 0; k < 3; k++) c[k] += w * (P[o + k] + P[o + 3 + k] + P[o + 6 + k]) / 3;
+    area += w;
+    tris.push(tr);
+  }
+  if (!first || !(area > 0)) return null;
+  const center: V3 = [c[0] / area, c[1] / area, c[2] / area];
+  let radius = 0;
+  for (const tr of tris) for (let j = 0; j < 9; j += 3) radius = Math.max(radius, Math.hypot(P[tr * 9 + j] - center[0], P[tr * 9 + j + 1] - center[1], P[tr * 9 + j + 2] - center[2]));
+  return { center, normal: unit(n), radius };
+}
+
 /** Union / subtract / intersect of meshes (the first the target): its face numbers kept, the others' numbered on. */
 export function meshBoolean(op: "union" | "subtract" | "intersect", target: RawMesh, tools: RawMesh[], names: string[]): RawMesh | null {
   const tf = facesOf(target), keep = keepOf(tf);
@@ -1556,5 +1585,803 @@ export function meshBoolean(op: "union" | "subtract" | "intersect", target: RawM
     for (const b of bs) b.delete();
   }
 }
+
+// ---------------------------------------------------------------- smooth faces
+
+/** A neighbouring face turned more than this (°) from the smoothed patch's own way is a wall: its edge kept sharp, not blended into. */
+const SMOOTH_WALL = 60;
+/** About this many triangles a patch is cut into (its long thin ones made small and even) before it's smoothed. */
+const SMOOTH_TRIS = 1500;
+/** No faces named to blend into: a neighbour meeting the patch at under this (°, on average) is blended into, a sharper one held. */
+const SMOOTH_CREASE = 25;
+/** How hard a held face's border points are pulled back to where they were (against the fairing along it). */
+const SMOOTH_HOLD = 0.01;
+/** The solve's most steps (each a pass over the patch's points). */
+const SMOOTH_ITERATIONS = 6000;
+
+/**
+ * Smooth faces: the selected faces (any number, a patch or several) made one smooth surface running into the faces round
+ * it — a row of flat facets, a wrinkle where parts were joined. Each patch is cut into small even triangles, then its
+ * points moved so it bends as evenly as it can (least squares on the points' Laplacians — mesh fairing): where it meets a
+ * gently turned neighbour its border stays put and it leaves at that face's slope; where it meets a wall (turned over
+ * SMOOTH_WALL from the patch) the corner stays sharp, its points sliding on the wall to an even line that runs on into
+ * the neighbours' edges with the wall. Each patch comes back one face (the lowest of its numbers); nothing else moves.
+ */
+export function smoothFaces(m: RawMesh, ids: Iterable<number>, what: string, blendInto?: Iterable<number> | "all"): { positions: Float32Array; faceIds: Uint32Array; patches: number } {
+  // ("all": every face round it blended into, walls too — a tip's cap, see smoothTip)
+  const all = blendInto === "all", sel = new Set(ids), blendSet = blendInto && !all ? new Set(blendInto as Iterable<number>) : null;
+  const F0 = facesOf(m);
+  const { verts, corners } = weld(m.positions);
+  const V: number[] = Array.from(verts), T: number[] = Array.from(corners), fid: number[] = Array.from(F0);
+  const reg: boolean[] = fid.map((f) => sel.has(f));
+  if (!reg.some(Boolean)) throw new Error(`Smooth faces: ${what} has none of the selected faces`);
+  const nt = () => fid.length;
+  const ek = (a: number, b: number) => (a < b ? a * 4294967296 + b : b * 4294967296 + a);
+  const edges = () => {
+    const E = new Map<number, number[]>();
+    for (let t = 0; t < nt(); t++)
+      for (let k = 0; k < 3; k++) {
+        const key = ek(T[t * 3 + k], T[t * 3 + ((k + 1) % 3)]), l = E.get(key);
+        if (l) l.push(t);
+        else E.set(key, [t]);
+      }
+    return E;
+  };
+  const sub = (a: number, b: number): V3 => [V[a * 3] - V[b * 3], V[a * 3 + 1] - V[b * 3 + 1], V[a * 3 + 2] - V[b * 3 + 2]];
+  const crs = (u: V3, v: V3): V3 => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  const dot = (u: V3, v: V3) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const len = (u: V3) => Math.hypot(u[0], u[1], u[2]);
+  const areaN = (t: number): V3 => crs(sub(T[t * 3 + 1], T[t * 3]), sub(T[t * 3 + 2], T[t * 3])); // (twice the area, along the normal)
+  // How sharply each face round the patches meets them (°, on average along their border — as it was)
+  const crease = new Map<number, number>();
+  {
+    const sum = new Map<number, [number, number]>();
+    for (const ts of edges().values()) {
+      if (ts.length !== 2 || reg[ts[0]] === reg[ts[1]]) continue;
+      const [p, o] = reg[ts[0]] ? ts : [ts[1], ts[0]], a = areaN(p), b = areaN(o);
+      const deg = (Math.acos(Math.max(-1, Math.min(1, dot(a, b) / (len(a) * len(b) || 1)))) * 180) / Math.PI;
+      const s = sum.get(fid[o]) ?? [0, 0];
+      sum.set(fid[o], [s[0] + deg, s[1] + 1]);
+    }
+    for (const [f, [d, n]] of sum) crease.set(f, d / n);
+  }
+
+  // 1. Small even triangles: the patch's edges longer than L split in two (longest first; a border edge splits the
+  //    neighbour's triangle too — its new point lies on the old edge, so the neighbour's shape stays), then flipped
+  //    where the pair's two far angles add up to over 180° (Delaunay).
+  let area = 0;
+  for (let t = 0; t < nt(); t++) if (reg[t]) area += len(areaN(t)) / 2;
+  const L = Math.max(0.02, 1.6 * Math.sqrt(area / (0.433 * SMOOTH_TRIS))); // (split edges end up L/2..L)
+  // (first: edges far shorter than that — slivers a few microns across, left from joining — merged: moved along
+  // their points' normals, which differ, such specks turned over)
+  collapseShort(L / 3);
+  for (let pass = 0; pass < 60; pass++) {
+    const E = edges(), long: [number, number, number][] = [];
+    for (const [key, ts] of E) {
+      if (ts.length !== 2 || !ts.some((t) => reg[t])) continue;
+      const a = Math.floor(key / 4294967296), b = key % 4294967296, l = len(sub(a, b));
+      if (l > L) long.push([l, a, b]);
+    }
+    if (!long.length) break;
+    long.sort((x, y) => y[0] - x[0]);
+    const touched = new Set<number>();
+    for (const [, a, b] of long) {
+      const ts = E.get(ek(a, b))!;
+      if (ts.some((t) => touched.has(t))) continue;
+      const mid = V.length / 3;
+      V.push((V[a * 3] + V[b * 3]) / 2, (V[a * 3 + 1] + V[b * 3 + 1]) / 2, (V[a * 3 + 2] + V[b * 3 + 2]) / 2);
+      for (const t of ts) {
+        // (the triangle turned so its corners run x → y → z with x–y the edge split)
+        let k = 0;
+        while (!((T[t * 3 + k] === a || T[t * 3 + k] === b) && (T[t * 3 + ((k + 1) % 3)] === a || T[t * 3 + ((k + 1) % 3)] === b))) k++;
+        const x = T[t * 3 + k], y = T[t * 3 + ((k + 1) % 3)], z = T[t * 3 + ((k + 2) % 3)];
+        T[t * 3] = x; T[t * 3 + 1] = mid; T[t * 3 + 2] = z;
+        T.push(mid, y, z);
+        fid.push(fid[t]);
+        reg.push(reg[t]);
+        touched.add(t).add(nt() - 1);
+      }
+    }
+  }
+  function collapseShort(min: number): void {
+    for (let pass = 0; pass < 20; pass++) {
+      const vt = new Map<number, number[]>();
+      for (let t = 0; t < nt(); t++) if (T[t * 3] >= 0) for (let k = 0; k < 3; k++) (vt.get(T[t * 3 + k]) ?? vt.set(T[t * 3 + k], []).get(T[t * 3 + k])!).push(t);
+      const inside = (v: number) => vt.get(v)!.every((t) => reg[t]);
+      const ring = (v: number) => {
+        const s = new Set<number>();
+        for (const t of vt.get(v)!) for (let k = 0; k < 3; k++) if (T[t * 3 + k] !== v) s.add(T[t * 3 + k]);
+        return s;
+      };
+      const short: [number, number, number][] = [];
+      for (const [key, ts] of edges()) {
+        if (ts.length !== 2 || !reg[ts[0]] || !reg[ts[1]] || T[ts[0] * 3] < 0 || T[ts[1] * 3] < 0) continue;
+        const a = Math.floor(key / 4294967296), b = key % 4294967296, l = len(sub(a, b));
+        if (l < min) short.push([l, a, b]);
+      }
+      if (!short.length) return;
+      short.sort((x, y) => x[0] - y[0]);
+      const touched = new Set<number>();
+      let n = 0;
+      for (const [, a0, b0] of short) {
+        if (touched.has(a0) || touched.has(b0)) continue;
+        // (b goes into a: b inside the patch; both on its border — kept)
+        const [a, b] = inside(b0) ? [a0, b0] : inside(a0) ? [b0, a0] : [-1, -1];
+        if (a < 0) continue;
+        const ra = ring(a), rb = ring(b);
+        if ([...ra].filter((x) => rb.has(x)).length !== 2) continue; // (else the surface would pinch)
+        const keep = vt.get(b)!.filter((t) => ![0, 1, 2].some((k) => T[t * 3 + k] === a));
+        const ok = keep.every((t) => {
+          const before = areaN(t);
+          const c = [0, 1, 2].map((k) => (T[t * 3 + k] === b ? a : T[t * 3 + k]));
+          const after = crs(sub(c[1], c[0]), sub(c[2], c[0]));
+          return dot(before, after) > 0 && len(after) > 1e-14;
+        });
+        if (!ok) continue;
+        for (const t of vt.get(b)!) {
+          if ([0, 1, 2].some((k) => T[t * 3 + k] === a)) T[t * 3] = T[t * 3 + 1] = T[t * 3 + 2] = -1;
+          else for (let k = 0; k < 3; k++) if (T[t * 3 + k] === b) T[t * 3 + k] = a;
+        }
+        for (const x of [a, b, ...ra, ...rb]) touched.add(x);
+        n++;
+      }
+      // (the merged triangles dropped)
+      let w = 0;
+      for (let t = 0; t < nt(); t++) {
+        if (T[t * 3] < 0) continue;
+        for (let k = 0; k < 3; k++) T[w * 3 + k] = T[t * 3 + k];
+        fid[w] = fid[t];
+        reg[w] = reg[t];
+        w++;
+      }
+      T.length = w * 3;
+      fid.length = w;
+      reg.length = w;
+      if (!n) return;
+    }
+  }
+  const angleAt = (c: number, a: number, b: number) => {
+    const u = sub(a, c), v = sub(b, c);
+    return Math.acos(Math.max(-1, Math.min(1, dot(u, v) / (len(u) * len(v) || 1))));
+  };
+  const flips = () => {
+    for (let pass = 0; pass < 8; pass++) {
+      const E = edges(), touched = new Set<number>();
+      let n = 0;
+      for (const [key, ts] of [...E]) {
+        if (ts.length !== 2 || !reg[ts[0]] || !reg[ts[1]] || touched.has(ts[0]) || touched.has(ts[1])) continue;
+        const a0 = Math.floor(key / 4294967296), b0 = key % 4294967296;
+        // t1 = (a, b, c) running a → b, t2 = (b, a, d)
+        const [t1, t2] = ts, rot = (t: number, from: number) => {
+          let k = 0;
+          while (T[t * 3 + k] !== from) k++;
+          return [T[t * 3 + k], T[t * 3 + ((k + 1) % 3)], T[t * 3 + ((k + 2) % 3)]];
+        };
+        let [a, b, c] = rot(t1, a0);
+        if (b !== b0) [a, b, c] = rot(t1, b0);
+        const [, a2, d] = rot(t2, b);
+        if (a2 !== a || c === d || E.has(ek(c, d))) continue;
+        if (angleAt(c, a, b) + angleAt(d, b, a) <= Math.PI + 1e-6) continue;
+        const n1 = areaN(t1), n2 = areaN(t2), nn: V3 = [n1[0] + n2[0], n1[1] + n2[1], n1[2] + n2[2]];
+        const m1 = crs(sub(a, c), sub(d, c)), m2 = crs(sub(b, d), sub(c, d)); // (c, a, d) and (d, b, c)
+        if (dot(m1, nn) <= 1e-12 || dot(m2, nn) <= 1e-12) continue;
+        T[t1 * 3] = c; T[t1 * 3 + 1] = a; T[t1 * 3 + 2] = d;
+        T[t2 * 3] = d; T[t2 * 3 + 1] = b; T[t2 * 3 + 2] = c;
+        E.set(ek(c, d), [t1, t2]);
+        touched.add(t1).add(t2);
+        n++;
+      }
+      if (!n) break;
+    }
+  };
+
+  /** A patch's average way (unit), and whether it faces that way all over (every triangle within ~70°). */
+  const wayOf = (tris: number[]): { na: V3; level: boolean } => {
+    const na: V3 = [0, 0, 0];
+    for (const t of tris) {
+      const n = areaN(t);
+      for (let k = 0; k < 3; k++) na[k] += n[k];
+    }
+    const nl = len(na) || 1;
+    for (let k = 0; k < 3; k++) na[k] /= nl;
+    const level = tris.every((t) => {
+      const n = areaN(t), l = len(n);
+      return l < 1e-14 || dot(n, na) / l > 0.35;
+    });
+    return { na, level };
+  };
+  /**
+   * Even triangles: in a patch facing one way, each point inside it moved to the middle of its neighbours — across
+   * that way, its height along it kept (the fairing sets the heights after; on thin slivers a speck of height was a
+   * steep tilt) — unless a triangle round it would turn over.
+   */
+  function relax(): void {
+    const { patches } = patchesOf();
+    const vt = new Map<number, number[]>();
+    for (let t = 0; t < nt(); t++) for (let k = 0; k < 3; k++) (vt.get(T[t * 3 + k]) ?? vt.set(T[t * 3 + k], []).get(T[t * 3 + k])!).push(t);
+    for (const tris of patches) {
+      const { na, level } = wayOf(tris);
+      if (!level) continue;
+      const pv = new Set<number>();
+      for (const t of tris) for (let k = 0; k < 3; k++) pv.add(T[t * 3 + k]);
+      for (let round = 0; round < 3; round++)
+        for (const v of pv) {
+          const ts = vt.get(v)!;
+          if (!ts.every((t) => reg[t])) continue;
+          const ring = new Set<number>();
+          for (const t of ts) for (let k = 0; k < 3; k++) if (T[t * 3 + k] !== v) ring.add(T[t * 3 + k]);
+          const c: V3 = [0, 0, 0];
+          for (const u of ring) for (let k = 0; k < 3; k++) c[k] += V[u * 3 + k] / ring.size;
+          const d = sub(v, v);
+          for (let k = 0; k < 3; k++) d[k] = c[k] - V[v * 3 + k];
+          const h = dot(d, na);
+          for (let k = 0; k < 3; k++) d[k] -= h * na[k];
+          const old = [V[v * 3], V[v * 3 + 1], V[v * 3 + 2]];
+          for (let k = 0; k < 3; k++) V[v * 3 + k] += d[k];
+          if (!ts.every((t) => dot(areaN(t), na) > 1e-12)) for (let k = 0; k < 3; k++) V[v * 3 + k] = old[k];
+        }
+    }
+  }
+
+  // 2. Each patch (its triangles joined by edges) faired on its own.
+  const patchesOf = () => {
+    const E = edges(), up = new Int32Array(nt()).map((_, i) => i);
+    const root = (i: number): number => (up[i] === i ? i : (up[i] = root(up[i])));
+    for (const ts of E.values()) if (ts.length === 2 && reg[ts[0]] && reg[ts[1]]) up[root(ts[0])] = root(ts[1]);
+    const by = new Map<number, number[]>();
+    for (let t = 0; t < nt(); t++) if (reg[t]) (by.get(root(t)) ?? by.set(root(t), []).get(root(t))!).push(t);
+    return { E, patches: [...by.values()] };
+  };
+  const fair = () => {
+    const { E, patches } = patchesOf();
+    const vt = new Map<number, number[]>();
+    for (let t = 0; t < nt(); t++) for (let k = 0; k < 3; k++) (vt.get(T[t * 3 + k]) ?? vt.set(T[t * 3 + k], []).get(T[t * 3 + k])!).push(t);
+    for (const tris of patches) fairPatch(tris, E, vt);
+    return patches;
+  };
+  const fairPatch = (tris: number[], E: Map<number, number[]>, vt: Map<number, number[]>) => {
+    const mine = new Set(tris);
+    const { na, level } = wayOf(tris);
+    const pv = new Set<number>();
+    for (const t of tris) for (let k = 0; k < 3; k++) pv.add(T[t * 3 + k]);
+    // The faces round it: walls (turned over SMOOTH_WALL from the patch) or blended into — by their triangles at its border
+    const faceN = new Map<number, V3>();
+    for (const v of pv)
+      for (const t of vt.get(v)!) {
+        if (mine.has(t) || reg[t]) continue;
+        const n = areaN(t), s = faceN.get(fid[t]) ?? [0, 0, 0];
+        faceN.set(fid[t], [s[0] + n[0], s[1] + n[1], s[2] + n[2]]);
+      }
+    // Walls (turned over SMOOTH_WALL): sharp corners, sliding. Blended into: the faces given (coloured), or — none
+    // given — those meeting the patch gently (under SMOOTH_CREASE). The rest held: their border kept, not their slope.
+    const wall = new Set<number>(), hold = new Set<number>();
+    const cosWall = Math.cos((SMOOTH_WALL * Math.PI) / 180);
+    for (const [f, n] of faceN) {
+      // (a tip's cap: everything blended into but a face folding right back — a thin wall's other side)
+      if (all) {
+        if (dot(n, na) / (len(n) || 1) < Math.cos((100 * Math.PI) / 180)) wall.add(f);
+        continue;
+      }
+      if (dot(n, na) / (len(n) || 1) < cosWall) wall.add(f);
+      else if (blendSet ? !blendSet.has(f) : (crease.get(f) ?? 0) > SMOOTH_CREASE) hold.add(f);
+    }
+    // (a held face's border slides too — up / down its surface, faired along: its points carried the facets' kinks, and
+    // a narrow patch held between them kept them)
+    const realWalls = [...wall];
+    for (const f of hold) wall.add(f);
+    const isWallTri = (t: number) => !mine.has(t) && !reg[t] && wall.has(fid[t]);
+    const isHoldTri = isWallTri;
+    // Each point: free (inside), sliding on a wall (its corner with one wall), or fixed
+    type Kind = { free: true } | { slide: number; n: V3 } | { fixed: true };
+    const kind = new Map<number, Kind>();
+    for (const v of pv) {
+      const ts = vt.get(v)!, out = ts.filter((t) => !mine.has(t));
+      if (!out.length) {
+        kind.set(v, { free: true });
+        continue;
+      }
+      const walls = new Set(out.filter(isWallTri).map((t) => fid[t]));
+      if (walls.size === 1 && out.every(isWallTri)) {
+        const w = [...walls][0], n: V3 = [0, 0, 0];
+        for (const t of out) {
+          const q = areaN(t);
+          for (let k = 0; k < 3; k++) n[k] += q[k];
+        }
+        kind.set(v, { slide: w, n });
+      } else kind.set(v, { fixed: true });
+    }
+    // A sliding point's neighbours along its corner (edges between the patch and the wall): two, else it's held
+    const along = new Map<number, number[]>();
+    const cornerEdge = (a: number, b: number) => {
+      const ts = E.get(ek(a, b));
+      return !!ts && ts.length === 2 && ts.some((t) => mine.has(t)) && ts.some(isWallTri);
+    };
+    const nbrs = (v: number) => {
+      const s = new Set<number>();
+      for (const t of vt.get(v)!) for (let k = 0; k < 3; k++) if (T[t * 3 + k] !== v) s.add(T[t * 3 + k]);
+      return s;
+    };
+    for (const [v, k] of kind) {
+      if (!("slide" in k)) continue;
+      const a = [...nbrs(v)].filter((u) => cornerEdge(v, u));
+      if (a.length === 2) along.set(v, a);
+      else kind.set(v, { fixed: true });
+    }
+    // The unknowns: one each — how far a free point moves along its normal, a sliding one up / down its wall (across
+    // its corner). Seen along those ways nothing moves, so no triangle can fold over (moved freely they did, 178°).
+    const moving = [...kind].filter(([, k]) => !("fixed" in k)).map(([v]) => v);
+    if (!moving.length) return;
+    const bi = new Map(moving.map((v, i) => [v, i]));
+    // (a patch facing one way: all its free points move along that, none can turn over; a strongly curved one, each
+    // along its own normal)
+    const dir = new Float64Array(moving.length * 3);
+    moving.forEach((v, i) => {
+      const k = kind.get(v)!;
+      let d: V3;
+      if ("slide" in k) {
+        const [a, b] = along.get(v)!;
+        if (level && !realWalls.includes(k.slide)) d = na; // (a held face: along the patch's way — seen from there its border stays put; laid on a steep face it went sideways, a saw-tooth)
+        else if (level) {
+          // (up / down the wall it slides on: the patch's way laid on it)
+          const l = len(k.n) || 1, h = dot(na, k.n) / l;
+          d = [na[0] - (h * k.n[0]) / l, na[1] - (h * k.n[1]) / l, na[2] - (h * k.n[2]) / l];
+          if (len(d) < 0.2) d = [0, 0, 0]; // (the face lies along the patch: nowhere to slide — held)
+        } else d = crs(k.n, sub(b, a));
+      } else if (level) d = na;
+      else {
+        d = [0, 0, 0];
+        for (const t of vt.get(v)!) {
+          const n = areaN(t);
+          for (let j = 0; j < 3; j++) d[j] += n[j];
+        }
+      }
+      const l = len(d) || 1;
+      for (let j = 0; j < 3; j++) dir[i * 3 + j] = d[j] / l;
+    });
+    // (a patch facing one way: its free points' ways eased from the patch's own into the sliding points' along a wall —
+    // side by side a few microns apart, one moving along the wall and the next not, folded over its edge)
+    if (level) {
+      const ring = moving.map((v) => [...nbrs(v)].map((u) => bi.get(u) ?? -1).filter((j) => j >= 0));
+      const free = moving.map((v) => "free" in kind.get(v)!);
+      for (let it = 0; it < 200; it++)
+        moving.forEach((_, i) => {
+          if (!free[i] || !ring[i].length) return;
+          const d: V3 = [0, 0, 0];
+          for (const j of ring[i]) for (let k = 0; k < 3; k++) d[k] += dir[j * 3 + k];
+          const l = len(d);
+          if (l > 1e-9) for (let k = 0; k < 3; k++) dir[i * 3 + k] = d[k] / l;
+        });
+    }
+    // The terms: a point minus its neighbours' weighted average (cotangent weights: an even surface scores 0 however
+    // its triangles lie) — inside and at the blended border (over the patch and the blended faces: they hold the slope);
+    // along a wall corner the point minus the line through its two neighbours there, and at the corner's ends with the
+    // next point along the blended face's own edge with the wall (the corner runs on into it)
+    const cot = (o: number, a: number, b: number) => {
+      const u = sub(a, o), w = sub(b, o);
+      return dot(u, w) / (len(crs(u, w)) || 1e-12);
+    };
+    const terms: { c: number; ns: number[]; ws: number[]; k?: number }[] = [];
+    const surface = (v: number) => {
+      const w = new Map<number, number>();
+      for (const t of vt.get(v)!) {
+        if (isWallTri(t) || isHoldTri(t)) continue;
+        let k = 0;
+        while (T[t * 3 + k] !== v) k++;
+        const a = T[t * 3 + ((k + 1) % 3)], b = T[t * 3 + ((k + 2) % 3)];
+        w.set(a, (w.get(a) ?? 0) + Math.max(0, cot(b, v, a)) / 2);
+        w.set(b, (w.get(b) ?? 0) + Math.max(0, cot(a, v, b)) / 2);
+      }
+      const ns = [...w.keys()], ws = ns.map((n) => w.get(n)! + 1e-6);
+      if (ns.length) terms.push({ c: v, ns, ws });
+    };
+    const line = (v: number, a: number, b: number) => {
+      const ha = len(sub(v, a)), hb = len(sub(v, b));
+      terms.push({ c: v, ns: [a, b], ws: [hb, ha] }); // (unevenly spaced: the straight line through a and b at v)
+    };
+    for (const [v, k] of kind) {
+      if ("slide" in k) {
+        const [a, b] = along.get(v)!;
+        line(v, a, b);
+        // (on a held face: pulled back to where it was — the border's line kept, only the facets' corners on it eased;
+        // free, it rose 0.3 mm and tilted the face's big triangles next to it)
+        if (!realWalls.includes(k.slide)) terms.push({ c: v, ns: [], ws: [], k: SMOOTH_HOLD });
+        continue;
+      }
+      if ("free" in k) {
+        surface(v);
+        continue;
+      }
+      const ns = nbrs(v);
+      if (![...ns].some((u) => bi.has(u))) continue;
+      const ends = [...ns].filter((u) => along.has(u) && cornerEdge(v, u));
+      if (!ends.length) {
+        if (!vt.get(v)!.some((t) => isWallTri(t) || isHoldTri(t))) surface(v);
+        continue;
+      }
+      for (const u of ends) {
+        const w = (kind.get(u) as { slide: number }).slide;
+        const next = [...ns].find((x) => {
+          if (x === u) return false;
+          const ts = E.get(ek(v, x));
+          return !!ts && ts.length === 2 && ts.some((t) => isWallTri(t) && fid[t] === w) && ts.some((t) => !isWallTri(t) && !mine.has(t));
+        });
+        if (next !== undefined) line(v, u, next);
+      }
+    }
+    // Least squares (CGLS) in flat arrays: residual_i = (x_c − Σ w x_n / Σ w)_i, x = x0 + q · dir — a patch facing one
+    // way: only its part along that way (its heights faired; how it lies seen from there — an S-bend — is left be)
+    const flatten = (a: Float64Array, i: number) => {
+      if (!level) return;
+      const h = a[i * 3] * na[0] + a[i * 3 + 1] * na[1] + a[i * 3 + 2] * na[2];
+      a[i * 3] = h * na[0];
+      a[i * 3 + 1] = h * na[1];
+      a[i * 3 + 2] = h * na[2];
+    };
+    const solve = () => {
+      const nT = terms.length, off = new Int32Array(nT + 1);
+      for (let i = 0; i < nT; i++) off[i + 1] = off[i] + terms[i].ns.length;
+      const cIdx = new Int32Array(nT), nIdx = new Int32Array(off[nT]), nW = new Float64Array(off[nT]);
+      const r = new Float64Array(nT * 3);
+      const rowK = new Float64Array(nT);
+      terms.forEach(({ c, ns, ws, k: kk }, i) => {
+        const sw = ws.reduce((a, x) => a + x, 0);
+        cIdx[i] = bi.get(c) ?? -1;
+        rowK[i] = kk ?? 1;
+        if (!ns.length) return; // (a pull back to where it was: nothing to start with)
+        for (let k = 0; k < 3; k++) r[i * 3 + k] = -V[c * 3 + k];
+        ns.forEach((n, j) => {
+          nIdx[off[i] + j] = bi.get(n) ?? -1;
+          nW[off[i] + j] = ws[j] / sw;
+          for (let k = 0; k < 3; k++) r[i * 3 + k] += (ws[j] / sw) * V[n * 3 + k];
+        });
+        flatten(r, i);
+      });
+      const nq = moving.length;
+      const applyA = (q: Float64Array, out: Float64Array) => {
+        applyA3(q, out);
+        for (let i = 0; i < nT; i++) {
+          if (rowK[i] !== 1) for (let k = 0; k < 3; k++) out[i * 3 + k] *= rowK[i];
+          flatten(out, i);
+        }
+      };
+      const applyA3 = (q: Float64Array, out: Float64Array) => {
+        for (let i = 0; i < nT; i++) {
+          let x = 0, y = 0, z = 0;
+          const c = cIdx[i];
+          if (c >= 0) {
+            x = q[c] * dir[c * 3];
+            y = q[c] * dir[c * 3 + 1];
+            z = q[c] * dir[c * 3 + 2];
+          }
+          for (let j = off[i]; j < off[i + 1]; j++) {
+            const n = nIdx[j];
+            if (n < 0) continue;
+            const s = q[n] * nW[j];
+            x -= s * dir[n * 3];
+            y -= s * dir[n * 3 + 1];
+            z -= s * dir[n * 3 + 2];
+          }
+          out[i * 3] = x;
+          out[i * 3 + 1] = y;
+          out[i * 3 + 2] = z;
+        }
+      };
+      const applyAT = (rr: Float64Array, out: Float64Array) => {
+        out.fill(0);
+        for (let i = 0; i < nT; i++) {
+          const x = rr[i * 3] * rowK[i], y = rr[i * 3 + 1] * rowK[i], z = rr[i * 3 + 2] * rowK[i], c = cIdx[i];
+          if (c >= 0) out[c] += x * dir[c * 3] + y * dir[c * 3 + 1] + z * dir[c * 3 + 2];
+          for (let j = off[i]; j < off[i + 1]; j++) {
+            const n = nIdx[j];
+            if (n >= 0) out[n] -= nW[j] * (x * dir[n * 3] + y * dir[n * 3 + 1] + z * dir[n * 3 + 2]);
+          }
+        }
+      };
+      const q = new Float64Array(nq), sv = new Float64Array(nq), t = new Float64Array(nT * 3);
+      applyAT(r, sv);
+      const p = Float64Array.from(sv);
+      let gamma = 0;
+      for (let i = 0; i < nq; i++) gamma += sv[i] * sv[i];
+      const g0 = gamma;
+      for (let it = 0; it < SMOOTH_ITERATIONS && gamma > g0 * 1e-20 && gamma > 1e-30; it++) {
+        applyA(p, t);
+        let tt = 0;
+        for (let i = 0; i < t.length; i++) tt += t[i] * t[i];
+        if (!(tt > 0)) break;
+        const alpha = gamma / tt;
+        for (let i = 0; i < nq; i++) q[i] += alpha * p[i];
+        for (let i = 0; i < t.length; i++) r[i] -= alpha * t[i];
+        applyAT(r, sv);
+        let gn = 0;
+        for (let i = 0; i < nq; i++) gn += sv[i] * sv[i];
+        const beta = gn / gamma;
+        for (let i = 0; i < nq; i++) p[i] = sv[i] + beta * p[i];
+        gamma = gn;
+      }
+      moving.forEach((v, i) => {
+        for (let k = 0; k < 3; k++) V[v * 3 + k] += q[i] * dir[i * 3 + k];
+      });
+    };
+    solve();
+  };
+  flips();
+  for (let i = 0; i < 6; i++) {
+    relax();
+    flips();
+  }
+  collapseShort(L / 3); // (evening out bunched some points into specks a micron across)
+  flips();
+  fair();
+  flips();
+  const patches = fair();
+
+  // 3. Each patch one face (its lowest number); a soup out again
+  for (const tris of patches) {
+    const f = Math.min(...tris.map((t) => fid[t]));
+    for (const t of tris) fid[t] = f;
+  }
+  const positions = new Float32Array(nt() * 9);
+  for (let t = 0; t < nt(); t++) for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) positions[t * 9 + k * 3 + c] = V[T[t * 3 + k] * 3 + c];
+  return { positions, faceIds: Uint32Array.from(fid), patches: patches.length };
+}
+
+// ---------------------------------------------------------------- smooth tip
+
+/**
+ * The point a mesh's faces all meet at (a tip: three faces, a fillet's end…), or null if they share none — or several,
+ * then the one nearest `near` if given.
+ */
+export function meshTipOf(m: RawMesh, faces: Iterable<number>, near?: V3): V3 | null {
+  const want = new Set(faces), F = facesOf(m), P = m.positions, at = new Map<string, Set<number>>();
+  for (let t = 0; t < F.length; t++) {
+    if (!want.has(F[t])) continue;
+    for (let k = 0; k < 3; k++) {
+      const i = t * 9 + k * 3, key = `${Math.round(P[i] * 1e5)},${Math.round(P[i + 1] * 1e5)},${Math.round(P[i + 2] * 1e5)}`;
+      (at.get(key) ?? at.set(key, new Set()).get(key)!).add(F[t]);
+    }
+  }
+  const tips = [...at].filter(([, s]) => s.size === want.size).map(([k]) => k.split(",").map((x) => Number(x) / 1e5) as V3);
+  if (!tips.length) return null;
+  if (tips.length > 1 && !near) return null;
+  return tips.reduce((a, b) => (near && Math.hypot(...sub3(b, near)) < Math.hypot(...sub3(a, near)) ? b : a));
+}
+
+/**
+ * Smooth tip: a sharp point (where three faces meet, a fillet's pointed end) rounded — everything within `size` of
+ * `tip` cut out along a clean round rim (the triangles across it split there), and the cap filled again smooth, running
+ * into every face round it at its slope (smoothFaces, all blended into). The cap comes back one face; nothing further out moves.
+ */
+export function smoothTip(m: RawMesh, tip: V3, size: number, what: string): { positions: Float32Array; faceIds: Uint32Array; shorter: number } {
+  if (!(size > 0)) throw new Error("Smooth tip: the size must be more than 0");
+  const F0 = facesOf(m), { verts, corners } = weld(m.positions);
+  const V: number[] = Array.from(verts), T: number[] = Array.from(corners), fid: number[] = Array.from(F0);
+  const dist = (v: number) => Math.hypot(V[v * 3] - tip[0], V[v * 3 + 1] - tip[1], V[v * 3 + 2] - tip[2]);
+  const eps = size * 1e-4;
+  const side = (v: number) => (dist(v) < size - eps ? -1 : dist(v) > size + eps ? 1 : 0);
+  // Edges running across the rim split where they cross it (both triangles on them), till none does
+  for (let pass = 0; pass < 50; pass++) {
+    const E = new Map<string, number[]>();
+    for (let t = 0; t < fid.length; t++)
+      for (let k = 0; k < 3; k++) {
+        const a = T[t * 3 + k], b = T[t * 3 + ((k + 1) % 3)], key = a < b ? `${a}_${b}` : `${b}_${a}`;
+        (E.get(key) ?? E.set(key, []).get(key)!).push(t);
+      }
+    const touched = new Set<number>();
+    let n = 0;
+    for (const [key, ts] of E) {
+      const [a, b] = key.split("_").map(Number);
+      if (side(a) * side(b) !== -1 || ts.some((t) => touched.has(t))) continue;
+      // (where |a + s (b − a) − tip| = size)
+      const d = [V[b * 3] - V[a * 3], V[b * 3 + 1] - V[a * 3 + 1], V[b * 3 + 2] - V[a * 3 + 2]];
+      const o = [V[a * 3] - tip[0], V[a * 3 + 1] - tip[1], V[a * 3 + 2] - tip[2]];
+      const A = d[0] ** 2 + d[1] ** 2 + d[2] ** 2, B = 2 * (o[0] * d[0] + o[1] * d[1] + o[2] * d[2]), C = o[0] ** 2 + o[1] ** 2 + o[2] ** 2 - size * size;
+      const disc = Math.sqrt(Math.max(0, B * B - 4 * A * C)), s1 = (-B + disc) / (2 * A), s2 = (-B - disc) / (2 * A);
+      const s = s1 >= 0 && s1 <= 1 ? s1 : s2;
+      const mid = V.length / 3;
+      V.push(V[a * 3] + s * d[0], V[a * 3 + 1] + s * d[1], V[a * 3 + 2] + s * d[2]);
+      for (const t of ts) {
+        let k = 0;
+        while (!((T[t * 3 + k] === a || T[t * 3 + k] === b) && (T[t * 3 + ((k + 1) % 3)] === a || T[t * 3 + ((k + 1) % 3)] === b))) k++;
+        const x = T[t * 3 + k], y = T[t * 3 + ((k + 1) % 3)], z = T[t * 3 + ((k + 2) % 3)];
+        T[t * 3] = x; T[t * 3 + 1] = mid; T[t * 3 + 2] = z;
+        T.push(mid, y, z);
+        fid.push(fid[t]);
+        touched.add(t).add(fid.length - 1);
+      }
+      n++;
+    }
+    if (!n) break;
+  }
+  // The cap: triangles inside the rim reached from the tip across the surface (not another surface the ball takes in
+  // too — a thin wall's far side: filled in with it, it tangled), one new face
+  const cap = Math.max(0, ...fid) + 1;
+  const within = (t: number) => {
+    const s = [0, 1, 2].map((k) => side(T[t * 3 + k]));
+    return s.every((x) => x <= 0) && s.some((x) => x < 0);
+  };
+  const byEdge = new Map<string, number[]>();
+  for (let t = 0; t < fid.length; t++)
+    for (let k = 0; k < 3; k++) {
+      const a = T[t * 3 + k], b = T[t * 3 + ((k + 1) % 3)], key = a < b ? `${a}_${b}` : `${b}_${a}`;
+      (byEdge.get(key) ?? byEdge.set(key, []).get(key)!).push(t);
+    }
+  let start = -1, near = Infinity;
+  for (let t = 0; t < fid.length; t++) for (let k = 0; k < 3; k++) if (dist(T[t * 3 + k]) < near) [near, start] = [dist(T[t * 3 + k]), t];
+  // (nor round an edge folding back — a thin wall's rim, Thicken's: over it the far side; nor triangles facing away from
+  // the tip's own way)
+  const nrm = (t: number): V3 => {
+    const p = (k: number): V3 => [V[T[t * 3 + k] * 3], V[T[t * 3 + k] * 3 + 1], V[T[t * 3 + k] * 3 + 2]];
+    const n = cross3(sub3(p(1), p(0)), sub3(p(2), p(0))), l = Math.hypot(...n) || 1;
+    return [n[0] / l, n[1] / l, n[2] / l];
+  };
+  const tipWay: V3 = [0, 0, 0];
+  for (let t = 0; t < fid.length; t++)
+    if ([0, 1, 2].some((k) => dist(T[t * 3 + k]) < size * 0.05 + eps)) {
+      const n = nrm(t);
+      for (let k = 0; k < 3; k++) tipWay[k] += n[k];
+    }
+  const twl = Math.hypot(...tipWay) || 1;
+  for (let k = 0; k < 3; k++) tipWay[k] /= twl;
+  const capTris = new Set<number>(within(start) ? [start] : []), todo = [...capTris];
+  while (todo.length) {
+    const t = todo.pop()!, nt0 = nrm(t);
+    for (let k = 0; k < 3; k++) {
+      const a = T[t * 3 + k], b = T[t * 3 + ((k + 1) % 3)];
+      for (const o of byEdge.get(a < b ? `${a}_${b}` : `${b}_${a}`)!) {
+        if (capTris.has(o) || !within(o)) continue;
+        const no = nrm(o);
+        if (dot3(no, nt0) < 0 || dot3(no, tipWay) < 0.1) continue;
+        capTris.add(o);
+        todo.push(o);
+      }
+    }
+  }
+  for (const t of capTris) fid[t] = cap;
+  const inCap = capTris.size;
+  if (!inCap) throw new Error(`Smooth tip: nothing of ${what} within ${size} mm of the tip`);
+  const positions = new Float32Array(fid.length * 9);
+  for (let t = 0; t < fid.length; t++) for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) positions[t * 9 + k * 3 + c] = V[T[t * 3 + k] * 3 + c];
+  const r = smoothFaces({ positions, faceIds: Uint32Array.from(fid) }, [cap], what, "all");
+  // (how far the point came in: the nearest of the new cap to where the tip was)
+  let shorter = Infinity;
+  for (let t = 0; t < r.faceIds.length; t++) {
+    if (r.faceIds[t] !== cap) continue;
+    for (let k = 0; k < 3; k++) {
+      const i = t * 9 + k * 3;
+      shorter = Math.min(shorter, Math.hypot(r.positions[i] - tip[0], r.positions[i + 1] - tip[1], r.positions[i + 2] - tip[2]));
+    }
+  }
+  return { positions: r.positions, faceIds: r.faceIds, shorter };
+}
+
+// ---------------------------------------------------------------- grow to solid
+
+/** How far (mm) a grown face reaches on into the solid it meets, so the two join cleanly. */
+const GROW_INTO = 0.05;
+
+/**
+ * Grow to solid: the selected faces (the floor of a gap — a thin wedge under an overhang) pushed out until they meet
+ * the solid's own surface, and the gap filled. Each point goes one way — straight up if that works, else whichever of
+ * the faces' own way, ±X, ±Y, ±Z meets the solid from every point soonest — to where it meets the mesh, GROW_INTO on; a
+ * point already against the solid that way (at the gap's closed end) stays. The piece between (its floor the faces,
+ * walls up from their rim) is joined in (union); its walls left showing — across the gap's mouth — one new face.
+ */
+export function growToSolid(m: RawMesh, ids: Iterable<number>, what: string, way?: V3): { positions: Float32Array; faceIds: Uint32Array; dir: V3; gap: number } {
+  const sel = new Set(ids), F = facesOf(m), { verts, corners } = weld(m.positions), nT = corners.length / 3;
+  const tris: number[] = [];
+  for (let t = 0; t < nT; t++) if (sel.has(F[t])) tris.push(t);
+  if (!tris.length) throw new Error(`Grow to solid: ${what} has none of the selected faces`);
+  const pt = (v: number): V3 => [verts[v * 3], verts[v * 3 + 1], verts[v * 3 + 2]];
+  const normalOf = (t: number): V3 => {
+    const a = pt(corners[t * 3]), b = pt(corners[t * 3 + 1]), c = pt(corners[t * 3 + 2]);
+    const u: V3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w: V3 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  };
+  const avg: V3 = [0, 0, 0];
+  for (const t of tris) {
+    const n = normalOf(t);
+    for (let k = 0; k < 3; k++) avg[k] += n[k];
+  }
+  const al = Math.hypot(...avg) || 1;
+  const pv = [...new Set(tris.flatMap((t) => [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]]))];
+  const others: number[] = [];
+  for (let t = 0; t < nT; t++) if (!sel.has(F[t])) others.push(t);
+  /** The nearest hit (t > 1e-6) of the ray from o along d on the mesh's other triangles (not those at vertex `skip`). */
+  const cast = (o: V3, d: V3, skip = -1): number => {
+    let best = Infinity;
+    for (const t of others) {
+      const i0 = corners[t * 3], i1 = corners[t * 3 + 1], i2 = corners[t * 3 + 2];
+      if (i0 === skip || i1 === skip || i2 === skip) continue;
+      const a = pt(i0), e1 = sub3(pt(i1), a), e2 = sub3(pt(i2), a);
+      const p = cross3(d, e2), det = dot3(e1, p);
+      if (Math.abs(det) < 1e-14) continue;
+      const s = sub3(o, a), u = dot3(s, p) / det;
+      if (u < 0 || u > 1) continue;
+      const q = cross3(s, e1), v = dot3(d, q) / det;
+      if (v < 0 || u + v > 1) continue;
+      const h = dot3(e2, q) / det;
+      if (h > 1e-6 && h < best) best = h;
+    }
+    return best;
+  };
+  /** Whether p is inside the closed mesh (crossings of a slanted ray, odd). */
+  const inside = (p: V3): boolean => {
+    const d: V3 = [0.5773, 0.5774, 0.5775];
+    let n = 0;
+    for (let t = 0; t < nT; t++) {
+      const a = pt(corners[t * 3]), e1 = sub3(pt(corners[t * 3 + 1]), a), e2 = sub3(pt(corners[t * 3 + 2]), a);
+      const q0 = cross3(d, e2), det = dot3(e1, q0);
+      if (Math.abs(det) < 1e-14) continue;
+      const s = sub3(p, a), u = dot3(s, q0) / det;
+      if (u < 0 || u > 1) continue;
+      const q = cross3(s, e1), v = dot3(d, q) / det;
+      if (v < 0 || u + v > 1) continue;
+      if (dot3(e2, q) / det > 0) n++;
+    }
+    return n % 2 === 1;
+  };
+  // Each way tried: it must lead out of every face (not into the solid), and from every point meet the solid
+  const ways: V3[] = way ? [way] : [[0, 0, 1], [avg[0] / al, avg[1] / al, avg[2] / al], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, -1]];
+  let best: { dir: V3; reach: Map<number, number>; gap: number } | null = null, missed = 0;
+  for (const w0 of ways) {
+    const wl = Math.hypot(...w0) || 1, dir: V3 = [w0[0] / wl, w0[1] / wl, w0[2] / wl];
+    if (!tris.every((t) => {
+      const n = normalOf(t), l = Math.hypot(...n);
+      return l < 1e-14 || dot3(n, dir) / l > 0.02;
+    })) continue;
+    const reach = new Map<number, number>();
+    let miss = 0, gap = 0;
+    for (const v of pv) {
+      const p = pt(v);
+      // (a point at the gap's closed end: the solid right there that way — it stays)
+      if (inside([p[0] + dir[0] * 1e-3, p[1] + dir[1] * 1e-3, p[2] + dir[2] * 1e-3])) {
+        reach.set(v, 0);
+        continue;
+      }
+      const h = cast(p, dir, v);
+      if (h === Infinity) miss++;
+      else {
+        reach.set(v, h);
+        gap = Math.max(gap, h);
+      }
+    }
+    if (miss) {
+      if (!best && (!missed || miss < missed)) missed = miss;
+      if (way) missed = miss;
+      continue;
+    }
+    if (!best || gap < best.gap) best = { dir, reach, gap };
+    if (!way && w0 === ways[0]) break; // (straight up works: that's what's meant)
+  }
+  if (!best) throw new Error(missed ? `Grow to solid: from ${missed} of the ${pv.length} points the faces don't meet the solid${way ? " that way" : " in any straight way"} — they face open air, not a gap (Smooth faces evens out a rough spot)` : "Grow to solid: the faces turn too many ways — no one way leads out of them all");
+  // The piece: the faces as its floor (turned over), the same moved out as its top, walls up from the rim
+  const { dir, reach } = best;
+  const top = (v: number): V3 => {
+    const p = pt(v), h = reach.get(v)! + GROW_INTO;
+    return [p[0] + dir[0] * h, p[1] + dir[1] * h, p[2] + dir[2] * h];
+  };
+  const out: number[] = [];
+  const tri = (a: V3, b: V3, c: V3) => out.push(...a, ...b, ...c);
+  const mine = new Set(tris), twin = new Map<string, number>();
+  for (let t = 0; t < nT; t++) for (let k = 0; k < 3; k++) twin.set(`${corners[t * 3 + k]}_${corners[t * 3 + ((k + 1) % 3)]}`, t);
+  for (const t of tris) {
+    const [a, b, c] = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]];
+    tri(pt(a), pt(c), pt(b));
+    tri(top(a), top(b), top(c));
+    for (const [x, y] of [[a, b], [b, c], [c, a]]) {
+      const o = twin.get(`${y}_${x}`);
+      if (o !== undefined && mine.has(o)) continue;
+      tri(pt(x), pt(y), top(y));
+      tri(pt(x), top(y), top(x));
+    }
+  }
+  const piece: RawMesh = { positions: Float32Array.from(out), faceIds: new Uint32Array(out.length / 9).fill(1) };
+  const r = meshBoolean("union", m, [piece], [what, "the grown piece"]);
+  if (!r) throw new Error(`Grow to solid: ${what} came out empty`);
+  return { positions: r.positions, faceIds: r.faceIds ?? facesOf(r), dir, gap: best.gap };
+}
+const sub3 = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 export type { Vec3 };

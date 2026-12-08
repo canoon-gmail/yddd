@@ -9,15 +9,17 @@ import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine,
 import {
   booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
-  solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
+  solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, boundsOf, faceSegments, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
 import { selectByName } from "./selectors";
+import { randomCopies } from "./randomCopies";
 import { scanGrid } from "./scan";
 import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
 import { write3mf } from "./threemf";
 import { isBrep, withShape, type Body, type Doc, type ShapeBody } from "./document";
+import { logged } from "./oplog";
 import { rustBoolean, rustShell } from "./rustmesh";
-import { closeGaps, cutMesh, meshBoolean, meshFaceToward, meshPieces, meshReport, meshSection, shellLayers } from "./meshops";
+import { closeGaps, cutMesh, meshBoolean, meshFaceToward, meshPieces, meshReport, meshSection, shellLayers, smoothFaces, growToSolid, smoothTip, meshTipOf } from "./meshops";
 import * as THREE from "three";
 import type { Viewport } from "./viewport";
 
@@ -515,6 +517,7 @@ export class Agent {
         if (s.faces.length > 80 || s.edges.length > 120) out.note = "lists cut short (first 80 faces / 120 edges)";
       }
     }
+    if (b.kind === "mesh" && b.faceColors) out.coloredFaces = coloredFaces(b.shape, b.faceColors);
     return out;
   }
 
@@ -786,6 +789,57 @@ export class Agent {
         const s = a.by ? translateShape(b.shape as Shape | Wire | TriMesh, vec(a.by, "by")) : b.shape;
         return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
       }
+      case "tip": {
+        // (a mesh's sharp point rounded within size: the point given, or where the faces given meet)
+        const mb = this.body(a.target);
+        if (mb.kind !== "mesh") throw new Error(`tip: "${mb.name}" isn't a mesh — make it one first (edit mesh)`);
+        let tip: V3 | null;
+        if (a.point !== undefined) tip = vec(a.point, "point");
+        else {
+          const faces = (Array.isArray(a.faces) ? a.faces : [a.faces]).map((x) => {
+            if (typeof x !== "number") throw new Error("tip: faces — mesh face ids meeting at the point (or point: [x, y, z])");
+            return x;
+          });
+          tip = meshTipOf(mb.shape, faces);
+          if (!tip) throw new Error(`tip: faces ${faces.join(", ")} don't meet at one point — give the faces round it, or point`);
+        }
+        const res = smoothTip(mb.shape, tip, num(a.size, "size"), `"${mb.name}"`);
+        return { ...this.changed(mb, new TriMesh(res.positions, res.faceIds), label), tip: tip.map(r3), shorter: r3(res.shorter) };
+      }
+      case "grow": {
+        // (a mesh's faces — the floor of a gap — pushed out until they meet the solid, the gap filled; direction: one
+        // way, else straight up if it works, else the way that meets the solid from every point soonest)
+        const mb = this.body(a.target);
+        if (mb.kind !== "mesh") throw new Error(`grow: "${mb.name}" isn't a mesh — make it one first (edit mesh)`);
+        const faces = (Array.isArray(a.faces) ? a.faces : [a.faces]).map((x) => {
+          if (typeof x !== "number") throw new Error("grow: faces — mesh face ids (numbers, from scene: coloredFaces or detail)");
+          return x;
+        });
+        const res = growToSolid(mb.shape, faces, `"${mb.name}"`, a.direction !== undefined ? vec(a.direction, "direction") : undefined);
+        const colors: Record<string, string> = { ...mb.faceColors };
+        for (const f of faces) delete colors[f];
+        const { faceColors: _f, ...rest } = withShape(mb, new TriMesh(res.positions, res.faceIds));
+        this.doc.commit(this.doc.bodies.map((x) => (x.id === mb.id ? ((Object.keys(colors).length ? { ...rest, faceColors: colors } : rest) as Body) : x)), `AI: ${label}`);
+        return { changed: this.info(this.doc.get(mb.id)!), direction: res.dir.map(r3), gap: r3(res.gap) };
+      }
+      case "smooth": {
+        // (a mesh's faces made one smooth surface: run into `blend` — default its coloured faces not smoothed — else the
+        // gently turned neighbours; walls stay sharp)
+        const mb = this.body(a.target);
+        if (mb.kind !== "mesh") throw new Error(`smooth: "${mb.name}" isn't a mesh — make it one first (edit mesh)`);
+        const ids = (a: unknown, what: string) => (Array.isArray(a) ? a : [a]).map((x) => {
+          if (typeof x !== "number") throw new Error(`smooth: ${what} — mesh face ids (numbers, from scene: coloredFaces or detail)`);
+          return x;
+        });
+        const faces = ids(a.faces, "faces");
+        const blend = a.blend !== undefined ? ids(a.blend, "blend") : Object.keys(mb.faceColors ?? {}).map(Number).filter((f) => !faces.includes(f));
+        const res = smoothFaces(mb.shape, faces, `"${mb.name}"`, blend.length ? blend : undefined);
+        const colors: Record<string, string> = { ...mb.faceColors };
+        for (const f of faces) delete colors[f];
+        const { faceColors: _f, ...rest } = withShape(mb, new TriMesh(res.positions, res.faceIds));
+        this.doc.commit(this.doc.bodies.map((x) => (x.id === mb.id ? ((Object.keys(colors).length ? { ...rest, faceColors: colors } : rest) as Body) : x)), `AI: ${label}`);
+        return { changed: this.info(this.doc.get(mb.id)!), patches: res.patches };
+      }
       case "shell": {
         const mb = this.body(a.target);
         if (mb.kind === "mesh") {
@@ -868,6 +922,40 @@ export class Agent {
           for (let i = 1; i < n; i++) made.push({ shape: rotateShape(g, each * i, center, axis), name: b.name, kind: b.kind });
         }
         return this.added(made, label);
+      }
+      case "random": {
+        // Macro → Random: copies of `target` (one object or a list: each copy one of them at random) scattered on a flat
+        // face — `on` a face object, or a solid's `face` (default "top") — random spots, sizes (% of each) and spins,
+        // kept inside the face and clear of each other (unless overlap); the same seed, the same layout
+        const refs = Array.isArray(a.target) ? a.target : [a.target];
+        const sources = refs.map((r) => this.body(r));
+        for (const s of sources) if (s.kind !== "solid" && s.kind !== "mesh") throw new Error(`random: "${s.name}" is a ${s.kind} — copies are of solids or meshes`);
+        if (a.on === undefined) throw new Error("random: on — the object to scatter on (a face object, or a solid + face)");
+        const on = this.brep(a.on);
+        const faceId = this.pick(on.shape, a.face ?? (on.kind === "face" ? on.shape.faces[0].hashCode : "top"), "face")[0];
+        const face = faceSegments(on.shape, faceId);
+        if (!face) throw new Error(`random: that face of "${on.name}" isn't flat — copies go on a flat face`);
+        const count = Math.round(num(a.count, "count", 20));
+        if (!(count >= 1 && count <= 500)) throw new Error("random: count 1…500");
+        const smallest = num(a.smallest, "smallest", 50), biggest = num(a.biggest, "biggest", 150);
+        if (!(smallest > 0) || biggest < smallest) throw new Error("random: smallest > 0 and biggest ≥ smallest (percent of each object's size)");
+        const aligns = { on: 0, half: 1, sunk: 2 } as const;
+        const align = aligns[(a.align as keyof typeof aligns) ?? "on"];
+        if (align === undefined) throw new Error('random: align is "on" (standing on the face), "half" (half in) or "sunk" (top on the face)');
+        const copies = randomCopies(sources, face, { count, smallest: smallest / 100, biggest: biggest / 100, align, spin: a.spin !== false, overlap: a.overlap === true, seed: Math.round(num(a.seed, "seed", 1)) });
+        if (!copies.length) throw new Error("random: none fit on that face — smaller sizes, fewer, or overlap: true");
+        const used = new Set(this.doc.bodies.map((b) => b.group));
+        let g = 1;
+        while (used.has(`Random ${g}`)) g++;
+        const group = typeof a.name === "string" && !used.has(a.name) ? a.name : `Random ${g}`;
+        const made = copies.map((c) => ({ ...this.doc.makeBody(c.build(), sources[c.pick].name.replace(/\s+\d+$/, ""), sources[c.pick].kind), group }) as Body);
+        this.doc.commit([...this.doc.bodies, ...made], `AI: ${label}`);
+        const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (const b of made) {
+          const [p, q] = boundsOf(b.shape);
+          for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], q[k]); }
+        }
+        return { group, made: made.length, box: { min: lo.map(r3), max: hi.map(r3) }, ...(made.length < count ? { note: `${made.length} of ${count} fit — fewer, smaller, or overlap: true` } : {}) };
       }
       case "hole": {
         // Holes drilled in: at points (one [x, y, z] or a list) on the surface, along `direction` (default: into the
@@ -1827,9 +1915,36 @@ export class Agent {
   async call(req: { tool: string; args?: Args }): Promise<Args> {
     await this.host.whenIdle();
     try {
-      return await this.run(req.tool, req.args ?? {});
+      return await logged(`AI ${req.tool}`, req.args ?? {}, undefined, () => this.run(req.tool, req.args ?? {}));
     } catch (e) {
       return { error: errorMessage(e) };
     }
   }
+}
+
+/**
+ * A mesh's faces the user coloured ("/" Colour faces — to point them out): by colour, each face's id (usable as a
+ * mesh face id, e.g. edit shell's faces), centre, average normal and area.
+ */
+function coloredFaces(m: TriMesh, colors: Readonly<Record<string, string>>): Args[] {
+  const P = m.positions, F = m.faceIds, acc = new Map<number, { c: V3; n: V3; area: number }>();
+  for (let t = 0; t < P.length / 9; t++) {
+    const id = F ? F[t] : 0;
+    if (!colors[id]) continue;
+    const i = t * 9, u: V3 = [P[i + 3] - P[i], P[i + 4] - P[i + 1], P[i + 5] - P[i + 2]], v: V3 = [P[i + 6] - P[i], P[i + 7] - P[i + 1], P[i + 8] - P[i + 2]];
+    const n = cross(u, v), area = Math.hypot(...n) / 2;
+    let e = acc.get(id);
+    if (!e) acc.set(id, (e = { c: [0, 0, 0], n: [0, 0, 0], area: 0 }));
+    for (let k = 0; k < 3; k++) {
+      e.c[k] += ((P[i + k] + P[i + 3 + k] + P[i + 6 + k]) / 3) * area;
+      e.n[k] += n[k] / 2;
+    }
+    e.area += area;
+  }
+  const by = new Map<string, Args[]>();
+  for (const [id, e] of acc) {
+    const nl = Math.hypot(...e.n) || 1;
+    by.set(colors[id], [...(by.get(colors[id]) ?? []), { id, center: e.c.map((x) => r3(x / (e.area || 1))), normal: e.n.map((x) => r3(x / nl)), area: r3(e.area) }]);
+  }
+  return [...by].map(([color, faces]) => ({ color, faces }));
 }

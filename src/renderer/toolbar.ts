@@ -45,7 +45,6 @@ export const TOOLBAR: { title: string; items: ToolbarItem[]; drawer?: boolean }[
       { cmd: "op.fillet", icon: "fillet", label: "Fillet" },
       { cmd: "op.chamfer", icon: "chamfer", label: "Chamfer" },
       { cmd: "op.shell", icon: "shell", label: "Shell" },
-      { cmd: "op.tube", icon: "tube", label: "Tube" },
       { cmd: "op.curveFace", icon: "curveFace", label: "Curve face" },
       { cmd: "op.fitPaths", icon: "fitPaths", label: "Fit to paths" },
       { cmd: "op.offset", icon: "offset", label: "Offset" },
@@ -119,11 +118,11 @@ export const TOOLBAR_ITEMS = new Map(TOOLBAR.flatMap((g) => g.items.map((it) => 
 export const NOT_RECENT = new Set(["Select", "History", "View", "X-ray"]);
 /**
  * Single commands kept off the strip too: Move (G) is used all the time and has its key; Revolve, Circular copy, Sweep,
- * Loft and Array copy have their own buttons in the viewport's corner.
+ * Loft and Array copy have their own buttons in the viewport's corner; Guide line and Measure are helpers, not modelling.
  */
-export const NOT_RECENT_CMDS = new Set(["xf.move", "op.revolve", "edit.circular", "op.sweep", "op.loft", "op.scrape", "edit.array"]);
-/** Tools not on the toolbar that go into the recent strip once used (Sand: menu / "/" only). */
-const RECENT_EXTRA = [{ cmd: "op.sand", icon: "sand", label: "Sand" }];
+export const NOT_RECENT_CMDS = new Set(["xf.move", "op.revolve", "edit.circular", "op.sweep", "op.loft", "op.scrape", "edit.array", "tool.guide", "tool.measure"]);
+/** Tools not on the toolbar that go into the recent strip once used (Sand, Tube, Project: menu / "/" only). */
+const RECENT_EXTRA = [{ cmd: "op.sand", icon: "sand", label: "Sand" }, { cmd: "op.tube", icon: "tube", label: "Tube" }, { cmd: "op.project", icon: "project", label: "Project" }];
 export const RECENT_ITEMS = new Map([
   ...TOOLBAR.filter((g) => !NOT_RECENT.has(g.title)).flatMap((g) => g.items.filter((it) => !NOT_RECENT_CMDS.has(it.cmd)).map((it) => [it.cmd, it] as const)),
   ...RECENT_EXTRA.map((it) => [it.cmd, it] as const),

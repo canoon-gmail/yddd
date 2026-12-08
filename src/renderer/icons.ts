@@ -43,6 +43,8 @@ export const ICONS: Record<string, string> = {
   // Tube: a short pipe seen from the side, its near end open (a ring)
   tube: svg(`<ellipse cx="7" cy="12" rx="3" ry="6.5"/><ellipse cx="7" cy="12" rx="1.4" ry="3.6" ${FILL}/><path d="M7 5.5h10c1.7 0 3 2.9 3 6.5s-1.3 6.5-3 6.5H7"/>`),
   shell: svg(`<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 6.2l5 2.8L12 11.8 7 9z" ${FILL}/><path d="M12 11.8V15M12 21v-5" ${SOFT}/>`),
+  // Project: an outline pushed straight down onto a curved surface, a panel where it lands
+  project: svg(`<path d="M3 20c3-5 15-5 18 0" ${SOFT}/><path d="M8 17.3c2.6-.9 5.4-.9 8 0v2.2c-2.6-.9-5.4-.9-8 0z" ${FILL}/><path d="M12 3v9M9 9l3 3 3-3"/><path d="M8 3.5h8" ${DASH} ${SOFT}/>`),
   curveFace: svg(`<path d="M4 6v13M20 6v13" ${SOFT}/><path d="M4 6c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5" ${SOFT}/><path d="M7.5 12.2c2.9.9 6.1.9 9 0v3.6c-2.9.9-6.1.9-9 0z" ${FILL}/>`),
   fitPaths: svg(`<path d="M7 3c-3 6-3 12 1 18M17 3c3 6 3 12-1 18" ${SOFT}/><ellipse cx="12" cy="6.5" rx="5.9" ry="1.5" ${FILL}/><ellipse cx="12" cy="12" rx="7.2" ry="1.7" ${FILL}/><ellipse cx="12" cy="17.5" rx="5.6" ry="1.5" ${FILL}/>`),
   offset: svg(`<rect x="3.5" y="5" width="17" height="14" rx="1.5" ${DASH} ${SOFT}/><rect x="7.5" y="8.5" width="9" height="7" rx="0.8" ${FILL}/><path d="M16.5 12h4M19 10.3l1.7 1.7-1.7 1.7"/>`),

@@ -38,8 +38,6 @@ html, body { margin: 0; height: 100%; overflow: hidden; user-select: none; }
 .mb-item.off { opacity: 0.4; }
 .mb-item.off.lit { background: transparent; color: inherit; }
 /* Right-click on one of several selected objects: the booleans (main.ts booleanMenu) */
-.bool-menu { min-width: 200px; }
-.bool-menu-title { padding: 4px 10px 6px; color: var(--muted); font-size: 0.9em; border-bottom: 1px solid var(--border); margin-bottom: 4px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .mb-sep { height: 1px; margin: 4px 6px; background: var(--border); }
 #toolbar {
   display: flex;
@@ -172,6 +170,14 @@ body.pro .op-help, body.pro #measure-panel .tip, body.pro #measure-panel .intro 
 .ol-group.drop-into { outline: 1px dashed var(--accent-2); outline-offset: -1px; }
 .ol-caret { width: 16px; background: none; border: none; color: var(--muted); cursor: pointer; padding: 0; font-size: 11px; }
 .ol-count { color: var(--muted); font-weight: normal; font-size: 11px; }
+/* Kept: objects put by out of the model (undo doesn't touch them) — the last group, always there to drop onto */
+.ol-kept-head { margin-top: 6px; border-top: 1px dashed rgba(255, 255, 255, 0.14); border-radius: 0 0 5px 5px; }
+.ol-kept-head.empty .ol-name { color: var(--muted); font-weight: normal; font-style: italic; }
+.ol-kept-head.empty .ol-name::after { content: " — drag objects here"; font-size: 11px; }
+.ol-row.ol-kept .ol-name { font-style: italic; opacity: 0.85; }
+.ol-kept-back, .ol-kept-drop { background: none; border: none; color: var(--muted); cursor: pointer; padding: 0 3px; font-size: 14px; line-height: 1; }
+.ol-kept-back:hover { color: var(--accent-2, #8cf); }
+.ol-kept-drop:hover { color: #e5484d; }
 .ol-empty, .muted { color: var(--muted); }
 
 #props table { width: 100%; border-collapse: collapse; }
@@ -219,6 +225,13 @@ kbd {
 .op-handle.grip { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 2px; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55); }
 .op-handle.ring { width: 34px; height: 34px; margin: -17px 0 0 -17px; background: transparent; border: 4px solid var(--c); }
 .op-handle.ring:hover { background: rgba(255, 255, 255, 0.12); }
+/* A gizmo (OpDrag.gizmo — Scale's, as the move gizmo): small square heads on the arms, a bigger ring at the middle. */
+.op-handle.square { width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 2px; border-width: 1.5px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55); }
+.op-handle.ring.gizmo { width: 40px; height: 40px; margin: -20px 0 0 -20px; border: 3.5px solid var(--c); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(0, 0, 0, 0.45); opacity: 0.9; }
+/* (the square itself is drawn in its plane — an SVG shape, as the move gizmo's; this is just where it's grabbed) */
+.op-handle.plane { width: 20px; height: 20px; margin: -10px 0 0 -10px; border-radius: 2px; border: none; background: transparent; box-shadow: none; }
+.op-handle.plane:hover { background: rgba(255, 255, 255, 0.18); }
+.op-handle.gizmo:hover { filter: brightness(1.3); }
 .op-handle.dragging { cursor: grabbing; --c: #ff9f1c; }
 /* Choice marks (e.g. Array copy's ±X / ±Y / ±Z): a click picks; the current one is filled. */
 .op-choice {

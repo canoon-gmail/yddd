@@ -1864,7 +1864,7 @@ export function tangentFaceFrame(shape: Shape, faceId: number, near?: V3): { fra
 }
 
 /** A frame on the plane through `c` with normal `z`: x level (world X on top / bottom faces), origin the world origin's projection. */
-function frameOnPlane(c: V3, z: V3): Frame {
+export function frameOnPlane(c: V3, z: V3): Frame {
   const ref: V3 = Math.abs(z[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
   // x = normalize(ref - (ref·z) z)  (for top/bottom faces this is world X)
   const rd = ref[0] * z[0] + ref[1] * z[1] + ref[2] * z[2];

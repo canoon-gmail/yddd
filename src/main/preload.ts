@@ -25,6 +25,12 @@ contextBridge.exposeInMainWorld("yddd", {
   appAction: (act: string) => ipcRenderer.send("app-action", act),
   confirm: (message: string) => ipcRenderer.invoke("confirm", message) as Promise<boolean>,
   ask: (req: { message: string; detail?: string; buttons: string[] }) => ipcRenderer.invoke("ask", req) as Promise<number>,
+  /** The operations log (main.ts opLog): `wait` — on disk before this returns (an operation's begin). */
+  /** File → New: another copy of YDDD in a window of its own. */
+  newWindow: () => ipcRenderer.send("app-action", "new-window"),
+  opLog: (line: string, wait = false) => (wait ? ipcRenderer.sendSync("oplog-sync", line) : ipcRenderer.send("oplog", line)) as unknown as void,
+  /** What was running when the window last stopped, never finished (once: then marked as started). */
+  opLogUnfinished: () => ipcRenderer.sendSync("oplog-unfinished") as string | null,
   writeRecovery: (rec: { savedAt: number; filePath: string | null; data: string }) => ipcRenderer.invoke("recovery-write", rec) as Promise<void>,
   readRecovery: () => ipcRenderer.invoke("recovery-read") as Promise<{ savedAt: number; filePath: string | null; data: string; file: string; more: number } | null>,
   adoptRecovery: (file: string) => ipcRenderer.invoke("recovery-adopt", file) as Promise<void>,

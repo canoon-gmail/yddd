@@ -23,7 +23,7 @@ export const MENUS: { label: string; items: MenuItem[] }[] = [
   {
     label: "&File",
     items: [
-      { label: "New", cmd: "file.new" },
+      { label: "New Window", cmd: "file.new" },
       { label: "Open…", cmd: "file.open" },
       { label: "Open Picture…", cmd: "file.openPicture" },
       { label: "Open Recent", recent: true },

@@ -23,6 +23,9 @@ interface YDDDApi {
   /** Message box with the given buttons; the clicked button's index (the last one on Esc). */
   ask(req: { message: string; detail?: string; buttons: string[] }): Promise<number>;
   /** Crash recovery: autosaved unsaved work (see App.autosave). */
+  newWindow(): void;
+  opLog(line: string, wait?: boolean): void;
+  opLogUnfinished(): string | null;
   writeRecovery(rec: { savedAt: number; filePath: string | null; data: string }): Promise<void>;
   /** The newest unsaved work left by a copy of YDDD that isn't running any more (`file`: its recovery file; `more`: others left). */
   readRecovery(): Promise<{ savedAt: number; filePath: string | null; data: string; file: string; more: number } | null>;

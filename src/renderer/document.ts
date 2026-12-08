@@ -79,6 +79,9 @@ export interface Look {
   readonly opacity?: number;
 }
 
+/** Mesh face colours ("/" Colour): face number (a TriMesh's faceIds) → "#rrggbb". */
+export type FaceColors = Readonly<Record<string, string>>;
+
 /** Group looks by group name (members without a look of their own take the group's). */
 export type GroupLooks = Readonly<Record<string, Look>>;
 
@@ -99,6 +102,8 @@ interface BodyBase {
   readonly gear?: GearRecord;
   /** Soft edges (Ctrl+H on edges): by place in its shape's edges — drawn in its own colour a little lighter, not dark. */
   readonly soft?: readonly number[];
+  /** A mesh's faces coloured by "/" Colour (to point them out — to the AI agents too): face number → "#rrggbb". */
+  readonly faceColors?: FaceColors;
   /** A circle sized by Fit to paths: the two paths (ids) it touches — changing one sizes it again (see Doc.followFits). */
   readonly fit?: { readonly paths: readonly [number, number] };
 }
@@ -421,7 +426,7 @@ export class Doc {
    * Start over with the given bodies (used by New / Open). Clears history. A dimension's `body` here
    * is an index into `bodies` (as saved in a file), turned into that body's new id.
    */
-  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[] })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
+  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; faceColors?: FaceColors })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
     this.guideList = guides;
     this.counters.clear();
     this.nextId = 1;

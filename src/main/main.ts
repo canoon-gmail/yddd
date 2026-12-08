@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, protocol } from "electron";
-import { execFile } from "node:child_process";
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { appendFileSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -243,6 +243,7 @@ function registerIpc(): void {
     else if (act === "devtools") w?.webContents.toggleDevTools();
     else if (act === "fullscreen") w?.setFullScreen(!w.isFullScreen());
     else if (act === "clear-recoveries") void clearOldRecoveries();
+    else if (act === "new-window") newInstance();
   });
 
   ipcMain.handle("confirm", async (_e, message: string) => {
@@ -264,6 +265,17 @@ function registerIpc(): void {
     return res.response;
   });
 
+  // The operations log (see opLog): a line from the window — "begin" ones waited for, so they're on disk before the work
+  ipcMain.on("oplog", (_e, line: string) => opLog(line));
+  ipcMain.on("oplog-sync", (e, line: string) => {
+    opLog(line);
+    e.returnValue = true;
+  });
+  // (the window starting: what was running when the last one stopped, if it never finished — then marked as started)
+  ipcMain.on("oplog-unfinished", (e) => {
+    e.returnValue = opLogUnfinished();
+    opLog("--- window started");
+  });
   // Crash recovery: the renderer autosaves unsaved work here; it's offered on the next start.
   ipcMain.handle("recovery-write", async (_e, rec: { savedAt: number; filePath: string | null; data: string }) => {
     const file = recoveryFile();
@@ -360,8 +372,66 @@ function readSettings(): Record<string, string> | null {
   }
 }
 
+/**
+ * File → New: another copy of YDDD, empty, in a window of its own (this one keeps its model) — the same program with the
+ * same switches (in development: Electron with the app), not the file this one was opened with.
+ */
+function newInstance(): void {
+  try {
+    const args = process.argv.slice(1).filter((a) => !/\.(yddd|y3d|stl|step|stp)$/i.test(a));
+    // (an AppImage: the AppImage itself — its program lives in a mount that goes when this copy quits)
+    spawn(process.env.APPIMAGE ?? process.execPath, process.env.APPIMAGE ? [] : args, { detached: true, stdio: "ignore", env: process.env }).unref();
+  } catch (e) {
+    void dialog.showMessageBox({ type: "error", message: "A new YDDD window couldn't be started", detail: String(e) });
+  }
+}
+
 function recoveryDir(): string {
   return process.env.YDDD_TEST ?? app.getPath("userData");
+}
+
+/**
+ * The operations log: each command, panel preview / Apply, background job and AI call, begun and ended (with its
+ * values and what it worked on) — so when YDDD stops or freezes, the last one begun and never ended is the cause.
+ * oplog.txt beside the recovery files, kept under OPLOG_MAX (then moved to oplog.1.txt — the one before kept).
+ */
+const OPLOG_MAX = 256 * 1024;
+const opLogFile = () => path.join(recoveryDir(), "oplog.txt");
+function opLog(line: string): void {
+  try {
+    const file = opLogFile();
+    try {
+      if (statSync(file).size > OPLOG_MAX) renameSync(file, path.join(recoveryDir(), "oplog.1.txt"));
+    } catch {
+      /* (none yet) */
+    }
+    const d = new Date(), at = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+    appendFileSync(file, `${at} [${process.pid}] ${line.replace(/\n/g, " ").slice(0, 2000)}\n`);
+  } catch {
+    /* (a log that can't be written mustn't stop the app) */
+  }
+}
+/** Since the last window start (of this copy of YDDD, or one that's gone): the operation begun and never ended, if any. */
+function opLogUnfinished(): string | null {
+  let text: string;
+  try {
+    text = readFileSync(opLogFile(), "utf8");
+  } catch {
+    return null;
+  }
+  const lines = text.trimEnd().split("\n");
+  const from = lines.map((l) => l.includes("--- window started")).lastIndexOf(true) + 1;
+  const open = new Map<string, string>();
+  let gone = "";
+  for (const l of lines.slice(from)) {
+    const m = / (begin|end) (#\d+)/.exec(l);
+    if (m?.[1] === "begin") open.set(m[2], l);
+    else if (m) open.delete(m[2]);
+    else if (l.includes("window stopped") || l.includes("window not responding")) gone = l;
+  }
+  const last = [...open.values()].pop();
+  if (!last) return gone ? gone.replace(/^.*?\] /, "") : null;
+  return last.replace(/^.*? begin #\d+ /, "") + (gone ? ` (${gone.replace(/^.*?\] /, "")})` : "");
 }
 
 /**
@@ -509,8 +579,12 @@ async function createWindow(): Promise<void> {
   });
   // The drawing window died (e.g. the geometry kernel crashed): say so and restart it — the
   // restarted window offers the last autosave.
+  // (frozen — a long cut — and back: logged, so a freeze shows in the operations log too)
+  win.on("unresponsive", () => opLog("window not responding"));
+  win.on("responsive", () => opLog("window responding again"));
   win.webContents.on("render-process-gone", (_e, details) => {
     if (details.reason === "clean-exit" || !win) return;
+    opLog(`window stopped: ${details.reason}, exit code ${details.exitCode}`);
     crashed = true;
     // Reload after the "gone" event, not inside it: while the dead renderer is still being torn
     // down a reload can be dropped, leaving a dark window. If the page still isn't back, load it again.

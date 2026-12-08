@@ -52,6 +52,7 @@ import {
   sectionShell,
   shellSteps,
   curveFacesOnto,
+  embossProject,
   flatFaceBoolean,
   sewFaces,
   booleanOp,
@@ -93,6 +94,7 @@ import {
   walkPath,
   type PathWalk,
   planarFaceFrame,
+  frameOnPlane,
   sketchOfShape,
   type SketchLoop,
   type SketchSeg,
@@ -203,7 +205,7 @@ import {
 } from "./kernel";
 import { selectByName } from "./selectors";
 import { Agent } from "./agent";
-import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
+import { Doc, copySlots, isBrep, lookOf, withShape, type ArrayRecord, type Body, type BodyGeom, type Dimension, type FaceColors, type GearRecord, type GroupLooks, type Guide, type HistoryEntry, type Look, type PathBody, type ShapeBody, type TextRecord } from "./document";
 import { Viewport, sameItem, type Pick as VpPick, type SelItem, type SelMode, type TransformResult, type GizmoFrame, type SnapKind } from "./viewport";
 import { DrawTool, BoxTool, CylinderTool, SphereTool, ConeTool, PolygonTool, TextTool, PointMoveTool, GuideTool, DivideFaceTool, type EdgeSides, type GuideState, type TextSettings, type TextJob, type Tool, type ToolHost, type PropField } from "./tools";
 import { KeyCast } from "./keycast";
@@ -226,10 +228,11 @@ import { COMMANDS, dragGesture, eventKey, isDefault, navAction, keyTable, keysPa
 import type { TutCtx, Tutorial } from "./tutorials";
 import * as macros from "./macros";
 import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
+import { lastUnfinished, logged, opBegin, opEnd } from "./oplog";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, swatchStyle, withTextOf, type DimMove } from "./bodies";
 import { rustBoolean, rustShell } from "./rustmesh";
-import { closeGaps, cutMesh, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
+import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
 import { HISTORY_BYTES, SAVED_HISTORY, type SavedHistory, type SavedStep } from "./savefile";
 import { closeSymbols, openSymbols } from "./symbols";
 import { addImage, imagesOf, loadImages, PICTURE_TYPES, type PictureRecord } from "./picture";
@@ -288,6 +291,11 @@ interface SavedView {
 
 /** Keys that apply an open Push/Pull, then start that command (a drag, then G: the result moved). */
 const PUSHPULL_THEN = ["xf.move", "xf.moveFrom", "xf.rotate", "xf.rotateFrom", "xf.scale"];
+/** A gizmo handle's arm on screen (px, see OpDrag.gizmo) — about the move gizmo's. */
+const GIZMO_PX = 72;
+/** Bodies panel: the paths and the pictures not in a group of their own, listed together at the end (see olGroupOf). */
+const AUTO_PATHS = "\u0001paths", AUTO_PICTURES = "\u0001pictures";
+const isAutoGroup = (g: string) => g === AUTO_PATHS || g === AUTO_PICTURES;
 
 
 
@@ -337,7 +345,7 @@ const MESH_QUALITY_KEY = "yddd.meshQuality";
 
 
 /** A body as saved in a .yddd file (see App.savedBody). */
-type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[] };
+type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors };
 
 /** What Ctrl+C leaves for every YDDD window (see App.copySelection). */
 type CopiedObjects = { format: "yddd-copy"; version: number; from: string; bodies: SavedBody[]; looks?: GroupLooks; images?: Record<string, string> };
@@ -371,7 +379,7 @@ export class App implements ToolHost {
     result: OpOutcome | null;
     key: string;
     /** Drag reference: line parameter and field value when the mouse first moved. */
-    anchor?: { x: number; y: number; v: number; /** where along the drag axis the cursor was (see opDrag) */ s?: number | null; /** the `also` fields' values then */ also?: number[] };
+    anchor?: { x: number; y: number; v: number; /** where along the drag axis the cursor was (see opDrag) */ s?: number | null; /** the `also` fields' values then */ also?: number[]; /** a gizmo handle (OpDrag.gizmo): its middle and arm's way on screen then */ g?: { cx: number; cy: number; ux: number; uy: number }; /** a gizmo's fine drag (Shift): on, and the value / the plain one when it began, the last value */ fine?: { on: boolean; base: number; raw: number; last: number } };
     /** Full-precision value of a snapped drag; used while the field still shows its rounded text. */
     exact?: { key: string; shown: string; value: number };
     dragQueued?: boolean;
@@ -433,7 +441,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2 };
+  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, projectHeight: 0.4, projectCut: false, projectBoth: false, projectJoin: false, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2, tip: 0.5 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -679,6 +687,33 @@ export class App implements ToolHost {
         el.hidden = true;
         return;
       }
+      // A gizmo handle (OpDrag.gizmo): screen-sized, as the move gizmo — an arm from the middle with its head (stretched
+      // while dragged: by how much the value's grown since grabbed), or the ring at the middle
+      if (drag.gizmo) {
+        const C = new THREE.Vector3(...(drag.at ? drag.at(values) : this.dragOrigin(drag))), sc = this.viewport.toScreen(C);
+        const dragging = el.classList.contains("dragging"), pl = drag.plane ? this.gizmoPlane(C, drag) : null;
+        const u = drag.look === "ring" ? { x: 0, y: 0 } : drag.plane ? (pl ? { x: 0, y: 0 } : null) : this.gizmoArm(C, drag);
+        const grabbed = dragging && this.op!.anchor?.g ? this.op!.anchor : null;
+        const stretch = grabbed && grabbed.v > 1e-9 ? Math.min(4, Math.max(0.15, (this.opNum(input) || 0) / grabbed.v)) : 1;
+        const cx = (grabbed?.g?.cx ?? sc.x) - r.left, cy = (grabbed?.g?.cy ?? sc.y) - r.top;
+        // (a two-axis square: in its plane, halfway along both arms — as the move gizmo's)
+        const mx = pl ? (pl[0].x + pl[1].x) * 0.5 * stretch : 0, my = pl ? (pl[0].y + pl[1].y) * 0.5 * stretch : 0;
+        const hx = cx + (u?.x ?? 0) * GIZMO_PX * stretch + mx, hy = cy + (u?.y ?? 0) * GIZMO_PX * stretch + my;
+        el.className = `op-handle ${drag.look ?? "square"} gizmo${dragging ? " dragging" : ""}`;
+        el.textContent = "";
+        el.title = drag.title ?? "Drag to change the value";
+        el.style.setProperty("--c", drag.color ?? "#1e88ff");
+        el.style.left = `${hx}px`;
+        el.style.top = `${hy}px`;
+        el.style.transform = "";
+        el.hidden = !u || (C.clone().project(this.viewport.camera).z > 1 && !dragging);
+        if (pl && !el.hidden) {
+          const k = 0.14, pts = [[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([a, b]) => `${hx + k * (a * pl[0].x + b * pl[1].x)},${hy + k * (a * pl[0].y + b * pl[1].y)}`).join(" ");
+          lines += `<polygon points="${pts}" fill="${dragging ? "#ff9f1c" : drag.color ?? "#1e88ff"}" fill-opacity="${dragging ? 0.8 : 0.5}" stroke="${dragging ? "#ff9f1c" : drag.color ?? "#1e88ff"}" stroke-opacity="0.9" stroke-width="1"/>`;
+        }
+        if (u && !el.hidden && drag.look === "square") lines += `<line x1="${cx}" y1="${cy}" x2="${hx}" y2="${hy}" stroke="${dragging ? "#ff9f1c" : drag.color ?? "#1e88ff"}" stroke-width="3" stroke-opacity="0.9" stroke-linecap="round"/>`;
+        return;
+      }
       const O = new THREE.Vector3(...this.dragOrigin(drag)), D = new THREE.Vector3(...this.dragDir(drag)).normalize();
       const P = drag.at ? new THREE.Vector3(...drag.at(values)) : O.clone().addScaledVector(D, (this.opNum(input) || 0) * this.dragUnit(drag));
       if (drag.look === "grip") grips.push({ i, P });
@@ -851,12 +886,28 @@ export class App implements ToolHost {
       if (cmd === "edit.clearGuides") return this.tool.clearGuides(); // (the sketch's own — on its plane)
       return this.toast("Sketch: click Exit Sketch first (keeps the outlines as faces)", "error");
     }
+    // (the operations log: what changes the model — not the view, select modes or help)
+    const b = /^(view|mode|help|nav)\./.test(cmd) ? null : opBegin(`command ${cmd}`, undefined, this.opLogOn());
     try {
       this.dispatch(cmd);
       if (recordRecent) this.pushRecent(cmd);
+      if (b) opEnd(b);
     } catch (e) {
+      if (b) opEnd(b, e);
       this.fail(e);
     }
+  }
+
+  /** For the operations log: what's selected — the objects (a mesh: its triangles), and how many faces / edges. */
+  private opLogOn(): string {
+    if (!this.selection.length) return "";
+    const ids = [...new Set(this.selection.map((s) => s.body))], kinds = new Set(this.selection.map((s) => s.kind));
+    const names = ids.slice(0, 3).map((id) => {
+      const b = this.doc.get(id);
+      return b ? `"${b.name.slice(0, 60)}" (${b.kind}${b.kind === "mesh" ? ` ${b.shape.triangleCount} triangles` : ""})` : `#${id}`;
+    });
+    const parts = kinds.has("body") ? "" : ` — ${this.selection.length} ${[...kinds].join("/")}${this.selection.length > 1 ? "s" : ""}`;
+    return names.join(", ") + (ids.length > 3 ? ` + ${ids.length - 3} more` : "") + parts;
   }
 
   /** Rarely used tools (Revolve / Circular copy / Sweep / Loft / Array copy) as small buttons in the viewport's bottom-left corner. */
@@ -1043,6 +1094,7 @@ export class App implements ToolHost {
       case "op.shell": return this.opShell();
       case "op.tube": return this.opTube();
       case "op.curveFace": return this.opCurveFace();
+      case "op.project": return this.opProject();
       case "op.close": return this.closeOpenings();
       case "op.offset": return this.opOffset();
       case "op.revolve": return this.opRevolve();
@@ -1051,6 +1103,9 @@ export class App implements ToolHost {
       case "op.fitPaths": return this.fitToPaths();
       case "op.thicken": return this.opThicken();
       case "op.sand": return this.opSand();
+      case "op.smoothFaces": return this.smoothSelectedFaces();
+      case "op.growToSolid": return this.growSelectedFaces();
+      case "op.smoothTip": return this.smoothTipOp();
       case "op.hull": return this.opHull();
       case "op.scrape": return this.opScrape();
       case "op.cut": return this.startCut();
@@ -1095,6 +1150,7 @@ export class App implements ToolHost {
       case "edit.ungroup": return this.ungroupSelected();
       case "edit.hide": return this.hideSelected();
       case "edit.toMesh": return this.convertToMesh();
+      case "edit.faceColor": return this.colorFaces();
       case "body.unlock": return this.located !== null ? this.lockBodies([this.located], false) : undefined;
       case "edit.selectAll":
         this.setMode("body");
@@ -1140,6 +1196,10 @@ export class App implements ToolHost {
       case "help.house": return this.toggleTutorial(HOUSE);
       case "help.planter": return this.toggleTutorial(PLANTER);
       case "help.propeller": return this.toggleTutorial(PROPELLER);
+      case "view.hidePaths": return this.showAllOf("path", false);
+      case "view.showPaths": return this.showAllOf("path", true);
+      case "view.hidePictures": return this.showAllOf("picture", false);
+      case "view.showPictures": return this.showAllOf("picture", true);
       case "view.menu": return this.showViewMenu();
       case "view.pro": return this.togglePro();
       case "view.clearRecent": return this.clearRecent();
@@ -1389,11 +1449,6 @@ export class App implements ToolHost {
       this.setSelection([]);
       return;
     }
-    // Two or more selected, right-clicked on one of them: a menu for them all (the selection stays)
-    if (!e.shiftKey && !e.ctrlKey && this.selection.length >= 2) {
-      const ids = this.selectedBodyIds();
-      if (ids.length >= 2 && ids.includes(pick.body) && this.selection.every((s) => s.kind === "body")) return this.selectionMenu(e, ids);
-    }
     const item: SelItem = { kind: "body", body: pick.body, id: 0 };
     this.setMode("body");
     if (e.shiftKey || e.ctrlKey) {
@@ -1401,66 +1456,7 @@ export class App implements ToolHost {
       this.setSelection(exists ? this.selection.filter((s) => !sameItem(s, item)) : [...this.selection, item]);
     } else {
       this.setSelection([item]);
-      // (an OpenCascade solid: selected, and its menu — not while an op's panel is open)
-      const b = this.doc.get(pick.body);
-      if (b?.kind === "solid" && isBrep(b) && !this.op) this.selectionMenu(e, [pick.body]);
     }
-  }
-
-  /** Right-click on a solid, or on one of several selected objects: Convert to mesh solid (the solids among them) — greyed with no solid. */
-  private selectionMenu(e: PointerEvent, ids: number[]): void {
-    this.closeBooleanMenu();
-    const solids = ids.filter((id) => this.doc.get(id)?.kind === "solid").length;
-    const menu = document.createElement("div");
-    menu.className = "mb-drop bool-menu";
-    const esc = (t: string) => t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-    const items: [string, string, string][] = [
-      ["edit.toMesh", "Convert to mesh solid", solids ? `The ${solids} solid${solids > 1 ? "s" : ""} made triangle meshes — their faces and edges kept (Cut, Fillet, Chamfer, booleans; no Push/Pull, Shell)` : "Convert to mesh: no solid selected"],
-    ];
-    menu.innerHTML = `<div class="bool-menu-title">${ids.length > 1 ? `${ids.length} objects selected` : esc(this.doc.get(ids[0])?.name ?? "")}</div>` + items.map(([cmd, label, tip]) =>
-      `<div class="mb-item${solids ? "" : " off"}" data-cmd="${cmd}" title="${esc(tip)}"><span class="mb-label">${label}</span><span class="mb-key">${esc((this.keys[cmd] ?? []).find((k) => !/Mouse\d|Drag$/.test(k)) ?? "")}</span></div>`).join("");
-    document.body.appendChild(menu);
-    // (by the cursor, kept inside the window)
-    const w = menu.offsetWidth, h = menu.offsetHeight;
-    menu.style.left = `${Math.max(4, Math.min(e.clientX, window.innerWidth - w - 4))}px`;
-    menu.style.top = `${Math.max(4, Math.min(e.clientY, window.innerHeight - h - 4))}px`;
-    menu.addEventListener("pointerover", (ev) => {
-      for (const x of menu.querySelectorAll(".mb-item")) x.classList.toggle("lit", x === (ev.target as HTMLElement).closest(".mb-item"));
-    });
-    menu.addEventListener("click", (ev) => {
-      const row = (ev.target as HTMLElement).closest<HTMLElement>(".mb-item");
-      if (!row || row.classList.contains("off")) return;
-      this.closeBooleanMenu();
-      if (row.dataset.cmd === "edit.toMesh") this.convertToMesh();
-    });
-    // (Esc, a click / right-click elsewhere, the view turning, the window losing focus: closed)
-    const away = (ev: Event) => {
-      if (ev instanceof KeyboardEvent ? ev.key === "Escape" : !menu.contains(ev.target as Node)) {
-        if (ev instanceof KeyboardEvent) ev.stopPropagation();
-        this.closeBooleanMenu();
-      }
-    };
-    setTimeout(() => {
-      if (this.boolMenu?.el !== menu) return;
-      window.addEventListener("pointerdown", away, true);
-      window.addEventListener("keydown", away, true);
-      window.addEventListener("blur", away);
-      window.addEventListener("wheel", away, true);
-    });
-    this.boolMenu = { el: menu, away };
-  }
-
-  private boolMenu: { el: HTMLElement; away: (ev: Event) => void } | null = null;
-
-  private closeBooleanMenu(): void {
-    const m = this.boolMenu;
-    if (!m) return;
-    this.boolMenu = null;
-    m.el.remove();
-    window.removeEventListener("pointerdown", m.away, true);
-    window.removeEventListener("keydown", m.away, true);
-    window.removeEventListener("blur", m.away);
-    window.removeEventListener("wheel", m.away, true);
   }
 
   /** In Face mode: the edge near the cursor (generous tolerance) if it bounds one of the selected faces. */
@@ -2157,39 +2153,46 @@ export class App implements ToolHost {
       this.positionHandle();
     }
     const O = new THREE.Vector3(...this.dragOrigin(drag)), D = new THREE.Vector3(...this.dragDir(drag)).normalize();
-    // Screen-space mapping: mouse movement projected onto the axis' on-screen direction,
-    // so the result doesn't depend on where the pointer is (e.g. started from a toolbar icon).
-    const s0 = this.viewport.toScreen(O), s1 = this.viewport.toScreen(O.clone().addScaledVector(D, 10));
-    const ax = s1.x - s0.x, ay = s1.y - s0.y;
-    const pxPer10 = Math.hypot(ax, ay);
-    if (pxPer10 < 5) return; // looking straight down the axis
-    // Where along the axis the cursor is: the axis' point nearest the line through the cursor into the scene — the
-    // pixels' rate at the handle alone ran ahead of the cursor under perspective (Offset dragged far out away from the
-    // camera: too big); null looking almost down the axis (then that rate)
-    const along = (cx: number, cy: number): number | null => {
-      const ray = this.viewport.ray(cx, cy), w = O.clone().sub(ray.origin);
-      const b = D.dot(ray.direction), den = 1 - b * b;
-      if (den < 0.05) return null;
-      const sAxis = (b * ray.direction.dot(w) - D.dot(w)) / den, tRay = (ray.direction.dot(w) - b * D.dot(w)) / den;
-      return tRay > 0 ? sAxis : null;
-    };
-    if (!op.anchor) {
-      const alsoNow = (drag.also ?? []).map((k) => op.inputs.find((i) => i.dataset.key === k)).map((i) => (i ? this.opNum(i) || 0 : 0));
-      op.anchor = { x: e.clientX, y: e.clientY, v: this.opNum(input) || 0, s: along(e.clientX, e.clientY), also: alsoNow };
-      return;
-    }
-    const unit = this.dragUnit(drag);
-    const sNow = op.anchor.s === null || op.anchor.s === undefined ? null : along(e.clientX, e.clientY);
-    const t = sNow !== null ? sNow - op.anchor.s! : (((e.clientX - op.anchor.x) * ax + (e.clientY - op.anchor.y) * ay) / pxPer10) * (10 / pxPer10);
-    let v = op.anchor.v + t / unit;
-    // Snapping (see Viewport.snapping): level with the object point under the cursor (corner, midpoint, centre, edge, guide), else grid.
-    // The world X / Y / Z lines cross the whole view, so a drag would keep catching them: only with Ctrl.
-    const sp = this.viewport.snapping(e) ? this.viewport.snapPoint(e.clientX, e.clientY, undefined, { axes: e.ctrlKey }) : null;
-    this.viewport.showSnapMarker(sp);
-    if (sp) v = sp.point.clone().sub(O).dot(D) / unit;
-    else {
-      const step = this.snapStep(e);
-      if (step > 0) v = Math.round(v / step) * step;
+    let v: number, unit = 1, sp: ReturnType<App["viewport"]["snapPoint"]> = null;
+    if (drag.gizmo) {
+      const g = this.gizmoDragValue(e, drag, input);
+      if (g === null) return;
+      v = g;
+    } else {
+      // Screen-space mapping: mouse movement projected onto the axis' on-screen direction,
+      // so the result doesn't depend on where the pointer is (e.g. started from a toolbar icon).
+      const s0 = this.viewport.toScreen(O), s1 = this.viewport.toScreen(O.clone().addScaledVector(D, 10));
+      const ax = s1.x - s0.x, ay = s1.y - s0.y;
+      const pxPer10 = Math.hypot(ax, ay);
+      if (pxPer10 < 5) return; // looking straight down the axis
+      // Where along the axis the cursor is: the axis' point nearest the line through the cursor into the scene — the
+      // pixels' rate at the handle alone ran ahead of the cursor under perspective (Offset dragged far out away from the
+      // camera: too big); null looking almost down the axis (then that rate)
+      const along = (cx: number, cy: number): number | null => {
+        const ray = this.viewport.ray(cx, cy), w = O.clone().sub(ray.origin);
+        const b = D.dot(ray.direction), den = 1 - b * b;
+        if (den < 0.05) return null;
+        const sAxis = (b * ray.direction.dot(w) - D.dot(w)) / den, tRay = (ray.direction.dot(w) - b * D.dot(w)) / den;
+        return tRay > 0 ? sAxis : null;
+      };
+      if (!op.anchor) {
+        const alsoNow = (drag.also ?? []).map((k) => op.inputs.find((i) => i.dataset.key === k)).map((i) => (i ? this.opNum(i) || 0 : 0));
+        op.anchor = { x: e.clientX, y: e.clientY, v: this.opNum(input) || 0, s: along(e.clientX, e.clientY), also: alsoNow };
+        return;
+      }
+      unit = this.dragUnit(drag);
+      const sNow = op.anchor.s === null || op.anchor.s === undefined ? null : along(e.clientX, e.clientY);
+      const t = sNow !== null ? sNow - op.anchor.s! : (((e.clientX - op.anchor.x) * ax + (e.clientY - op.anchor.y) * ay) / pxPer10) * (10 / pxPer10);
+      v = op.anchor.v + t / unit;
+      // Snapping (see Viewport.snapping): level with the object point under the cursor (corner, midpoint, centre, edge, guide), else grid.
+      // The world X / Y / Z lines cross the whole view, so a drag would keep catching them: only with Ctrl.
+      sp = this.viewport.snapping(e) ? this.viewport.snapPoint(e.clientX, e.clientY, undefined, { axes: e.ctrlKey }) : null;
+      this.viewport.showSnapMarker(sp);
+      if (sp) v = sp.point.clone().sub(O).dot(D) / unit;
+      else {
+        const step = this.snapStep(e);
+        if (step > 0) v = Math.round(v / step) * step;
+      }
     }
     if (drag.min !== undefined) v = Math.max(drag.min, v);
     op.exact = sp ? { key: drag.key, shown: fmt(v), value: v } : undefined;
@@ -2220,6 +2223,71 @@ export class App implements ToolHost {
         this.previewOp();
       });
     }
+  }
+
+  /**
+   * A gizmo handle's value (OpDrag.gizmo) for the cursor now: the value when grabbed times how much further / nearer the
+   * head is from the middle along its arm (a ring: the cursor from the middle) — on screen, as the move gizmo's; null
+   * on grabbing (or looking down its arm). Shift: fine — a tenth as fast from where it was pressed (as the rotate gizmo);
+   * let go, on from there. Ctrl: 5 % steps (fine: 1 %).
+   */
+  private gizmoDragValue(e: PointerEvent, drag: OpDrag, input: OpInput): number | null {
+    const op = this.op!;
+    if (!op.anchor?.g) {
+      const C = new THREE.Vector3(...(drag.at ? drag.at(this.opValues().values) : this.dragOrigin(drag)));
+      const c = this.viewport.toScreen(C), pl = this.gizmoPlane(C, drag);
+      const u = pl ? (({ x, y }) => ({ x: x / (Math.hypot(x, y) || 1), y: y / (Math.hypot(x, y) || 1) }))({ x: pl[0].x + pl[1].x, y: pl[0].y + pl[1].y }) : drag.plane ? null : this.gizmoArm(C, drag);
+      if (!u && drag.look !== "ring") return null;
+      const also = (drag.also ?? []).map((k) => op.inputs.find((i) => i.dataset.key === k)).map((i) => (i ? this.opNum(i) || 0 : 0));
+      op.anchor = { x: e.clientX, y: e.clientY, v: this.opNum(input) || 0, also, g: { cx: c.x, cy: c.y, ux: u?.x ?? 0, uy: u?.y ?? 0 } };
+      return null;
+    }
+    const { x, y, v: v0, g } = op.anchor, gx = x - g.cx, gy = y - g.cy, mx = e.clientX - g.cx, my = e.clientY - g.cy;
+    let ratio: number;
+    if (drag.look === "ring") {
+      const d0 = Math.hypot(gx, gy);
+      ratio = d0 > 4 ? Math.hypot(mx, my) / d0 : 1 + (mx - gx - (my - gy)) / GIZMO_PX;
+    } else {
+      const d0 = gx * g.ux + gy * g.uy, d = mx * g.ux + my * g.uy;
+      ratio = Math.abs(d0) > 4 ? d / d0 : 1 + (d - d0) / GIZMO_PX;
+    }
+    const raw = Math.max(1, v0 * ratio), fine = (op.anchor.fine ??= { on: false, base: raw, raw, last: raw });
+    if (e.shiftKey && !fine.on) Object.assign(fine, { on: true, base: fine.last, raw });
+    else if (!e.shiftKey && fine.on) {
+      // (Shift let go: on from the value now — the grab's value made the one the cursor gives here, no jump)
+      fine.on = false;
+      if (ratio > 1e-9) op.anchor.v = fine.last / ratio;
+    }
+    let v = fine.on ? Math.max(1, fine.base + (raw - fine.raw) * 0.1) : Math.max(1, op.anchor.v * ratio);
+    if (e.ctrlKey) v = fine.on ? Math.max(1, Math.round(v)) : Math.max(5, Math.round(v / 5) * 5);
+    fine.last = v;
+    return v;
+  }
+
+  /**
+   * A plane gizmo handle's two axes on screen at C (px for GIZMO_PX of either, shortened as they turn away — a square
+   * lying in their plane, as the move gizmo's) — null seeing the plane edge on.
+   */
+  private gizmoPlane(C: THREE.Vector3, drag: OpDrag): [{ x: number; y: number }, { x: number; y: number }] | null {
+    if (!drag.plane) return null;
+    const cam = this.viewport.camera, eps = Math.max(1e-6, cam.position.distanceTo(C) * 0.01);
+    const side = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion), c = this.viewport.toScreen(C);
+    const b = this.viewport.toScreen(C.clone().addScaledVector(side, eps)), lb = Math.hypot(b.x - c.x, b.y - c.y);
+    if (lb < 1e-9) return null;
+    const [p, q] = drag.plane.map((a) => {
+      const s = this.viewport.toScreen(C.clone().addScaledVector(new THREE.Vector3(...a), eps));
+      return { x: ((s.x - c.x) / lb) * GIZMO_PX, y: ((s.y - c.y) / lb) * GIZMO_PX };
+    });
+    return Math.abs(p.x * q.y - p.y * q.x) < 0.04 * GIZMO_PX * GIZMO_PX ? null : [p, q];
+  }
+
+  /** A gizmo arm's way on screen (unit, px) at C along the drag's dir — null looking (nearly) down it. */
+  private gizmoArm(C: THREE.Vector3, drag: OpDrag): { x: number; y: number } | null {
+    const cam = this.viewport.camera, eps = Math.max(1e-6, cam.position.distanceTo(C) * 0.01);
+    const D = new THREE.Vector3(...this.dragDir(drag)).normalize(), side = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
+    const c = this.viewport.toScreen(C), a = this.viewport.toScreen(C.clone().addScaledVector(D, eps)), b = this.viewport.toScreen(C.clone().addScaledVector(side, eps));
+    const la = Math.hypot(a.x - c.x, a.y - c.y), lb = Math.hypot(b.x - c.x, b.y - c.y);
+    return la < 0.15 * lb || la < 1e-9 ? null : { x: (a.x - c.x) / la, y: (a.y - c.y) / la };
   }
 
   opValues(): { values: Record<string, number>; key: string } {
@@ -2285,7 +2353,7 @@ export class App implements ToolHost {
         this.startOpJob(op, values, key, err);
         return null;
       }
-      const result = op.spec.compute(values);
+      const result = logged(`${op.spec.label} preview`, values, this.opLogOn(), () => op.spec.compute(values));
       this.showOpResult(op, result, key, err);
       op.previewMs = performance.now() - t0;
       return result;
@@ -2302,7 +2370,7 @@ export class App implements ToolHost {
     err.classList.remove("warn");
     err.classList.add("waiting");
     const t0 = performance.now();
-    const done: Promise<void> = op.spec.computeAsync!(values)
+    const done: Promise<void> = logged(`${op.spec.label} preview (background kernel)`, values, this.opLogOn(), () => op.spec.computeAsync!(values))
       .then(
         (result) => {
           if (this.op !== op) return;
@@ -2439,7 +2507,10 @@ export class App implements ToolHost {
     let done: { select: number[]; solidMode?: boolean; then?: () => void } | null;
     try {
       // (a transform preview builds the exact result only now — in the background kernel if it can: Stop / Esc ends it)
-      done = result.commitAsync && this.bgKernel.ready ? await this.whileBusy(`${op.spec.label}…`, () => result.commitAsync!()) : result.commit();
+      const values = this.opValues().values, on = this.opLogOn();
+      done = result.commitAsync && this.bgKernel.ready
+        ? await this.whileBusy(`${op.spec.label}…`, () => logged(`${op.spec.label} apply (background kernel)`, values, on, () => result.commitAsync!()))
+        : logged(`${op.spec.label} apply`, values, on, () => result.commit());
     } catch (e) {
       if (e instanceof JobCancelled) return void (this.op === op && this.toast("Stopped — nothing changed"));
       const err = this.opPanel.querySelector(".op-error");
@@ -3314,6 +3385,101 @@ export class App implements ToolHost {
     return per;
   }
 
+  /**
+   * Smooth faces (see smoothFaces): the selected faces of each mesh made one smooth surface, running into its faces
+   * coloured by Colour faces that weren't selected (none: those meeting it gently); walls stay sharp. One undo step;
+   * the smoothed faces' colours taken off (they're one face now).
+   */
+  private smoothSelectedFaces(): void {
+    const per = new Map<number, number[]>();
+    for (const s of this.selection) if (s.kind === "face" && this.doc.get(s.body)?.kind === "mesh") per.set(s.body, [...(per.get(s.body) ?? []), s.id]);
+    if (!per.size) return this.toast("Smooth faces: select the faces to smooth on a mesh solid (Face mode, key 2) — colour the faces it should run into (Colour faces); Ctrl+M makes a solid a mesh", "error");
+    this.endInteractions();
+    const made = new Map<number, Body>();
+    let patches = 0;
+    try {
+      for (const [id, faces] of per) {
+        const b = this.doc.get(id) as Body & { kind: "mesh" };
+        if (!meshHasFaces(b.shape)) return this.toast(`Smooth faces: "${b.name}" is too big a mesh to find its faces in`, "error");
+        const blend = Object.keys(b.faceColors ?? {}).map(Number).filter((f) => !faces.includes(f));
+        const res = smoothFaces(b.shape, faces, `"${b.name}"`, blend.length ? blend : undefined);
+        patches += res.patches;
+        const colors: Record<string, string> = { ...b.faceColors };
+        for (const f of faces) delete colors[f];
+        const { faceColors: _f, ...rest } = withShape(b, new TriMesh(res.positions, res.faceIds));
+        made.set(id, (Object.keys(colors).length ? { ...rest, faceColors: colors } : rest) as Body);
+      }
+    } catch (e) {
+      return this.toast(`Smooth faces: ${errorMessage(e)}`, "error");
+    }
+    this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), "Smooth faces");
+    this.setSelection([]);
+    this.toast(`Smooth faces: ${patches} patch${patches > 1 ? "es" : ""} smoothed${made.size > 1 ? ` on ${made.size} meshes` : ""}`);
+  }
+
+  /**
+   * Grow to solid (see growToSolid): the selected faces of each mesh pushed out — straight up if that works — until they
+   * meet the solid, the gap filled (union). One undo step; the grown faces' colours taken off (they're gone).
+   */
+  private growSelectedFaces(): void {
+    const per = new Map<number, number[]>();
+    for (const s of this.selection) if (s.kind === "face" && this.doc.get(s.body)?.kind === "mesh") per.set(s.body, [...(per.get(s.body) ?? []), s.id]);
+    if (!per.size) return this.toast("Grow to solid: select the floor of the gap on a mesh solid (Face mode, key 2) — Ctrl+M makes a solid a mesh", "error");
+    if (!manifoldReady()) return this.toast("Grow to solid: the mesh tools are still loading — try again in a moment", "error");
+    this.endInteractions();
+    const made = new Map<number, Body>();
+    let gap = 0;
+    try {
+      for (const [id, faces] of per) {
+        const b = this.doc.get(id) as Body & { kind: "mesh" };
+        if (!meshHasFaces(b.shape)) return this.toast(`Grow to solid: "${b.name}" is too big a mesh to find its faces in`, "error");
+        const res = growToSolid(b.shape, faces, `"${b.name}"`);
+        gap = Math.max(gap, res.gap);
+        const colors: Record<string, string> = { ...b.faceColors };
+        for (const f of faces) delete colors[f];
+        const { faceColors: _f, ...rest } = withShape(b, new TriMesh(res.positions, res.faceIds));
+        made.set(id, (Object.keys(colors).length ? { ...rest, faceColors: colors } : rest) as Body);
+      }
+    } catch (e) {
+      return this.toast(errorMessage(e), "error");
+    }
+    this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), "Grow to solid");
+    this.setSelection([]);
+    this.toast(`Grow to solid: the gap filled (up to ${fmt(gap)} mm)`);
+  }
+
+  /**
+   * Smooth tip (see smoothTip): the point where the selected faces of a mesh meet (or the faces either side of the
+   * selected edges) rounded within Size of it; the preview is the real result.
+   */
+  private smoothTipOp(): void {
+    const faces = new Set<number>();
+    let bodyId = -1;
+    for (const s of this.selection) {
+      if (this.doc.get(s.body)?.kind !== "mesh" || (s.kind !== "face" && s.kind !== "edge")) continue;
+      if (bodyId >= 0 && s.body !== bodyId) return this.toast("Smooth tip: one tip at a time — pick faces or edges of one mesh", "error");
+      bodyId = s.body;
+      if (s.kind === "face") faces.add(s.id);
+      else for (const f of edgeFaces(s.id)) faces.add(f);
+    }
+    const b = this.doc.get(bodyId);
+    if (b?.kind !== "mesh") return this.toast("Smooth tip: select the faces (Face mode, 2) or edges (Edge mode, 3) of a mesh solid that meet at the point to round — Ctrl+M makes a solid a mesh", "error");
+    if (faces.size < 2) return this.toast("Smooth tip: select at least two faces (or the edges) that meet at the point", "error");
+    const tip = meshTipOf(b.shape, faces);
+    if (!tip) return this.toast(`Smooth tip: the ${faces.size} faces don't meet at one point — select just the faces round the tip`, "error");
+    this.startOp({
+      title: "Smooth tip",
+      label: "Smooth tip",
+      fields: [{ key: "size", label: "Size (mm)", value: this.defaults.tip, step: 0.1, min: 0 }],
+      compute: ({ size }) => {
+        if (size <= 0) throw new Error("size must be greater than 0");
+        const res = smoothTip(b.shape, tip, size, `"${b.name}"`);
+        return this.replaceOutcome(new Map([[bodyId, new TriMesh(res.positions, res.faceIds)]]), "Smooth tip");
+      },
+      remember: ({ size }) => void (this.defaults.tip = size),
+    });
+  }
+
   private meshRound(kind: "fillet" | "chamfer"): void {
     const isFillet = kind === "fillet", title = isFillet ? "Fillet" : "Chamfer";
     if (!manifoldReady()) return this.toast(`${title}: the mesh tools are still loading — try again in a moment`, "error");
@@ -3354,7 +3520,7 @@ export class App implements ToolHost {
    */
   private opSand(): void {
     if (!this.doc.bodies.some((b) => b.kind === "mesh" && !this.hidden.has(b.id)))
-      return this.toast("Sand works on meshes — right-click a solid → Convert to mesh solid first", "error");
+      return this.toast("Sand works on meshes — select a solid and Ctrl+M (Convert to mesh solid) first", "error");
     // (the brush doesn't use the selection: cleared — a selected mesh flickered between its selected colour and the
     // stroke's quick drawing at every stroke)
     this.setSelection([]);
@@ -3695,6 +3861,101 @@ export class App implements ToolHost {
       hover: (e) => {
         const t = targetAt(e);
         this.viewport.setHighlight(lit, t && t !== "bad" ? { kind: "face", body: t.bodyId, id: t.faceId } : null);
+        this.viewport.canvas.style.cursor = t === "bad" ? "not-allowed" : t ? "pointer" : "crosshair";
+      },
+    });
+    this.viewport.setHighlight(lit, null);
+  }
+
+  /**
+   * Project: the selected flat face objects (a window sketched on a side view) pushed straight onto a solid clicked —
+   * as seen from the side each face faces, exactly its outline there — as panels even thick on the surface (curved
+   * too): raised (new solids, or joined) or cut in. Both sides: every side the outline passes (a car's two sides at
+   * once). One undo step; the face objects used up.
+   */
+  private opProject(): void {
+    const outl = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)).filter((b): b is Body => b?.kind === "face" && isBrep(b));
+    if (!outl.length) {
+      this.toast("Project: select the flat face(s) to put on — a sketch drawn on a view (Sketch, K), not pushed yet", "error");
+      return;
+    }
+    const outIds = new Set(outl.map((b) => b.id));
+    const lit = this.selection.filter((s) => outIds.has(s.body));
+    // (a solid selected with them: the one to project onto, no click needed)
+    const sel = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)).filter((b) => b?.kind === "solid" && isBrep(b));
+    let targetId: number | null = sel.length === 1 ? sel[0]!.id : null;
+    const todo = "Click the solid to project onto";
+    const note = (text: string) => {
+      const el = this.opPanel.querySelector(".op-note");
+      if (el) el.textContent = text;
+    };
+    const targetAt = (e: PointerEvent): number | "bad" | null => {
+      const hit = this.viewport.pick(e.clientX, e.clientY, "face");
+      const b = hit && this.doc.get(hit.body);
+      if (!hit || !b) return null;
+      return b.kind === "solid" && isBrep(b) && !outIds.has(b.id) ? b.id : "bad";
+    };
+    // Each outline straight along the way it looks (into the solid from its side) — drawn facing away: the other way
+    const project = (target: Solid, f: Parameters<typeof embossProject>[1], height: number, cut: boolean, both: boolean): Solid[] => {
+      const n = f.normalAt().toTuple() as V3;
+      try {
+        return embossProject(target, f, [-n[0], -n[1], -n[2]], height, cut, !both);
+      } catch (e) {
+        if (!/doesn't land/.test(String(e))) throw e;
+        return embossProject(target, f, n, height, cut, !both);
+      }
+    };
+    this.startOp({
+      title: "Project",
+      label: "Project",
+      note: targetId !== null ? `On: "${this.doc.get(targetId)!.name}" · click another solid to change` : "On: —",
+      hint: `Project: ${todo.toLowerCase()} · Enter apply · Esc cancel`,
+      fields: [
+        { key: "height", label: "Height (mm)", value: this.defaults.projectHeight, step: 0.1, min: 0 },
+        { key: "cut", label: "Cut in (a recess)", type: "checkbox", value: this.defaults.projectCut ? 1 : 0 },
+        { key: "both", label: "Both sides (all the way through)", type: "checkbox", value: this.defaults.projectBoth ? 1 : 0 },
+        { key: "join", label: "Join to the solid", type: "checkbox", value: this.defaults.projectJoin ? 1 : 0, off: (v) => !!v.cut },
+      ],
+      compute: ({ height, cut, both, join }) => {
+        if (targetId === null) throw new OpWaiting(todo);
+        const host = this.doc.get(targetId);
+        if (!host || host.kind !== "solid" || !isBrep(host)) throw new OpWaiting(todo);
+        if (!(height > 0)) throw new Error("the height must be more than 0");
+        const pieces = outl.flatMap((b) => (b.shape as Shape).faces.flatMap((f) => project(host.shape as Solid, f, height, !!cut, !!both)));
+        const hostId = host.id;
+        return {
+          ghost: new Map(pieces.map((p, i) => [-(i + 1), p as Shape])),
+          hide: [...outIds],
+          commit: () => {
+            const rest = this.doc.bodies.filter((b) => !outIds.has(b.id));
+            if (cut || join) {
+              const res = booleanOp(cut ? "subtract" : "union", this.solidOf(hostId, "Project"), pieces);
+              if (!isValidShape(res)) throw new Error(`the result isn't a valid solid — try ${cut ? "a shallower cut" : "a lower height"}, or leave it unjoined`);
+              this.doc.commit(rest.map((b) => (b.id === hostId ? withShape(b, res) : b)), cut ? "Project (cut)" : "Project");
+              return { select: [hostId], solidMode: true, then: () => this.toast(`Project: ${cut ? "cut into" : "joined to"} "${host.name}"`) };
+            }
+            const group = pieces.length > 1 ? this.newGroupName("Projected") : undefined;
+            const made = pieces.map((p) => ({ ...this.doc.makeBody(p, "Projected"), ...(group ? { group } : {}) }));
+            this.doc.commit([...rest, ...made], "Project");
+            if (group) this.olCollapsed.delete(group);
+            const said = `Project: ${made.length} panel${made.length > 1 ? `s in "${group}"` : ""} on "${host.name}" — not joined (colour them: glass, a badge)`;
+            return { select: made.map((b) => b.id), solidMode: true, then: () => this.toast(said) };
+          },
+        };
+      },
+      remember: ({ height, cut, both, join }) => Object.assign(this.defaults, { projectHeight: height, projectCut: !!cut, projectBoth: !!both, projectJoin: !!join }),
+      pick: (e) => {
+        const t = targetAt(e);
+        if (!t) return;
+        if (t === "bad") return this.toast("Project: click a solid to put the outline on", "error");
+        targetId = t;
+        note(`On: "${this.doc.get(t)!.name}" · click another solid to change`);
+        if (this.op) this.op.key = "";
+        this.previewOp();
+      },
+      hover: (e) => {
+        const t = targetAt(e);
+        this.viewport.setHighlight(lit, t && t !== "bad" ? { kind: "body", body: t, id: 0 } : null);
         this.viewport.canvas.style.cursor = t === "bad" ? "not-allowed" : t ? "pointer" : "crosshair";
       },
     });
@@ -4572,9 +4833,7 @@ export class App implements ToolHost {
     const lone = one && one.kind === "path" ? extendEnds(one.shape as Wire) : null;
     /** How far each end is lengthened (Shift-dragged: both as the end grabbed, ek). */
     const ext = (v: Record<string, number>): [number, number] => (v.eboth ? [v[v.ek ? "e1" : "e0"], v[v.ek ? "e1" : "e0"]] : [v.e0 || 0, v.e1 || 0]);
-    // Typed values: about the bottom centre (the base stays put). The grips (as in SketchUp) on the outline box: a corner
-    // scales evenly, an edge's middle along its two axes, a face's middle along one — the grip opposite stays put;
-    // Shift while dragging (or "From the centre"): about the middle. Fixed point per axis: px / py / pz, -1 low side · 0 middle · 1 high side.
+    // Typed values and the gizmo: about the bottom centre (the base stays put); "From the centre": about the middle. Fixed point per axis: px / py / pz, -1 low side · 0 middle · 1 high side.
     const centre: V3 = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
     const side = (i: number, g: number) => (g < 0 ? lo[i] : g > 0 ? hi[i] : centre[i]);
     // A grip grabbed after scaling (another grip, or typed): the box stays where it is — its opposite side the new fixed
@@ -4591,40 +4850,34 @@ export class App implements ToolHost {
       const f = factors(v), o = pivotOf(v), t = shiftOf(v);
       return [0, 1, 2].map((i) => o[i] + t[i] + f[i] * (p[i] - o[i])) as V3;
     };
-    /** Grabbing grip `g` (Shift: about the centre): its fixed point, and the shift keeping the box where it is. */
-    const grab = (g: number[]) => (v: Record<string, number>, shift: boolean): Record<string, number> => {
-      // (the "From the centre" box itself follows Shift on the first drag step — see opDrag)
-      const out: Record<string, number> = {};
-      for (const i of [0, 1, 2]) out[pk[i]] = g[i] !== 0 ? -g[i] : v[pk[i]];
-      const o = pivotOf({ ...out, center: shift ? 1 : 0 }), now = moved(v, o);
-      for (const i of [0, 1, 2]) out[tk[i]] = +(now[i] - o[i]).toFixed(9);
-      return out;
-    };
     const flat = [0, 1, 2].map((i) => size[i] < 1e-9);
     const live = [0, 1, 2].filter((i) => !flat[i]);
     const drags: OpDrag[] = [];
     const axisColor = ["#e5484d", "#30a46c", "#3e8bff"];
     const keyOf = ["x", "y", "z"];
-    for (const gx of [-1, 0, 1]) for (const gy of [-1, 0, 1]) for (const gz of [-1, 0, 1]) {
-      const g = [gx, gy, gz];
-      const on = [0, 1, 2].filter((i) => g[i] !== 0);
-      // (none on a flat side: the middle one stands for it; not the box's middle)
-      if (!on.length || on.some((i) => flat[i])) continue;
-      const even = on.length === live.length; // a corner (of a flat box: its corners in its plane)
-      if (text && !even) continue; // text scales evenly
-      const rest = g.map((k, i) => side(i, k)) as V3, from = g.map((k, i) => side(i, -k)) as V3;
-      const dir = [0, 1, 2].map((i) => rest[i] - from[i]) as V3, half = [0, 1, 2].map((i) => rest[i] - centre[i]) as V3;
-      const len = Math.hypot(...dir);
-      const keys = on.map((i) => keyOf[i]);
-      drags.push({
-        origin: from, dir, unit: len / 100, look: "grip", color: even ? "#ffd84a" : on.length === 1 ? axisColor[on[0]] : "#e8e8e8",
-        ...(even ? { key: "s" } : { key: keys[0], also: keys.slice(1), mul: "s" }),
-        sets: grab(g),
-        at: (v) => moved(v, rest),
-        title: `Drag to scale ${even ? "evenly" : `along ${keys.join(" + ").toUpperCase()}`} — the opposite side stays put (Shift: about the centre)`,
-        shift: { key: "center", origin: centre, dir, unit: Math.hypot(...half) / 100 },
-      });
-    }
+    // The gizmo, as the move one: an arm along each axis with a small square head — dragged out / in, that axis scaled
+    // by how much further / nearer the head is — and a bigger ring at the middle scaling evenly in 3D. At the box's
+    // middle, moving with it; the base stays put ("From the centre": about the middle). Shift: fine, as the rotate gizmo.
+    const mid = (v: Record<string, number>) => moved(v, centre);
+    if (!text)
+      for (const i of live) {
+        const dir: V3 = [0, 0, 0];
+        dir[i] = 1;
+        drags.push({ origin: centre, dir, key: keyOf[i], look: "square", gizmo: true, color: axisColor[i], at: mid, title: `Drag to scale along ${keyOf[i].toUpperCase()} — out: longer, in: shorter (Shift: fine)` });
+      }
+    // (two axes at once: a small square between their arms, coloured as the move gizmo's — XY blue, YZ red, XZ green)
+    if (!text)
+      for (const [i, j, n] of [[0, 1, 2], [1, 2, 0], [0, 2, 1]]) {
+        if (flat[i] || flat[j]) continue;
+        const dir: V3 = [0, 0, 0];
+        dir[i] = dir[j] = Math.SQRT1_2;
+        const ab = `${keyOf[i]} + ${keyOf[j]}`.toUpperCase();
+        const ai: V3 = [0, 0, 0], aj: V3 = [0, 0, 0];
+        ai[i] = 1;
+        aj[j] = 1;
+        drags.push({ origin: centre, dir, plane: [ai, aj], key: keyOf[i], also: [keyOf[j]], look: "plane", gizmo: true, color: axisColor[n], at: mid, title: `Drag to scale along ${ab} together (Shift: fine)` });
+      }
+    drags.push({ origin: centre, dir: [1, 0, 0], key: "s", look: "ring", gizmo: true, color: "#ffd84a", at: mid, title: "Drag to scale evenly in 3D — out: bigger, in: smaller (Shift: fine)" });
     lone?.forEach((end, k) => drags.push({
       origin: end.point, dir: end.out, key: k ? "e1" : "e0", look: "grip", color: "#ff9f40",
       sets: () => ({ ek: k }),
@@ -4660,7 +4913,7 @@ export class App implements ToolHost {
           { key: "y", label: "Y (% or ±mm)", value: 100, step: 5, min: 0, mm: size[1] },
           { key: "z", label: "Z (% or ±mm)", value: 100, step: 5, min: 0, mm: size[2] },
         ]),
-        { key: "center", label: "From the centre (Shift while dragging a grip)", value: 0, type: "checkbox" },
+        { key: "center", label: "From the centre", value: 0, type: "checkbox" },
         ...(lone ? [
           { key: "e0", label: "Extend start (mm)", value: 0, step: 1 },
           { key: "e1", label: "Extend end (mm)", value: 0, step: 1 },
@@ -4713,7 +4966,7 @@ export class App implements ToolHost {
       drag: drags.length ? drags : undefined,
       outline,
       then: ["xf.move", "xf.moveFrom", "xf.scale", "xf.rotate"],
-      hint: "Scale: drag a grip (corner: evenly · edge: two axes · face: one axis; the opposite side stays put, Shift: about the centre) or type % or ±mm · Enter apply · G / Shift+G / S / R: apply, then move / move from point / scale / rotate · Esc cancel",
+      hint: "Scale: drag the gizmo (a square on an arm: along that axis · a square between two arms: those two · the yellow ring: evenly in 3D; the base stays put — From the centre: about the middle · Shift: fine · Ctrl: 5 % steps) or type % or ±mm · Enter apply · G / Shift+G / S / R: apply, then move / move from point / scale / rotate · Esc cancel",
     });
   }
 
@@ -6406,7 +6659,17 @@ export class App implements ToolHost {
       center = t.clone().addScaledVector(z, -t.dot(z)); // (where the view is, on the plane: no jump)
       what = `the ${z.x > 0.5 ? "right" : z.x < -0.5 ? "left" : z.y < -0.5 ? "front" : "back"} plane (${Math.abs(z.x) > 0.5 ? "YZ" : "XZ"})`;
     }
-    if (b && faceId !== null) {
+    if (b?.kind === "mesh" && faceId !== null) {
+      // A mesh's flat face (Convert to mesh keeps the faces): the sketch on its plane, as on a solid's
+      const mf = meshHasFaces(b.shape) ? meshFlatFace(b.shape, faceId) : null;
+      if (!mf) return this.toast("Sketch: select a flat face of the mesh — its curved faces are facets", "error");
+      const f = frameOnPlane(mf.center, mf.normal), v = (t: V3) => new THREE.Vector3(...t);
+      frame = { origin: v(f.origin), x: v(f.x), y: v(f.y), z: v(f.z) };
+      if (Math.abs(frame.z.z) <= 0.9) frame = { ...frame, x: frame.y.clone().negate(), y: frame.x };
+      center = v(mf.center);
+      what = `a face of "${b.name}"`;
+      viewRadius = mf.radius;
+    } else if (b && faceId !== null) {
       if (!isBrep(b)) return this.toast("Sketch: select a flat face — or nothing, to sketch on the ground", "error");
       let f = planarFaceFrame(b.shape, faceId), at: V3 | undefined;
       if (!f) {
@@ -7520,7 +7783,7 @@ export class App implements ToolHost {
       made = copy.bodies.map((r) => {
         const { kind, shape } = this.geomOf(r.kind, (r.kind === "mesh" ? r.mesh : r.brep) ?? "");
         const b = this.doc.makeBody(shape, r.name.replace(/\s+\d+$/, "") || "Object", kind);
-        return { ...b, ...(r.group ? { group: renamed.get(r.group)! } : {}), ...(r.text ? { text: r.text } : {}), ...(r.look ? { look: r.look } : {}), ...(r.picture ? { picture: r.picture } : {}), ...(r.gear ? { gear: r.gear } : {}) } as Body;
+        return { ...b, ...(r.group ? { group: renamed.get(r.group)! } : {}), ...(r.text ? { text: r.text } : {}), ...(r.look ? { look: r.look } : {}), ...(r.picture ? { picture: r.picture } : {}), ...(r.gear ? { gear: r.gear } : {}), ...(r.faceColors ? { faceColors: r.faceColors } : {}) } as Body;
       });
     } catch (e) {
       return this.toast(`Paste: the copied objects couldn't be read (${errorMessage(e)})`, "error");
@@ -7977,9 +8240,9 @@ export class App implements ToolHost {
           }
         }
         const got = results(dir, at);
-        const ghost = new Map<number, Shape>();
+        const ghost = new Map<number, Shape | TriMesh>();
         got.forEach(({ b, image }, j) => {
-          if (b.kind === "solid" || b.kind === "face" || b.kind === "path") ghost.set(-(j + 1), image as Shape); // (a path: its lines)
+          if (b.kind === "solid" || b.kind === "face" || b.kind === "path" || b.kind === "mesh") ghost.set(-(j + 1), image as Shape | TriMesh); // (a path: its lines; a mesh as a mesh)
         });
         return {
           ghost,
@@ -8924,6 +9187,77 @@ export class App implements ToolHost {
     this.toast(ids.length > 1 ? `${ids.length} objects hidden — the eye in the Bodies panel shows them again` : `${this.doc.get(ids[0])?.name ?? "Object"} hidden — its eye in the Bodies panel shows it again`);
   }
 
+  /** "/" Hide / Show all paths, all pictures: every such object's eye in the Bodies panel off / on (not an undo step). */
+  private showAllOf(what: "path" | "picture", show: boolean): void {
+    const ids = this.doc.bodies.filter((b) => (what === "path" ? b.kind === "path" : !!b.picture) && this.hidden.has(b.id) === show).map((b) => b.id);
+    const title = `${show ? "Show" : "Hide"} all ${what}s`;
+    if (!ids.length) return this.toast(`${title}: no ${what}s ${show ? "hidden" : "shown"}`);
+    if (!show && !this.sketchGiveBack(ids, "hidden")) return;
+    for (const id of ids) show ? this.hidden.delete(id) : this.hidden.add(id);
+    if (!show) this.setSelection(this.selection.filter((s) => !ids.includes(s.body)));
+    this.showHidden();
+    this.renderOutliner();
+    this.toast(`${ids.length} ${what}${ids.length > 1 ? "s" : ""} ${show ? "shown" : "hidden"}`);
+  }
+
+  /**
+   * "/" Colour faces: the selected faces of mesh solids (Face mode) coloured — to point them out, to the AI agents too
+   * (their scene lists them). Picked from the colour presets / recent ones; "No colour" takes it off. One undo step.
+   */
+  private colorFaces(): void {
+    const faces = this.selection.filter((s) => s.kind === "face" && this.doc.get(s.body)?.kind === "mesh");
+    if (!faces.length) return this.toast("Colour faces: select faces of a mesh solid (Face mode, key 2) — Ctrl+M makes a solid a mesh", "error");
+    this.endInteractions();
+    document.getElementById("look-pop")?.remove();
+    const pop = document.createElement("div");
+    pop.id = "look-pop";
+    pop.className = "popup-menu look-pop";
+    const swatches = (list: string[]) => `<div class="look-presets">${list.map((c) => `<button class="look-preset" data-c="${c}" style="background:${c}" title="${c}"></button>`).join("")}</div>`;
+    pop.innerHTML = `<h5>Colour ${faces.length} face${faces.length > 1 ? "s" : ""}</h5>` + swatches(LOOK_PRESETS) +
+      (recentColors().length ? `<div class="look-sub">Recent</div>` + swatches(recentColors()) : "") +
+      `<button class="look-reset">No colour</button>`;
+    document.body.appendChild(pop);
+    const r = pop.getBoundingClientRect();
+    pop.style.left = `${Math.max(4, Math.min(this.pointer.x, innerWidth - r.width - 4))}px`;
+    pop.style.top = `${Math.max(4, Math.min(this.pointer.y, innerHeight - r.height - 4))}px`;
+    const close = () => {
+      pop.remove();
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onDown, true);
+    };
+    const apply = (color: string | null) => {
+      close();
+      const per = new Map<number, number[]>();
+      for (const f of faces) per.set(f.body, [...(per.get(f.body) ?? []), f.id]);
+      this.doc.commit(this.doc.bodies.map((b) => {
+        const ids = per.get(b.id);
+        if (!ids) return b;
+        const next: Record<string, string> = { ...b.faceColors };
+        for (const id of ids) color ? (next[id] = color) : delete next[id];
+        const { faceColors: _f, ...rest } = b;
+        return (Object.keys(next).length ? { ...rest, faceColors: next } : rest) as Body;
+      }), color ? "Colour faces" : "No face colour");
+      this.setSelection([]);
+      this.toast(color ? `${faces.length} face${faces.length > 1 ? "s" : ""} coloured ${color}` : `${faces.length} face${faces.length > 1 ? "s" : ""}: colour taken off`);
+    };
+    pop.addEventListener("click", (e) => {
+      const t = e.target as HTMLElement, c = t.closest<HTMLElement>(".look-preset")?.dataset.c;
+      if (c) apply(c);
+      else if (t.closest(".look-reset")) apply(null);
+    });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
+    const onDown = (e: PointerEvent) => {
+      if (!pop.contains(e.target as Node)) close();
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onDown, true);
+  }
+
   private softenEdges(edges: SelItem[]): void {
     const per = new Map<number, number[]>();
     for (const e of edges) {
@@ -9050,6 +9384,93 @@ export class App implements ToolHost {
   /** Group header rows by group name, and the groups folded shut. */
   private olGroups = new Map<string, HTMLElement>();
   private olCollapsed = new Set<string>();
+  /**
+   * Kept (the Bodies panel's last group): objects put by, out of the model — undo and redo don't touch them (a path
+   * sketched just right, kept while undoing back to cut the solid first, then taken out again). Saved with the file.
+   */
+  private kept: Body[] = [];
+  private keptOpen = true;
+  /** A Kept row being dragged (its place in kept). */
+  private olDragKept: number | null = null;
+  private olKeptHead: HTMLElement | null = null;
+  private olKeptRows = new Map<Body, HTMLElement>();
+
+  /** Objects into Kept: out of the model (one undo step) — kept as they are, undo doesn't bring them back out. */
+  private keepBodies(ids: number[]): void {
+    const bodies = this.doc.bodies.filter((b) => ids.includes(b.id));
+    if (!bodies.length) return;
+    if (!this.sketchGiveBack(bodies.map((b) => b.id), "kept")) return;
+    this.endInteractions();
+    this.kept.push(...bodies);
+    this.keptOpen = true;
+    this.setSelection(this.selection.filter((x) => !ids.includes(x.body)));
+    this.doc.commit(this.doc.bodies.filter((b) => !ids.includes(b.id)), `Keep: ${bodies.length > 1 ? `${bodies.length} objects` : bodies[0].name}`);
+    this.toast(`${bodies.length > 1 ? `${bodies.length} objects` : `"${bodies[0].name}"`} kept — undo as far as you like, then drag ${bodies.length > 1 ? "them" : "it"} out of Kept (or ↩) to put ${bodies.length > 1 ? "them" : "it"} back`);
+  }
+
+  /** A Kept object back into the model (a new undo step), selected — its name kept if it's free. */
+  private restoreKept(i: number): void {
+    const k = this.kept[i];
+    if (!k) return;
+    this.endInteractions();
+    const made = this.doc.makeBody(k.shape as never, k.name.replace(/\s+\d+$/, "") || "Object", k.kind as never) as Body;
+    const free = !this.doc.bodies.some((b) => b.name === k.name);
+    const back = { ...k, id: made.id, name: free ? k.name : made.name } as Body;
+    this.kept.splice(i, 1);
+    this.doc.commit([...this.doc.bodies, back], `Back from Kept: ${back.name}`);
+    this.setMode("body");
+    this.setSelection([{ kind: "body", body: back.id, id: 0 }]);
+  }
+
+  /** A Kept object thrown away (for good). */
+  private dropKept(i: number): void {
+    const k = this.kept[i];
+    if (!k) return;
+    this.kept.splice(i, 1);
+    this.doc.dirty = true;
+    this.updateTitle();
+    this.renderOutliner();
+    this.toast(`"${k.name}" thrown away`);
+  }
+
+  /** Kept's header row in the Bodies panel (always there — the place to drop objects on). */
+  private keptHeadRow(): HTMLElement {
+    const head = (this.olKeptHead ??= Object.assign(document.createElement("div"), { className: "ol-group ol-kept ol-kept-head" }));
+    const html = `<button class="ol-caret" title="${this.keptOpen ? "Fold" : "Unfold"}">${this.keptOpen ? "▾" : "▸"}</button><span class="ol-name" title="Drag objects here to keep them out of the model — undo and redo don't touch them; drag them out again (or ↩) to put them back">Kept</span><span class="ol-count">${this.kept.length || ""}</span>`;
+    if (this.olHtml.get(head) !== html) {
+      head.innerHTML = html;
+      this.olHtml.set(head, html);
+    }
+    head.classList.toggle("empty", !this.kept.length);
+    return head;
+  }
+
+  /** A Kept object's row: drag it out (or ↩) to put it back, × throws it away. */
+  private keptRow(k: Body, i: number): HTMLElement {
+    let row = this.olKeptRows.get(k);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "ol-row ol-kept in-group";
+      row.draggable = true;
+      const kind = { solid: "Solid", face: "Flat face", mesh: "Mesh", path: "Path" }[k.kind];
+      const swatch = k.picture ? `<span class="ol-swatch pic">${ICONS.picture}</span>` : `<span class="ol-swatch${k.kind === "solid" ? "" : " " + k.kind}" title="${kind}" style="${k.kind === "path" ? "" : swatchStyle(this.doc.lookOf(k))}"></span>`;
+      row.innerHTML = `${swatch}<span class="ol-name" title="${kind} — kept: drag it out of Kept to put it back">${escapeHtml(k.name)}</span><button class="ol-kept-back" title="Put it back in the model">↩</button><button class="ol-kept-drop" title="Throw it away (for good)">×</button>`;
+      this.olKeptRows.set(k, row);
+    }
+    row.dataset.kept = String(i);
+    return row;
+  }
+
+  /** The auto groups seen (folded the first time — see olGroupOf). */
+  private olAutoSeen = new Set<string>();
+
+  /**
+   * A body's group in the Bodies panel: its own, else — a path or a picture — the auto group of all of them (one eye /
+   * lock for every path or picture; not in the model: it's how the panel lists them).
+   */
+  private olGroupOf(b: Body): string | undefined {
+    return b.group ?? (b.picture ? AUTO_PICTURES : b.kind === "path" ? AUTO_PATHS : undefined);
+  }
   /** Guide group rows (see Guide.group) by group name. */
   private olGuideGroups = new Map<string, HTMLElement>();
   /** The last row clicked (without Shift) in the Bodies panel: where a Shift+click range starts. */
@@ -9074,7 +9495,7 @@ export class App implements ToolHost {
         return row ? this.doc.get(Number(row.dataset.id)) ?? null : null;
       };
       const groupOf = (e: Event) => (e.target as HTMLElement).closest<HTMLElement>(".ol-group")?.dataset.group ?? null;
-      const members = (g: string) => this.doc.bodies.filter((b) => b.group === g);
+      const members = (g: string) => this.doc.bodies.filter((b) => this.olGroupOf(b) === g);
       // (a click in the panel picks what's under the mouse: the list mustn't jump — see olScrollTo)
       // (cleared once the whole click is handled — not in a microtask: with a real mouse click the browser runs those
       // between one listener and the next, so it was cleared before the click below picked the row: the list jumped)
@@ -9085,6 +9506,21 @@ export class App implements ToolHost {
       el.addEventListener("click", (e) => {
         const t = e.target as HTMLElement;
         if (t.closest("input")) return;
+        // Kept: fold / unfold, put back, throw away
+        if (t.closest(".ol-kept-head")) {
+          if (t.closest(".ol-caret") || t.closest(".ol-name")) {
+            this.keptOpen = !this.keptOpen;
+            this.renderOutliner();
+          }
+          return;
+        }
+        const keptRow = t.closest<HTMLElement>(".ol-row.ol-kept");
+        if (keptRow) {
+          const i = Number(keptRow.dataset.kept);
+          if (t.closest(".ol-kept-back")) this.restoreKept(i);
+          else if (t.closest(".ol-kept-drop")) this.dropKept(i);
+          return;
+        }
         const sw = t.closest<HTMLElement>(".ol-look");
         if (sw) {
           const g = groupOf(e), b = bodyOf(e);
@@ -9220,9 +9656,13 @@ export class App implements ToolHost {
         mark?.classList.remove("drop-before", "drop-after", "drop-into");
         mark = null;
       };
-      const dropAt = (e: DragEvent): { el: HTMLElement | null; cls: string; group: string | undefined; anchor: number | null; after: boolean } | null => {
+      const dropAt = (e: DragEvent): { el: HTMLElement | null; cls: string; group: string | undefined; anchor: number | null; after: boolean; keep?: boolean } | null => {
         const t = e.target as HTMLElement, dragging = new Set(this.olDragIds ?? []);
         if (t.closest(".ol-guides, input")) return null;
+        // (onto Kept — its header or rows: kept; a Kept row dragged anywhere else: put back)
+        const onKept = t.closest(".ol-kept");
+        if (this.olDragKept !== null) return onKept ? null : { el: null, cls: "", group: undefined, anchor: null, after: true };
+        if (onKept) return { el: this.olKeptHead, cls: "drop-into", group: undefined, anchor: null, after: true, keep: true };
         const head = t.closest<HTMLElement>(".ol-group");
         if (head) {
           const g = head.dataset.group!, ms = this.doc.bodies.filter((b) => b.group === g), r = head.getBoundingClientRect();
@@ -9240,6 +9680,13 @@ export class App implements ToolHost {
         return { el: null, cls: "", group: undefined, anchor: null, after: true };
       };
       el.addEventListener("dragstart", (e) => {
+        const kr = (e.target as HTMLElement).closest<HTMLElement>(".ol-row.ol-kept");
+        if (kr && e.dataTransfer) {
+          this.olDragKept = Number(kr.dataset.kept);
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", this.kept[this.olDragKept]?.name ?? "");
+          return;
+        }
         const b = bodyOf(e);
         if (!b || !e.dataTransfer) return;
         const sel = this.selectedBodyIds();
@@ -9248,7 +9695,7 @@ export class App implements ToolHost {
         e.dataTransfer.setData("text/plain", this.olDragIds.map((id) => this.doc.get(id)?.name ?? "").join(", "));
       });
       panel.addEventListener("dragover", (e) => {
-        if (!this.olDragIds) return;
+        if (!this.olDragIds && this.olDragKept === null) return;
         const at = dropAt(e);
         unmark();
         if (!at) return;
@@ -9260,22 +9707,32 @@ export class App implements ToolHost {
         if (!panel.contains(e.relatedTarget as Node | null)) unmark();
       });
       panel.addEventListener("drop", (e) => {
+        if (this.olDragKept !== null) {
+          const i = this.olDragKept, at = dropAt(e);
+          unmark();
+          this.olDragKept = null;
+          if (!at) return;
+          e.preventDefault();
+          return this.restoreKept(i);
+        }
         const ids = this.olDragIds, at = ids && dropAt(e);
         unmark();
         if (!ids || !at) return;
         e.preventDefault();
         this.olDragIds = null;
+        if (at.keep) return this.keepBodies(ids);
         this.moveBodies(ids, at.group, at.anchor, at.after);
       });
       el.addEventListener("dragend", () => {
         unmark();
         this.olDragIds = null;
+        this.olDragKept = null;
       });
       el.addEventListener("dblclick", (e) => {
         const cell = (e.target as HTMLElement).closest(".ol-name");
         if (!cell) return;
         const g = groupOf(e);
-        if (g !== null) return this.renameGroup(g, cell);
+        if (g !== null) return isAutoGroup(g) ? undefined : this.renameGroup(g, cell);
         const b = bodyOf(e);
         if (b) this.rename(b, cell);
       });
@@ -9293,7 +9750,7 @@ export class App implements ToolHost {
       el.innerHTML = `<div class="ol-empty">No face objects or paths yet — Exit Sketch makes them from what you draw.</div>`;
       return;
     }
-    if (!this.doc.bodies.length && !guideGroups.size) {
+    if (!this.doc.bodies.length && !guideGroups.size && !this.kept.length) {
       this.olRows.clear();
       this.olGroups.clear();
       this.olGuideGroups.clear();
@@ -9310,7 +9767,10 @@ export class App implements ToolHost {
     const placeOf = new Map<number, number>();
     const live = new Set<number>(), liveGroups = new Set<string>();
     const members = new Map<string, Body[]>();
-    for (const b of listed) if (b.group) (members.get(b.group) ?? members.set(b.group, []).get(b.group)!).push(b);
+    for (const b of listed) {
+      const g = this.olGroupOf(b);
+      if (g) (members.get(g) ?? members.set(g, []).get(g)!).push(b);
+    }
     const bodyRow = (b: Body): HTMLElement => {
       const hidden = this.hidden.has(b.id);
       const look = this.doc.lookOf(b), lk = `${look.color}:${look.opacity}`;
@@ -9337,19 +9797,10 @@ export class App implements ToolHost {
       row.classList.toggle("located", this.located === b.id);
       row.classList.toggle("locked", !!b.locked);
       row.classList.toggle("hidden", hidden);
-      row.classList.toggle("in-group", !!b.group);
+      row.classList.toggle("in-group", !!this.olGroupOf(b));
       return row;
     };
-    for (const b of listed) {
-      if (!b.group) {
-        live.add(b.id);
-        ids.push(b.id);
-        placeOf.set(b.id, order.length);
-        order.push(() => bodyRow(b));
-        continue;
-      }
-      if (liveGroups.has(b.group)) continue; // (listed with its group)
-      const g = b.group;
+    const groupAt = (g: string) => {
       liveGroups.add(g);
       const ms = members.get(g)!;
       const open = !this.olCollapsed.has(g);
@@ -9361,9 +9812,36 @@ export class App implements ToolHost {
         placeOf.set(m.id, order.length);
         order.push(() => bodyRow(m));
       }
+    };
+    for (const b of listed) {
+      const g = this.olGroupOf(b);
+      if (!g) {
+        live.add(b.id);
+        ids.push(b.id);
+        placeOf.set(b.id, order.length);
+        order.push(() => bodyRow(b));
+        continue;
+      }
+      if (liveGroups.has(g) || isAutoGroup(g)) continue; // (listed with its group; the auto ones at the end)
+      groupAt(g);
+    }
+    // (all the paths, all the pictures: at the end — folded the first time)
+    for (const g of [AUTO_PATHS, AUTO_PICTURES]) {
+      if (!members.has(g)) continue;
+      if (!this.olAutoSeen.has(g)) {
+        this.olAutoSeen.add(g);
+        this.olCollapsed.add(g);
+      }
+      groupAt(g);
     }
     // Guide groups (more than 4 guides from one Guide tool run), after the bodies.
     for (const [g, n] of guideGroups) order.push(() => this.guideGroupRow(g, n));
+    // Kept, last (not while sketching): its header always — the place to drop objects on — and its objects
+    if (!sketching) {
+      order.push(() => this.keptHeadRow());
+      if (this.keptOpen) this.kept.forEach((k, i) => order.push(() => this.keptRow(k, i)));
+      for (const k of [...this.olKeptRows.keys()]) if (!this.kept.includes(k)) this.olKeptRows.delete(k);
+    }
     for (const g of [...this.olGuideGroups.keys()]) if (!guideGroups.has(g)) this.olGuideGroups.delete(g);
     for (const g of [...this.hiddenGuideGroups]) if (!guideGroups.has(g)) this.hiddenGuideGroups.delete(g);
     this.olIds = ids;
@@ -9447,7 +9925,13 @@ export class App implements ToolHost {
       const why = ms.some((x) => x.text) ? this.textEditable(g, ms) : null;
       const editBtn = !ms.some((x) => x.text) ? "" : why ? `<button class="ol-edit off" title="${escapeHtml(why)}">${ICONS.edit}</button>` : `<button class="ol-edit" title="Edit the text">${ICONS.edit}</button>`;
       const gl = this.doc.groupLooks[g] ?? {};
-      const html = `<button class="ol-caret" title="${open ? "Fold" : "Unfold"}">${open ? "▾" : "▸"}</button><span class="ol-swatch ol-look" title="The group's colour and opacity (members without their own take it) · click to change" style="${swatchStyle(gl)}"></span><span class="ol-name" title="Click: select the group · double-click: rename">${escapeHtml(g)}</span><span class="ol-count">${ms.length}</span>${editBtn}${arrBtn}<button class="ol-dup" title="Copy the group (Shift+D): its copies as a new group">${ICONS.duplicate}</button>${allLocked ? `<button class="ol-lock on" title="All locked — click to unlock them">${ICONS.lock}</button>` : `<button class="ol-lock" title="Lock the group: its solids can't be selected or changed">${ICONS.unlock}</button>`}<button class="ol-eye" title="Show/hide the group">${allHidden ? ICONS.eyeOff : ICONS.eye}</button>`;
+      const lockBtn = allLocked ? `<button class="ol-lock on" title="All locked — click to unlock them">${ICONS.lock}</button>` : `<button class="ol-lock" title="Lock the group: its solids can't be selected or changed">${ICONS.unlock}</button>`;
+      const eyeBtn = `<button class="ol-eye" title="Show/hide the group">${allHidden ? ICONS.eyeOff : ICONS.eye}</button>`;
+      // (all the paths / pictures: listed together — one eye, one lock; no colour, copy or rename: not a group of the model)
+      const auto = g === AUTO_PATHS ? "Paths" : g === AUTO_PICTURES ? "Pictures" : null;
+      const html = auto
+        ? `<button class="ol-caret" title="${open ? "Fold" : "Unfold"}">${open ? "▾" : "▸"}</button>${g === AUTO_PATHS ? `<span class="ol-swatch path" title="All the paths not in a group of their own"></span>` : `<span class="ol-swatch pic" title="All the pictures not in a group of their own">${ICONS.picture}</span>`}<span class="ol-name ol-auto" title="Click: select them all · the eye / lock: all of them">${auto}</span><span class="ol-count">${ms.length}</span>${lockBtn}${eyeBtn}`
+        : `<button class="ol-caret" title="${open ? "Fold" : "Unfold"}">${open ? "▾" : "▸"}</button><span class="ol-swatch ol-look" title="The group's colour and opacity (members without their own take it) · click to change" style="${swatchStyle(gl)}"></span><span class="ol-name" title="Click: select the group · double-click: rename">${escapeHtml(g)}</span><span class="ol-count">${ms.length}</span>${editBtn}${arrBtn}<button class="ol-dup" title="Copy the group (Shift+D): its copies as a new group">${ICONS.duplicate}</button>${lockBtn}${eyeBtn}`;
       // (against the last one set, not innerHTML — the browser writes that back its own way, so it never matched: the row was
       // made again on each redraw, the name under the mouse too — a click's redraw lost the double-click, no rename)
       if (this.olHtml.get(head) !== html && !head.querySelector("input")) {
@@ -9998,11 +10482,22 @@ export class App implements ToolHost {
     return window.yddd ? window.yddd.confirm("You have unsaved changes. Discard them?") : confirm("Discard unsaved changes?");
   }
 
+  /**
+   * File → New: a new YDDD window (another copy of the app — this one keeps its model, nothing to save first); this
+   * window empty already (no objects, no file, nothing kept): just this one, started over.
+   */
   private async fileNew(): Promise<void> {
+    if (this.doc.bodies.length || this.doc.filePath || this.kept.length || this.doc.guides.length) {
+      if (window.yddd?.newWindow) {
+        window.yddd.newWindow();
+        return this.toast("Starting a new YDDD window… (this one keeps its model)");
+      }
+    }
     if (!(await this.confirmDiscard())) return;
     this.endInteractions();
     this.selection = [];
     this.hidden.clear();
+    this.kept = [];
     this.doc.reset();
     this.viewport.fit();
     this.dropRecovery();
@@ -10063,6 +10558,7 @@ export class App implements ToolHost {
       // (path ids: only read back with the history, where ids are kept)
       ...(b.fit ? { fit: b.fit } : {}),
       ...(b.soft ? { soft: b.soft } : {}),
+      ...(b.faceColors ? { faceColors: b.faceColors } : {}),
     };
   }
 
@@ -10086,7 +10582,7 @@ export class App implements ToolHost {
     // History: body / shape references — negative: the model's own bodies[-r - 1]; else the history's lists.
     const bodyRef = new Map<Body, number>(cur.map((b, i) => [b, -(i + 1)]));
     const shapeRef = new Map<object, number>(cur.map((b, i) => [b.shape, -(i + 1)]));
-    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; s: number }[] = [];
+    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors; s: number }[] = [];
     const shapes: string[] = [];
     let size = 0;
     const refBody = (b: Body): number => {
@@ -10100,7 +10596,7 @@ export class App implements ToolHost {
         shapeRef.set(b.shape, sr);
       }
       r = pool.length;
-      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), ...(b.soft ? { soft: b.soft } : {}), s: sr });
+      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}), s: sr });
       bodyRef.set(b, r);
       return r;
     };
@@ -10118,6 +10614,8 @@ export class App implements ToolHost {
       version: 1,
       units: "mm",
       bodies: cur.map((b) => this.savedBody(b)),
+      // (Kept: put by, out of the model and its history — see kept)
+      ...(this.kept.length ? { kept: this.kept.map((b) => this.savedBody(b)) } : {}),
       // Pictures' images (File → Open Picture…), by id: each kept once, for the model and its undo history.
       ...(pictureIds.size ? { images: imagesOf(pictureIds) } : {}),
       // Group colours / opacities by group name (see GroupLooks).
@@ -10172,7 +10670,7 @@ export class App implements ToolHost {
   private loadModel(text: string, filePath: string | null): void {
     const json = JSON.parse(text) as {
       format: string;
-      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[] }[];
+      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors }[];
       looks?: GroupLooks;
       images?: Record<string, string>;
       guides?: Guide[];
@@ -10180,19 +10678,30 @@ export class App implements ToolHost {
       arrays?: ArrayRecord[];
       history?: SavedHistory;
       view?: SavedView;
+      kept?: SavedBody[];
     };
     if (json.format !== "yddd" && json.format !== "y3d") throw new Error("not a YDDD file");
     this.justLoaded = true; // (cleared by the change it makes — see onDocChange)
     const geom = (kind: string | undefined, text: string): BodyGeom => this.geomOf(kind, text);
     loadImages(json.images);
-    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[] } => {
+    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; faceColors?: FaceColors } => {
       const group = typeof b.group === "string" && b.group ? { group: b.group } : {};
-      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.soft ? { soft: b.soft } : {}) };
+      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}) };
     });
     const looks = json.looks ?? {};
     this.endInteractions();
     this.selection = [];
     this.hidden.clear();
+    // (Kept: as saved — its objects aren't in the model; a file without: none)
+    this.kept = [];
+    for (const r of json.kept ?? []) {
+      try {
+        const g = geom(r.kind, (r.kind === "mesh" ? r.mesh : r.brep) ?? "");
+        this.kept.push({ id: 0, name: r.name, ...g, ...(r.group ? { group: r.group } : {}), ...(r.text ? { text: r.text } : {}), ...(r.look ? { look: r.look } : {}), ...(r.picture ? { picture: r.picture } : {}), ...(r.gear ? { gear: r.gear } : {}), ...(r.soft ? { soft: r.soft } : {}), ...(r.faceColors ? { faceColors: r.faceColors } : {}) } as Body);
+      } catch {
+        /* (one that can't be read: left out) */
+      }
+    }
     const h = json.history;
     if (h && Array.isArray(h.ids) && h.ids.length === bodies.length) {
       try {
@@ -10206,7 +10715,7 @@ export class App implements ToolHost {
             const p = h.bodies[r];
             let shape = p.s < 0 ? current[-p.s - 1].shape : shapeOf.get(p.s);
             if (!shape) shapeOf.set(p.s, (shape = geom(p.kind, h.shapes[p.s]).shape));
-            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}), ...(p.soft ? { soft: p.soft } : {}) } as Body;
+            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}), ...(p.soft ? { soft: p.soft } : {}), ...(p.faceColors ? { faceColors: p.faceColors } : {}) } as Body;
             made.set(r, b);
           }
           return b;
@@ -10260,6 +10769,7 @@ export class App implements ToolHost {
     this.endInteractions();
     this.selection = [];
     this.hidden.clear();
+    this.kept = [];
     this.doc.reset();
     this.viewport.fit();
     this.updateTitle();
@@ -10347,15 +10857,21 @@ export class App implements ToolHost {
    * Recover takes it in (this window holds one model — the others wait for the next start or another copy).
    */
   async offerRecovery(): Promise<void> {
-    for (;;) {
+    // (the operations log: what was running when it stopped, never finished — the likely cause)
+    const cause = lastUnfinished();
+    if (cause) console.warn(`YDDD stopped last time during: ${cause}`);
+    for (let first = true; ; first = false) {
       const rec = await window.yddd?.readRecovery?.();
-      if (!rec) return;
+      if (!rec) {
+        if (first && cause) this.toast(`Last time YDDD stopped during: ${cause.slice(0, 200)} — the operations log (oplog.txt, beside the recovery files) has the details`, "error");
+        return;
+      }
       const when = new Date(rec.savedAt);
       const time = when.toDateString() === new Date().toDateString() ? when.toLocaleTimeString() : when.toLocaleString();
       const name = rec.filePath ? rec.filePath.split(/[\\/]/).pop() : "an unsaved model";
       const choice = await window.yddd.ask({
         message: "Recover unsaved work?",
-        detail: `YDDD closed unexpectedly. Changes to ${name}, autosaved at ${time}, can be recovered.` +
+        detail: `YDDD closed unexpectedly${first && cause ? ` during: ${cause.slice(0, 300)}` : ""}. Changes to ${name}, autosaved at ${time}, can be recovered.` +
           (rec.more ? ` (${rec.more} more from other YDDD windows ${rec.more === 1 ? "is" : "are"} offered after this one, or the next time YDDD starts.)` : ""),
         buttons: ["Recover", "Discard"],
       });

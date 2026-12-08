@@ -79,6 +79,8 @@ interface BodyView {
   projStamp: number;
   /** [firstVertex, endVertex) per face group, used to recolour faces inside a batch. */
   faceV: number[];
+  /** Each face group's material when not hovered / selected: 0, or 3 + k for a face coloured by "/" Colour (Body.faceColors). */
+  faceMat: number[];
   /** A mesh body's: which of its triangles each drawn one is (see MeshTessellation; none: the same order). */
   soupOrder?: Uint32Array;
   vertexCount: number;
@@ -389,6 +391,8 @@ export class Viewport {
     this.tc = new TransformControls(this.camera, this.canvas);
     this.tc.setSpace("world");
     this.tc.setSize(0.65);
+    // (rotate: no grey free-turn circle — the X / Y / Z arcs and the screen ring only, cleaner; nor its grab ball)
+    this.tc.showXYZE = false;
     // A little see-through, so the model shows behind it (the handle under the cursor still turns solid).
     const gizmoMats = new Set<THREE.Material>();
     this.tc.getHelper().traverse((o) => {
@@ -873,8 +877,13 @@ export class Viewport {
     const faceV: number[] = [];
     const va = new THREE.Vector3(), vb = new THREE.Vector3(), vc = new THREE.Vector3();
     const P = faces.vertices, T = faces.triangles;
+    const colorMat = new Map<string, number>(); // ("/" Colour: a material for each colour in use, after base / hover / selected)
+    const faceMat: number[] = [];
     faces.faceGroups.forEach((g, i) => {
-      geom.addGroup(g.start, g.count, 0);
+      const fc = body.faceColors?.[g.faceId];
+      if (fc && !colorMat.has(fc)) colorMat.set(fc, 3 + colorMat.size);
+      faceMat.push(fc ? colorMat.get(fc)! : 0);
+      geom.addGroup(g.start, g.count, faceMat[i]);
       faceIds.push(g.faceId);
       faceStarts.push(g.start);
       faceIndex.set(g.faceId, i);
@@ -933,7 +942,7 @@ export class Viewport {
     group.visible = !this.hidden.has(body.id);
     return {
       body, group, mesh, edges: lines, faceIds, faceStarts, faceIndex, faceAreas, edgeIds, edgeStarts, edgeCounts, edgeIndex, coils, edgePos, drawPos, softPos,
-      proj: null, projStamp: -1, faceV, vertexCount: P.length / 3, chunk: null, slot: null, soupOrder: (faces as { soupOrder?: Uint32Array }).soupOrder,
+      proj: null, projStamp: -1, faceV, faceMat, vertexCount: P.length / 3, chunk: null, slot: null, soupOrder: (faces as { soupOrder?: Uint32Array }).soupOrder,
     };
   }
 
@@ -1179,7 +1188,6 @@ export class Viewport {
       v.slot = null;
       if (v.group.visible && !this.xfSet.has(id) && !this.solo.has(id) && !this.isPicture(v)) members.push(v);
     }
-    const tmp = new THREE.Color();
     // One merged mesh per kind and opacity (see-through bodies share a material of their own).
     const batches: { kind: "solid" | "face"; op: number; list: BodyView[] }[] = [];
     for (const kind of ["solid", "face"] as const) {
@@ -1205,13 +1213,8 @@ export class Viewport {
         nor.set(g.attributes.normal.array as Float32Array, vo * 3);
         const src = g.index!.array;
         for (let k = 0; k < src.length; k++) idx[io + k] = src[k] + vo;
-        tmp.setHex(this.baseColor(v.body));
-        for (let k = vo * 3; k < (vo + v.vertexCount) * 3; k += 3) {
-          col[k] = tmp.r;
-          col[k + 1] = tmp.g;
-          col[k + 2] = tmp.b;
-        }
         v.slot = { mesh, vOffset: vo };
+        this.fillBaseColors(v, col);
         vo += v.vertexCount;
         io += src.length;
       }
@@ -1293,6 +1296,26 @@ export class Viewport {
     return this.looks.get(id)?.op ?? 1;
   }
 
+  /**
+   * A batched body's vertex colours when not hovered / selected (all its faces, or face group `fi`): its colour, and the
+   * faces coloured by "/" Colour (Body.faceColors) in theirs.
+   */
+  private fillBaseColors(v: BodyView, col: Float32Array, fi: number | null = null): void {
+    const tmp = new THREE.Color(), o = v.slot!.vOffset, fc = v.body.faceColors;
+    const fill = (a: number, b: number, hex: number) => {
+      tmp.setHex(hex);
+      for (let k = (o + a) * 3; k < (o + b) * 3; k += 3) {
+        col[k] = tmp.r;
+        col[k + 1] = tmp.g;
+        col[k + 2] = tmp.b;
+      }
+    };
+    const base = this.baseColor(v.body), of = (i: number) => (fc?.[v.faceIds[i]] ? new THREE.Color(fc[v.faceIds[i]]).getHex() : base);
+    if (fi !== null) return fill(v.faceV[fi * 2], v.faceV[fi * 2 + 1], of(fi));
+    fill(0, v.vertexCount, base);
+    if (fc) for (let i = 0; i < v.faceIds.length; i++) if (fc[v.faceIds[i]]) fill(v.faceV[i * 2], v.faceV[i * 2 + 1], of(i));
+  }
+
   /** A body's colour when not hovered / selected. */
   private baseColor(b: Body): number {
     return this.looks.get(b.id)?.color ?? (b.kind === "face" ? COLORS.region : b.kind === "mesh" ? COLORS.mesh : COLORS.solid);
@@ -1317,8 +1340,10 @@ export class Viewport {
   private viewMats(b: Body): THREE.Material[] {
     const [base, hover, sel] = b.kind === "face" ? this.mats.regionFaces : this.mats.faces;
     const look = this.looks.get(b.id);
-    if (look) return [this.lookMat(b.kind === "face" ? "face" : "solid", look.color ?? (b.kind === "mesh" ? COLORS.mesh : null), look.op, false), hover, sel];
-    return [b.kind === "mesh" ? this.lookMat("solid", COLORS.mesh, 1, false) : base, hover, sel];
+    // (faces coloured by "/" Colour: a material each colour, in the order buildView numbers them)
+    const colors = b.faceColors ? [...new Set(Object.values(b.faceColors))].map((c) => this.lookMat("solid", new THREE.Color(c).getHex(), look?.op ?? 1, false)) : [];
+    if (look) return [this.lookMat(b.kind === "face" ? "face" : "solid", look.color ?? (b.kind === "mesh" ? COLORS.mesh : null), look.op, false), hover, sel, ...colors];
+    return [b.kind === "mesh" ? this.lookMat("solid", COLORS.mesh, 1, false) : base, hover, sel, ...colors];
   }
 
   /** A material for a look: batched ones take their colours from the vertices (`color` null). */
@@ -2890,18 +2915,21 @@ export class Viewport {
     if (fi === -2) return;
     // Standalone mesh (used while transforming): material groups.
     const groups = v.mesh.geometry.groups;
-    if (fi < 0) for (const g of groups) g.materialIndex = level;
-    else groups[fi].materialIndex = level;
+    if (fi < 0) groups.forEach((g, i) => (g.materialIndex = level || v.faceMat[i]));
+    else groups[fi].materialIndex = level || v.faceMat[fi];
     // Batched mesh: vertex colours.
     if (!v.slot) return;
     const attr = v.slot.mesh.geometry.getAttribute("color") as THREE.BufferAttribute;
-    const c = new THREE.Color(level === 1 ? COLORS.hover : level === 2 ? COLORS.selected : this.baseColor(v.body));
     const [a, b] = fi < 0 ? [0, v.vertexCount] : [v.faceV[fi * 2], v.faceV[fi * 2 + 1]];
     const arr = attr.array as Float32Array;
-    for (let k = (v.slot.vOffset + a) * 3; k < (v.slot.vOffset + b) * 3; k += 3) {
-      arr[k] = c.r;
-      arr[k + 1] = c.g;
-      arr[k + 2] = c.b;
+    if (level === 0) this.fillBaseColors(v, arr, fi < 0 ? null : fi);
+    else {
+      const c = new THREE.Color(level === 1 ? COLORS.hover : COLORS.selected);
+      for (let k = (v.slot.vOffset + a) * 3; k < (v.slot.vOffset + b) * 3; k += 3) {
+        arr[k] = c.r;
+        arr[k + 1] = c.g;
+        arr[k + 2] = c.b;
+      }
     }
     attr.needsUpdate = true;
     const glow = v.slot.mesh.geometry.getAttribute("glow") as THREE.BufferAttribute | undefined;
