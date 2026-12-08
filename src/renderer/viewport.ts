@@ -1459,10 +1459,16 @@ export class Viewport {
     }
   }
 
+  /**
+   * Bodies the preview on screen stands in for (hidden under it — see showGhost…): kept hidden when the eyes change
+   * meanwhile (Scrape's cut solid came back whole under its preview when another solid was hidden / shown).
+   */
+  private ghostHides = new Set<number>();
+
   setHidden(ids: Set<number>): void {
     this.hidden = new Set(ids);
     for (const [id, v] of this.views) {
-      const vis = !this.hidden.has(id);
+      const vis = !this.hidden.has(id) && !this.ghostHides.has(id);
       if (v.group.visible !== vis) this.markDirty(id);
       v.group.visible = vis;
     }
@@ -3019,6 +3025,7 @@ export class Viewport {
     for (const id of hide) {
       const v = this.views.get(id);
       if (!v) continue;
+      this.ghostHides.add(id);
       v.group.visible = false;
       this.markDirty(id);
     }
@@ -3029,6 +3036,7 @@ export class Viewport {
       this.ghostRoot.add(view.group);
       const orig = this.views.get(id);
       if (orig) {
+        this.ghostHides.add(id);
         orig.group.visible = false;
         this.markDirty(id);
       }
@@ -3058,6 +3066,7 @@ export class Viewport {
       g.matrix.copy(matrix);
       g.visible = true;
       this.ghostRoot.add(g);
+      this.ghostHides.add(id);
       orig.group.visible = false;
       this.markDirty(id);
     }
@@ -3081,6 +3090,7 @@ export class Viewport {
     for (const id of hide) {
       const v = this.views.get(id);
       if (!v) continue;
+      this.ghostHides.add(id);
       v.group.visible = false;
       this.markDirty(id);
     }
@@ -3094,6 +3104,7 @@ export class Viewport {
       g.visible = true;
       this.ghostRoot.add(g);
       if (replaces) {
+        this.ghostHides.add(id);
         orig.group.visible = false;
         this.markDirty(id);
       }
@@ -3209,6 +3220,7 @@ export class Viewport {
         group.add(lines);
       }
       this.ghostRoot.add(group);
+      this.ghostHides.add(id);
       v.group.visible = false;
       this.markDirty(id);
     }
@@ -3280,6 +3292,7 @@ export class Viewport {
       group.add(l);
     }
     this.ghostRoot.add(group);
+    this.ghostHides.add(id);
     v.group.visible = false;
     this.markDirty(id);
     this.requestRender();
@@ -3512,6 +3525,7 @@ export class Viewport {
       group.add(l);
     }
     this.ghostRoot.add(group);
+    this.ghostHides.add(id);
     v.group.visible = false;
     this.markDirty(id);
   }
@@ -3653,6 +3667,7 @@ export class Viewport {
       child.removeFromParent();
       if (!child.userData.sharedGeometry) child.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
     }
+    this.ghostHides.clear();
     for (const [id, v] of this.views) {
       const vis = !this.hidden.has(id);
       if (v.group.visible !== vis) this.markDirty(id);

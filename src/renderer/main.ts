@@ -188,6 +188,8 @@ import {
   facePrint,
   edgePrint,
   loftOutlines,
+  loftFace,
+  isWire,
   loftPipe,
   fitCirclesToPaths,
   isBeltFace,
@@ -600,7 +602,13 @@ export class App implements ToolHost {
     let changed = false;
     for (const [k, v] of Object.entries(sets ?? {})) {
       const input = this.op?.inputs.find((x) => x.dataset.key === k);
-      if (input && input.value !== String(v)) {
+      // (a checkbox: ticked or not — e.g. Scale's "From the centre", the gizmo grabbed)
+      if (input instanceof HTMLInputElement && input.type === "checkbox") {
+        if (input.checked !== !!v) {
+          input.checked = !!v;
+          changed = true;
+        }
+      } else if (input && input.value !== String(v)) {
         input.value = String(v);
         changed = true;
       }
@@ -665,8 +673,6 @@ export class App implements ToolHost {
     }
   }
 
-  /** Grip handles (look "grip") behind a solid: hidden — worked out a moment after the view / values settle (raycasts). */
-  private gripHidden: { op: unknown; key: string; hidden: boolean[]; timer: number } = { op: null, key: "", hidden: [], timer: 0 };
 
   /** Place each op drag handle at origin + dir * value, rotated to the axis' screen direction. */
   private positionHandle(): void {
@@ -679,7 +685,6 @@ export class App implements ToolHost {
       const sa = this.viewport.toScreen(new THREE.Vector3(...a)), sb = this.viewport.toScreen(new THREE.Vector3(...b));
       lines += `<line x1="${sa.x - r.left}" y1="${sa.y - r.top}" x2="${sb.x - r.left}" y2="${sb.y - r.top}" stroke="#ffd84a" stroke-width="1.5" stroke-opacity="0.8"/>`;
     }
-    const grips: { i: number; P: THREE.Vector3 }[] = [], gh = this.gripHidden;
     drags.forEach((drag, i) => {
       const el = this.handlesEl.children[i] as HTMLElement;
       const input = this.op!.inputs.find((inp) => inp.dataset.key === drag.key);
@@ -716,7 +721,6 @@ export class App implements ToolHost {
       }
       const O = new THREE.Vector3(...this.dragOrigin(drag)), D = new THREE.Vector3(...this.dragDir(drag)).normalize();
       const P = drag.at ? new THREE.Vector3(...drag.at(values)) : O.clone().addScaledVector(D, (this.opNum(input) || 0) * this.dragUnit(drag));
-      if (drag.look === "grip") grips.push({ i, P });
       const s = this.viewport.toScreen(P), s1 = this.viewport.toScreen(P.clone().add(D));
       const look = drag.look ?? "arrow";
       const ang = Math.atan2(s1.y - s.y, s1.x - s.x) * (180 / Math.PI) + 90;
@@ -732,7 +736,8 @@ export class App implements ToolHost {
       el.style.left = `${hx}px`;
       el.style.top = `${hy}px`;
       el.style.transform = look === "arrow" ? `rotate(${ang}deg)` : "";
-      el.hidden = (behind && !dragging) || (drag.look === "grip" && gh.op === this.op && !!gh.hidden[i] && !dragging);
+      // (a grip behind a solid shows too — a path's end grips under Scale: picked through the solid)
+      el.hidden = behind && !dragging;
       if (drag.line) {
         const o = this.viewport.toScreen(O);
         lines += `<line x1="${o.x - r.left}" y1="${o.y - r.top}" x2="${s.x - r.left}" y2="${s.y - r.top}" stroke="${drag.color ?? "#1e88ff"}" stroke-width="2" stroke-opacity="0.85"/>`;
@@ -740,27 +745,6 @@ export class App implements ToolHost {
     });
     lines += this.positionChoices(r);
     this.linesEl.innerHTML = lines;
-    if (grips.length) {
-      const key = `${this.viewport.camera.matrixWorld.elements.map((k) => k.toFixed(4)).join()}|${this.viewport.xray}|${grips.map((g) => g.P.toArray().map((k) => k.toFixed(4)).join()).join("|")}`;
-      if (gh.op !== this.op || gh.key !== key) {
-        const op = this.op;
-        const work = () => {
-          const hidden = this.viewport.hiddenPoints(grips.map((g) => g.P));
-          this.gripHidden = { op, key, hidden: [], timer: 0 };
-          grips.forEach((g, k) => (this.gripHidden.hidden[g.i] = hidden[k]));
-        };
-        clearTimeout(gh.timer);
-        // (a new op: at once, no flash of the back grips; then once the view / values pause)
-        if (gh.op !== op) {
-          work();
-          for (const g of grips) (this.handlesEl.children[g.i] as HTMLElement).hidden = this.gripHidden.hidden[g.i];
-        } else gh.timer = window.setTimeout(() => {
-          if (this.op !== op) return;
-          work();
-          this.positionHandle();
-        }, 80);
-      }
-    }
   }
 
   /** Place the op's choice marks (built once per op); returns their lines (SVG) from `from`. */
@@ -4570,7 +4554,11 @@ export class App implements ToolHost {
         if (f?.geomType === "PLANE") picked.push(f);
       }
     }
-    if (picked.length < 2) return this.toast("Loft: select two or more closed outlines — paths or flat faces (Shift+click to add), e.g. a circle and a slot above it", "error");
+    if (picked.length < 2) return this.toast("Loft: select two or more closed outlines — paths or flat faces (Shift+click to add), e.g. a circle and a slot above it — or two or more open paths for a face", "error");
+    // (open paths — curves, not outlines: a face through them, not a solid)
+    const isOpen = (o: Outline) => isWire(o as Geom) && !(o as Wire).isClosed;
+    const openCount = picked.filter(isOpen).length;
+    if (openCount && openCount < picked.length) return this.toast("Loft: all open paths (they make a face) or all closed outlines (a solid) — not both", "error");
     // In order: as clicked, or sorted along the way from the first picked to the farthest — whichever runs the shorter
     // way through their middles (a bend picked in turn: as clicked; a stack in a box selection: sorted)
     const mid = (o: Outline) => { const [lo, hi] = o.boundingBox.bounds; return new THREE.Vector3(lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2]).multiplyScalar(0.5); };
@@ -4586,6 +4574,7 @@ export class App implements ToolHost {
     const makeup = (o: Outline) => o.edges.map((e) => e.geomType).sort().join();
     const many = outlines.length >= 3, curvy = outlines.every((o) => o.edges.every((e) => e.geomType !== "LINE")) ||
       (outlines.every((o) => makeup(o) === makeup(outlines[0])) && outlines[0].edges.some((e) => e.geomType !== "LINE"));
+    if (openCount) return this.opLoftFace(outlines as Wire[]);
     const outcome = (solid: Solid): OpOutcome => ({
       ghost: new Map([[-1, solid]]),
       commit: () => {
@@ -4611,6 +4600,31 @@ export class App implements ToolHost {
       // (in the background kernel: a loft through detailed outlines can take a while)
       computeAsync: async ({ wall, smooth, bulge }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth, bulge: many ? 0 : bulge }))),
       remember: ({ wall }) => (this.defaults.loftWall = wall),
+    });
+  }
+
+  /**
+   * Loft through open paths (see loftFace): a face object — the skin from one curve to the next (to Thicken, or cut
+   * with). Three or more: Smooth (one surface through all) offered, ticked at first.
+   */
+  private opLoftFace(paths: Wire[]): void {
+    const many = paths.length >= 3;
+    this.startOp({
+      title: "Loft",
+      label: "Loft face",
+      note: `${paths.length} paths — a face through them (Thicken makes it a solid)`,
+      fields: many ? [{ key: "smooth", label: "Smooth (one surface through all the paths)", value: 1, type: "checkbox" as const }] : [],
+      compute: ({ smooth }) => {
+        const face = loftFace(paths, many && !!smooth);
+        return {
+          ghost: new Map([[-1, face]]),
+          commit: () => {
+            const nb = this.doc.makeBody(face, "Loft face", "face");
+            this.doc.commit([...this.doc.bodies, nb], "Loft face");
+            return { select: [nb.id] };
+          },
+        };
+      },
     });
   }
 
@@ -4651,7 +4665,11 @@ export class App implements ToolHost {
       label: "Scrape",
       note: `Blade: ${blade.name}<br>Route: ${route ? route.name : "— click a path"}${route ? `<br><span class="op-help">Turn either with its gizmo — the cut follows</span>` : ""}`,
       hint: `Scrape: ${route ? "drag a gizmo's ring to turn the blade or the route (Ctrl: free / 5° steps) · click another path to change the route · Enter apply · " : `${todo} · `}Esc cancel`,
-      fields: [...turnFields("b"), ...turnFields("r"), { key: "draft", label: "", value: 0, type: "hidden" }],
+      fields: [
+        // (the other way round: the biggest piece taken away, the rest kept — scraping a small part off to keep it)
+        { key: "big", label: "Remove the bigger part (keep the smaller)", value: 0, type: "checkbox" },
+        ...turnFields("b"), ...turnFields("r"), { key: "draft", label: "", value: 0, type: "hidden" },
+      ],
       compute: (v) => {
         if (!route) throw new OpWaiting(todo);
         const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
@@ -4664,11 +4682,17 @@ export class App implements ToolHost {
           return { ghost, commit: () => spec.compute({ ...v, draft: 0 }).commit() };
         }
         const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
+        /** Each solid cut: the piece it becomes — the biggest, or (Remove the bigger part) the next — and any others kept, as new solids. */
+        const extra = new Map<number, Solid[]>();
         const cutBy = (sf: Shape) => {
           const m = new Map<number, Geom>();
+          extra.clear();
           for (const b of solids) {
             const pieces = scrapeSplit(b.shape as Solid, sf);
-            if (pieces.length > 1) m.set(b.id, pieces[0]);
+            if (pieces.length < 2) continue;
+            const [first, ...more] = v.big ? pieces.slice(1) : pieces;
+            m.set(b.id, first);
+            if (v.big && more.length) extra.set(b.id, more);
           }
           return m;
         };
@@ -4685,12 +4709,20 @@ export class App implements ToolHost {
         const shapes = new Map<number, Geom>(cut);
         if (v.ba) shapes.set(blade.id, bw);
         if (v.ra) shapes.set(route.id, rw);
+        const more = [...extra].flatMap(([id, ps]) => ps.map((p) => ({ id, p })));
+        let k = -2;
         return {
-          ghost: new Map([...shapes].filter((e): e is [number, Shape] => !isMesh(e[1]))),
+          ghost: new Map<number, Shape>([...[...shapes].filter((e): e is [number, Shape] => !isMesh(e[1])), ...more.map(({ p }) => [k--, p] as [number, Shape])]),
           ...(carried ? { warn: { text: "The ends were carried on straight a little to cut right through" } } : {}),
           commit: () => {
-            this.doc.replaceShapes(shapes, "Scrape");
-            return { select: [...cut.keys()], solidMode: true };
+            if (!more.length) {
+              this.doc.replaceShapes(shapes, "Scrape");
+              return { select: [...cut.keys()], solidMode: true };
+            }
+            // (the smaller pieces, more than one: the next biggest the solid, the others new solids in its group)
+            const made = more.map(({ id, p }) => inGroupOf(this.doc.makeBody(p, "Solid"), this.doc.get(id)!));
+            this.doc.commit([...this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), ...made], "Scrape");
+            return { select: [...cut.keys(), ...made.map((b) => b.id)], solidMode: true };
           },
         };
       },
@@ -4857,13 +4889,20 @@ export class App implements ToolHost {
     const keyOf = ["x", "y", "z"];
     // The gizmo, as the move one: an arm along each axis with a small square head — dragged out / in, that axis scaled
     // by how much further / nearer the head is — and a bigger ring at the middle scaling evenly in 3D. At the box's
-    // middle, moving with it; the base stays put ("From the centre": about the middle). Shift: fine, as the rotate gizmo.
+    // middle — scaled about it (its middle stays put, as the move gizmo's: "From the centre" ticked on grabbing); typed
+    // values keep the base put unless that's ticked. Shift: fine, as the rotate gizmo.
     const mid = (v: Record<string, number>) => moved(v, centre);
+    // (grabbed: about the middle — where the gizmo is, as the move gizmo's; the shift keeps the box where it's shown now,
+    // scaled so far about its base: else it jumped. A sphere scaled from its base grew up out of the wheel it sat in)
+    const aboutMiddle = (v: Record<string, number>): Record<string, number> => {
+      const now = moved(v, centre);
+      return { center: 1, tx: +(now[0] - centre[0]).toFixed(9), ty: +(now[1] - centre[1]).toFixed(9), tz: +(now[2] - centre[2]).toFixed(9) };
+    };
     if (!text)
       for (const i of live) {
         const dir: V3 = [0, 0, 0];
         dir[i] = 1;
-        drags.push({ origin: centre, dir, key: keyOf[i], look: "square", gizmo: true, color: axisColor[i], at: mid, title: `Drag to scale along ${keyOf[i].toUpperCase()} — out: longer, in: shorter (Shift: fine)` });
+        drags.push({ origin: centre, dir, key: keyOf[i], look: "square", gizmo: true, color: axisColor[i], at: mid, sets: aboutMiddle, units: "%", title: `Drag to scale along ${keyOf[i].toUpperCase()} — out: longer, in: shorter (Shift: fine)` });
       }
     // (two axes at once: a small square between their arms, coloured as the move gizmo's — XY blue, YZ red, XZ green)
     if (!text)
@@ -4875,9 +4914,9 @@ export class App implements ToolHost {
         const ai: V3 = [0, 0, 0], aj: V3 = [0, 0, 0];
         ai[i] = 1;
         aj[j] = 1;
-        drags.push({ origin: centre, dir, plane: [ai, aj], key: keyOf[i], also: [keyOf[j]], look: "plane", gizmo: true, color: axisColor[n], at: mid, title: `Drag to scale along ${ab} together (Shift: fine)` });
+        drags.push({ origin: centre, dir, plane: [ai, aj], key: keyOf[i], also: [keyOf[j]], look: "plane", gizmo: true, color: axisColor[n], at: mid, sets: aboutMiddle, units: "%", title: `Drag to scale along ${ab} together (Shift: fine)` });
       }
-    drags.push({ origin: centre, dir: [1, 0, 0], key: "s", look: "ring", gizmo: true, color: "#ffd84a", at: mid, title: "Drag to scale evenly in 3D — out: bigger, in: smaller (Shift: fine)" });
+    drags.push({ origin: centre, dir: [1, 0, 0], key: "s", look: "ring", gizmo: true, color: "#ffd84a", at: mid, sets: aboutMiddle, units: "%", title: "Drag to scale evenly in 3D — out: bigger, in: smaller (Shift: fine)" });
     lone?.forEach((end, k) => drags.push({
       origin: end.point, dir: end.out, key: k ? "e1" : "e0", look: "grip", color: "#ff9f40",
       sets: () => ({ ek: k }),
@@ -4966,7 +5005,7 @@ export class App implements ToolHost {
       drag: drags.length ? drags : undefined,
       outline,
       then: ["xf.move", "xf.moveFrom", "xf.scale", "xf.rotate"],
-      hint: "Scale: drag the gizmo (a square on an arm: along that axis · a square between two arms: those two · the yellow ring: evenly in 3D; the base stays put — From the centre: about the middle · Shift: fine · Ctrl: 5 % steps) or type % or ±mm · Enter apply · G / Shift+G / S / R: apply, then move / move from point / scale / rotate · Esc cancel",
+      hint: "Scale: drag the gizmo (a square on an arm: along that axis · a square between two arms: those two · the yellow ring: evenly in 3D; about its middle — typed values keep the base put unless From the centre · Shift: fine · Ctrl: 5 % steps) or type % or ±mm · Enter apply · G / Shift+G / S / R: apply, then move / move from point / scale / rotate · Esc cancel",
     });
   }
 
@@ -5107,7 +5146,45 @@ export class App implements ToolHost {
    * or the Bodies panel) and a line (a selected guide, or click a guide / an axis line), either order;
    * once it has both it cuts by the plane through the line.
    */
+  /**
+   * Cut by face: each solid split along the face (a face object — flat or curved: a Loft face, a scraped surface; it
+   * must reach right through), as Scrape's split. The largest piece stays the solid, the others new solids (in its
+   * group), selected — Del removes them, G moves them. The face stays. One undo step.
+   */
+  private cutByFace(ids: number[], faceId: number): void {
+    const face = this.doc.get(faceId) as ShapeBody;
+    this.endInteractions();
+    const kept = new Map<number, Solid>(), made: Body[] = [];
+    try {
+      for (const id of ids) {
+        const b = this.doc.get(id) as ShapeBody;
+        const pieces = scrapeSplit(b.shape as Solid, face.shape);
+        if (pieces.length < 2) throw new Error(`Cut: "${face.name}" doesn't cut right through "${b.name}" — its edge ends inside the solid (or it misses it): make the face bigger (S, or longer paths for a Loft face), or move it`);
+        const [big, ...rest] = pieces;
+        kept.set(id, big);
+        made.push(...rest.map((p) => inGroupOf(this.doc.makeBody(p, "Solid"), b)));
+      }
+    } catch (e) {
+      return this.toast(errorMessage(e).replace(/^Scrape:/, "Cut:"), "error");
+    }
+    this.doc.commit([...this.doc.bodies.map((b) => (kept.has(b.id) ? withShape(b, kept.get(b.id)!) : b)), ...made], `Cut by ${face.name}`);
+    this.setMode("body");
+    this.setSelection(made.map((b) => ({ kind: "body", body: b.id, id: 0 })));
+    this.toast(`Cut along "${face.name}": ${ids.length + made.length} pieces — the cut-off ${made.length > 1 ? "pieces are" : "piece is"} selected (Del removes, G moves); the face stays`);
+  }
+
   private startCut(): void {
+    // A face object selected with the solids (curved too — a Loft face, a scraped surface): cut them along it, at once
+    {
+      const sel = this.selectedBodyIds().map((id) => this.doc.get(id)!).filter(Boolean);
+      const faces = sel.filter((b) => b.kind === "face" && !b.picture), solids = sel.filter((b) => b.kind === "solid" || b.kind === "mesh");
+      if (faces.length && solids.length) {
+        if (faces.length > 1) return this.toast("Cut: one face at a time — select the solid(s) and the one face to cut along", "error");
+        const mesh = solids.find((b) => b.kind === "mesh");
+        if (mesh) return this.toast(`Cut: "${mesh.name}" is a mesh — a mesh is cut along a guide or axis (a face can't cut it yet)`, "error");
+        return this.cutByFace(solids.map((b) => b.id), faces[0].id);
+      }
+    }
     let ids = this.selectedBodyIds().filter((id) => { const b = this.doc.get(id); return !!b && (isBrep(b) || b.kind === "mesh"); });
     // (a straight path selected with them: the line)
     const selPath = this.selectedBodyIds().find((id) => this.straightPath(id));
@@ -9330,7 +9407,7 @@ export class App implements ToolHost {
    * Objects dragged in the Bodies panel (one undo step): into `group` (undefined: out of any group), placed before / after
    * the `anchor` body (null: at the end). Nothing changed (dropped back where they were): no step.
    */
-  private moveBodies(ids: number[], group: string | undefined, anchor: number | null, after: boolean): void {
+  private moveBodies(ids: number[], group: string | undefined, anchor: number | null, after: boolean, label?: string): void {
     const moving = new Set(ids), all = this.doc.bodies;
     if (!all.some((b) => moving.has(b.id))) return;
     if (this.op || this.tool) return this.toast("Finish the current tool first (Enter or Esc), then drag", "error");
@@ -9347,7 +9424,7 @@ export class App implements ToolHost {
     if (next.every((b, i) => b === all[i])) return;
     if (group !== undefined) this.olCollapsed.delete(group);
     const left = all.some((b) => moving.has(b.id) && b.group !== undefined);
-    this.doc.commit(next, group !== undefined ? `Move into ${group}` : left ? "Move out of group" : "Move");
+    this.doc.commit(next, label ?? (group !== undefined ? `Move into ${group}` : left ? "Move out of group" : "Move"));
   }
 
   /** The bodies being dragged in the Bodies panel (null: no drag). */
@@ -9390,10 +9467,12 @@ export class App implements ToolHost {
    */
   private kept: Body[] = [];
   private keptOpen = true;
-  /** A Kept row being dragged (its place in kept). */
-  private olDragKept: number | null = null;
+  /** A group's header being dragged: its name (its members keep it — moved, not taken out of it). */
+  private olDragGroup: string | null = null;
+  /** A Kept row being dragged (its objects' places in kept — a group: all of them). */
+  private olDragKept: number[] | null = null;
   private olKeptHead: HTMLElement | null = null;
-  private olKeptRows = new Map<Body, HTMLElement>();
+  private olKeptRows = new Map<Body, { row: HTMLElement; html: string }>();
 
   /** Objects into Kept: out of the model (one undo step) — kept as they are, undo doesn't bring them back out. */
   private keepBodies(ids: number[]): void {
@@ -9408,29 +9487,47 @@ export class App implements ToolHost {
     this.toast(`${bodies.length > 1 ? `${bodies.length} objects` : `"${bodies[0].name}"`} kept — undo as far as you like, then drag ${bodies.length > 1 ? "them" : "it"} out of Kept (or ↩) to put ${bodies.length > 1 ? "them" : "it"} back`);
   }
 
-  /** A Kept object back into the model (a new undo step), selected — its name kept if it's free. */
-  private restoreKept(i: number): void {
-    const k = this.kept[i];
-    if (!k) return;
+  /** Kept objects back into the model (one undo step: a group comes back whole, its name kept), selected — names kept if free. */
+  private restoreKept(is: number[]): void {
+    const ks = is.map((i) => this.kept[i]).filter(Boolean);
+    if (!ks.length) return;
     this.endInteractions();
-    const made = this.doc.makeBody(k.shape as never, k.name.replace(/\s+\d+$/, "") || "Object", k.kind as never) as Body;
-    const free = !this.doc.bodies.some((b) => b.name === k.name);
-    const back = { ...k, id: made.id, name: free ? k.name : made.name } as Body;
-    this.kept.splice(i, 1);
-    this.doc.commit([...this.doc.bodies, back], `Back from Kept: ${back.name}`);
+    const taken = new Set(this.doc.bodies.map((b) => b.name));
+    const back = ks.map((k) => {
+      const made = this.doc.makeBody(k.shape as never, k.name.replace(/\s+\d+$/, "") || "Object", k.kind as never) as Body;
+      const name = taken.has(k.name) ? made.name : k.name;
+      taken.add(name);
+      return { ...k, id: made.id, name } as Body;
+    });
+    this.kept = this.kept.filter((k) => !ks.includes(k));
+    const what = ks[0].group && ks.every((k) => k.group === ks[0].group) && ks.length > 1 ? `group ${ks[0].group}` : back.length > 1 ? `${back.length} objects` : back[0].name;
+    this.doc.commit([...this.doc.bodies, ...back], `Back from Kept: ${what}`);
     this.setMode("body");
-    this.setSelection([{ kind: "body", body: back.id, id: 0 }]);
+    this.setSelection(back.map((b) => ({ kind: "body", body: b.id, id: 0 })));
   }
 
-  /** A Kept object thrown away (for good). */
-  private dropKept(i: number): void {
-    const k = this.kept[i];
-    if (!k) return;
-    this.kept.splice(i, 1);
+  /** Kept objects thrown away (for good). */
+  private dropKept(is: number[]): void {
+    const ks = is.map((i) => this.kept[i]).filter(Boolean);
+    if (!ks.length) return;
+    this.kept = this.kept.filter((k) => !ks.includes(k));
     this.doc.dirty = true;
     this.updateTitle();
     this.renderOutliner();
-    this.toast(`"${k.name}" thrown away`);
+    this.toast(ks.length > 1 ? `${ks.length} objects thrown away` : `"${ks[0].name}" thrown away`);
+  }
+
+  /** Kept's rows: each object — or a group's together (one row, its name and count). */
+  private keptEntries(): { bodies: Body[]; idx: number[] }[] {
+    const out: { bodies: Body[]; idx: number[] }[] = [], byGroup = new Map<string, { bodies: Body[]; idx: number[] }>();
+    this.kept.forEach((k, i) => {
+      const g = k.group ? byGroup.get(k.group) : undefined;
+      if (g) return void (g.bodies.push(k), g.idx.push(i));
+      const e = { bodies: [k], idx: [i] };
+      if (k.group) byGroup.set(k.group, e);
+      out.push(e);
+    });
+    return out;
   }
 
   /** Kept's header row in the Bodies panel (always there — the place to drop objects on). */
@@ -9445,20 +9542,27 @@ export class App implements ToolHost {
     return head;
   }
 
-  /** A Kept object's row: drag it out (or ↩) to put it back, × throws it away. */
-  private keptRow(k: Body, i: number): HTMLElement {
-    let row = this.olKeptRows.get(k);
-    if (!row) {
-      row = document.createElement("div");
+  /** A Kept row — an object, or a group's objects together: drag it out (or ↩) to put it back, × throws it away. */
+  private keptRow(e: { bodies: Body[]; idx: number[] }): HTMLElement {
+    const k = e.bodies[0], group = e.bodies.length > 1 || !!k.group;
+    const kind = { solid: "Solid", face: "Flat face", mesh: "Mesh", path: "Path" }[k.kind];
+    const swatch = group ? `<span class="ol-swatch" title="A group" style="${swatchStyle(this.doc.lookOf(k))}"></span>` : k.picture ? `<span class="ol-swatch pic">${ICONS.picture}</span>` : `<span class="ol-swatch${k.kind === "solid" ? "" : " " + k.kind}" title="${kind}" style="${k.kind === "path" ? "" : swatchStyle(this.doc.lookOf(k))}"></span>`;
+    const name = group ? escapeHtml(k.group ?? k.name) : escapeHtml(k.name);
+    const html = `${swatch}<span class="ol-name" title="${group ? `Group — ${e.bodies.length} objects` : kind} — kept: drag it out of Kept to put it back">${name}</span>${group ? `<span class="ol-count">${e.bodies.length}</span>` : ""}<button class="ol-kept-back" title="Put ${group ? "them" : "it"} back in the model">↩</button><button class="ol-kept-drop" title="Throw ${group ? "them" : "it"} away (for good)">×</button>`;
+    let entry = this.olKeptRows.get(k);
+    if (!entry) {
+      const row = document.createElement("div");
       row.className = "ol-row ol-kept in-group";
       row.draggable = true;
-      const kind = { solid: "Solid", face: "Flat face", mesh: "Mesh", path: "Path" }[k.kind];
-      const swatch = k.picture ? `<span class="ol-swatch pic">${ICONS.picture}</span>` : `<span class="ol-swatch${k.kind === "solid" ? "" : " " + k.kind}" title="${kind}" style="${k.kind === "path" ? "" : swatchStyle(this.doc.lookOf(k))}"></span>`;
-      row.innerHTML = `${swatch}<span class="ol-name" title="${kind} — kept: drag it out of Kept to put it back">${escapeHtml(k.name)}</span><button class="ol-kept-back" title="Put it back in the model">↩</button><button class="ol-kept-drop" title="Throw it away (for good)">×</button>`;
-      this.olKeptRows.set(k, row);
+      entry = { row, html: "" };
+      this.olKeptRows.set(k, entry);
     }
-    row.dataset.kept = String(i);
-    return row;
+    if (entry.html !== html) {
+      entry.row.innerHTML = html;
+      entry.html = html;
+    }
+    entry.row.dataset.kept = e.idx.join(",");
+    return entry.row;
   }
 
   /** The auto groups seen (folded the first time — see olGroupOf). */
@@ -9516,9 +9620,9 @@ export class App implements ToolHost {
         }
         const keptRow = t.closest<HTMLElement>(".ol-row.ol-kept");
         if (keptRow) {
-          const i = Number(keptRow.dataset.kept);
-          if (t.closest(".ol-kept-back")) this.restoreKept(i);
-          else if (t.closest(".ol-kept-drop")) this.dropKept(i);
+          const is = keptRow.dataset.kept!.split(",").map(Number);
+          if (t.closest(".ol-kept-back")) this.restoreKept(is);
+          else if (t.closest(".ol-kept-drop")) this.dropKept(is);
           return;
         }
         const sw = t.closest<HTMLElement>(".ol-look");
@@ -9682,13 +9786,24 @@ export class App implements ToolHost {
       el.addEventListener("dragstart", (e) => {
         const kr = (e.target as HTMLElement).closest<HTMLElement>(".ol-row.ol-kept");
         if (kr && e.dataTransfer) {
-          this.olDragKept = Number(kr.dataset.kept);
+          this.olDragKept = kr.dataset.kept!.split(",").map(Number);
           e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", this.kept[this.olDragKept]?.name ?? "");
+          e.dataTransfer.setData("text/plain", this.kept[this.olDragKept[0]]?.name ?? "");
+          return;
+        }
+        // (a group's header: the whole group — e.g. into Kept, or next to a row)
+        const gh = (e.target as HTMLElement).closest<HTMLElement>(".ol-group[data-group]");
+        if (gh && e.dataTransfer) {
+          const g = gh.dataset.group!;
+          this.olDragIds = this.doc.bodies.filter((x) => this.olGroupOf(x) === g).map((x) => x.id);
+          this.olDragGroup = g;
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", isAutoGroup(g) ? (g === AUTO_PATHS ? "Paths" : "Pictures") : g);
           return;
         }
         const b = bodyOf(e);
         if (!b || !e.dataTransfer) return;
+        this.olDragGroup = null;
         const sel = this.selectedBodyIds();
         this.olDragIds = sel.includes(b.id) ? this.doc.bodies.filter((x) => sel.includes(x.id)).map((x) => x.id) : [b.id];
         e.dataTransfer.effectAllowed = "move";
@@ -9708,25 +9823,30 @@ export class App implements ToolHost {
       });
       panel.addEventListener("drop", (e) => {
         if (this.olDragKept !== null) {
-          const i = this.olDragKept, at = dropAt(e);
+          const is = this.olDragKept, at = dropAt(e);
           unmark();
           this.olDragKept = null;
           if (!at) return;
           e.preventDefault();
-          return this.restoreKept(i);
+          return this.restoreKept(is);
         }
         const ids = this.olDragIds, at = ids && dropAt(e);
         unmark();
         if (!ids || !at) return;
         e.preventDefault();
         this.olDragIds = null;
+        const dragged = this.olDragGroup;
+        this.olDragGroup = null;
         if (at.keep) return this.keepBodies(ids);
+        // (a whole group dragged: just moved there, still its own group — dropped on another group: after it, not into it)
+        if (dragged !== null) return this.moveBodies(ids, isAutoGroup(dragged) ? undefined : dragged, at.anchor, at.after, isAutoGroup(dragged) ? "Move" : `Move group ${dragged}`);
         this.moveBodies(ids, at.group, at.anchor, at.after);
       });
       el.addEventListener("dragend", () => {
         unmark();
         this.olDragIds = null;
         this.olDragKept = null;
+        this.olDragGroup = null;
       });
       el.addEventListener("dblclick", (e) => {
         const cell = (e.target as HTMLElement).closest(".ol-name");
@@ -9839,7 +9959,7 @@ export class App implements ToolHost {
     // Kept, last (not while sketching): its header always — the place to drop objects on — and its objects
     if (!sketching) {
       order.push(() => this.keptHeadRow());
-      if (this.keptOpen) this.kept.forEach((k, i) => order.push(() => this.keptRow(k, i)));
+      if (this.keptOpen) for (const en of this.keptEntries()) order.push(() => this.keptRow(en));
       for (const k of [...this.olKeptRows.keys()]) if (!this.kept.includes(k)) this.olKeptRows.delete(k);
     }
     for (const g of [...this.olGuideGroups.keys()]) if (!guideGroups.has(g)) this.olGuideGroups.delete(g);
@@ -9913,6 +10033,7 @@ export class App implements ToolHost {
         head = document.createElement("div");
         head.className = "ol-group";
         head.dataset.group = g;
+        head.draggable = true; // (the whole group — into Kept, or next to a row)
         this.olGroups.set(g, head);
       }
       // Made by Array copy: an icon to change it (dimmed, saying why, once it can't be)

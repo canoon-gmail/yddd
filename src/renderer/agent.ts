@@ -7,7 +7,7 @@
  */
 import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
 import {
-  booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, makeBox, makeCone, makeCylinder,
+  booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, loftFace, makeBox, makeCone, makeCylinder,
   makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
   solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, boundsOf, faceSegments, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
@@ -866,13 +866,16 @@ export class Agent {
         return this.added([{ shape: sweepFace(p.shape, id, path, !!a.toPath, !!a.round), name: typeof a.name === "string" ? a.name : "Sweep", kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "loft": {
-        if (!Array.isArray(a.outlines) || a.outlines.length < 2) throw new Error("loft: outlines — 2 or more closed paths / flat faces, in order");
+        if (!Array.isArray(a.outlines) || a.outlines.length < 2) throw new Error("loft: outlines — 2 or more closed paths / flat faces, in order (a solid), or 2 or more open paths (a face)");
         const outs = a.outlines.map((x) => {
           const b = this.body(x);
           if (b.kind === "path") return b.shape;
           if (b.kind === "face") return b.shape as Face;
           throw new Error(`loft: "${b.name}" is a ${b.kind} — give closed paths or flat faces`);
         });
+        // (open paths: a face through them — the skin from one curve to the next, to thicken or cut with)
+        if (outs.every((o) => isWire(o as Geom) && !(o as Wire).isClosed))
+          return this.added([{ shape: loftFace(outs as Wire[], !!a.smooth), name: typeof a.name === "string" ? a.name : "Loft face", kind: "face", exact: typeof a.name === "string" }], label);
         return this.added([{ shape: loftOutlines(outs, !!a.smooth), name: typeof a.name === "string" ? a.name : "Loft", kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "scrape": {
@@ -880,11 +883,17 @@ export class Agent {
         // there, the largest piece kept (or only `targets`)
         const blade = this.path(a.blade), route = this.path(a.route);
         const targets = (a.targets === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" && !b.locked) : (Array.isArray(a.targets) ? a.targets : [a.targets]).map((x) => this.solid(x))) as ShapeBody[];
+        // (removeBigger: the biggest piece taken away, the rest kept — the next biggest the solid, any others new solids)
+        const extra: { id: number; p: Solid }[] = [];
         const cutBy = (sf: Shape) => {
           const m = new Map<number, Geom>();
+          extra.length = 0;
           for (const b of targets) {
             const pieces = scrapeSplit(b.shape as Solid, sf);
-            if (pieces.length > 1) m.set(b.id, pieces[0]);
+            if (pieces.length < 2) continue;
+            const [first, ...more] = a.removeBigger ? pieces.slice(1) : pieces;
+            m.set(b.id, first);
+            if (a.removeBigger) extra.push(...more.map((p) => ({ id: b.id, p })));
           }
           return m;
         };
@@ -894,6 +903,11 @@ export class Agent {
           cut = cutBy(scrapeSurface(extendStraight(blade, d), extendStraight(route, d)));
         }
         if (!cut.size) throw new Error("scrape: nothing was cut — the blade must slide right through a solid (it only touches or misses them)");
+        if (extra.length) {
+          const made = extra.map(({ id, p }) => this.doc.makeBody(p, `${this.doc.get(id)!.name} part`, "solid"));
+          this.doc.commit([...this.doc.bodies.map((x) => (cut.has(x.id) ? withShape(x, cut.get(x.id)!) : x)), ...made], "AI: scrape");
+          return { changed: [...cut.keys()].map((id) => this.info(this.doc.get(id)!)), made: made.map((b) => this.info(b)) };
+        }
         this.doc.replaceShapes(cut, "AI: scrape");
         return { changed: [...cut.keys()].map((id) => this.info(this.doc.get(id)!)) };
       }
@@ -1109,7 +1123,18 @@ export class Agent {
         return { made: made.map((x) => this.info(x)), ...(src && !keepFace ? { removed: [src.name] } : {}) };
       }
       case "split": {
-        // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object
+        // Cut in two by a plane (e.g. to print in halves): the part on the normal's side a new object — or by `face` (a
+        // face object, curved too: a loft face), the largest piece staying the target, the others new objects
+        if (a.face !== undefined) {
+          const f = this.body(a.face), b = this.solid(a.target);
+          if (f.kind !== "face") throw new Error(`split: face — "${f.name}" is a ${f.kind}, give a face object (e.g. edit loft through open paths)`);
+          const pieces = scrapeSplit(b.shape as Solid, f.shape as Shape);
+          if (pieces.length < 2) throw new Error(`split: "${f.name}" doesn't cut right through "${b.name}" — its edge ends inside (or it misses): make it bigger`);
+          const [big, ...rest] = pieces;
+          const parts = rest.map((p, i) => ({ ...this.doc.makeBody(p, `${b.name} part`, "solid"), ...(i === 0 && typeof a.name === "string" ? { name: a.name } : {}) }) as Body);
+          this.doc.commit([...this.doc.bodies.map((x) => (x.id === b.id ? withShape(x, big) : x)), ...parts], "AI: split by face");
+          return { changed: this.info(this.doc.get(b.id)!), made: parts.map((p) => this.info(p)) };
+        }
         const mb = this.body(a.target);
         if (mb.kind === "mesh") {
           // (a mesh: Manifold's cut, each side closed by a flat cap — the largest piece each side)

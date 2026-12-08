@@ -227,7 +227,7 @@ kbd {
 .op-handle.ring:hover { background: rgba(255, 255, 255, 0.12); }
 /* A gizmo (OpDrag.gizmo — Scale's, as the move gizmo): small square heads on the arms, a bigger ring at the middle. */
 .op-handle.square { width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 2px; border-width: 1.5px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55); }
-.op-handle.ring.gizmo { width: 40px; height: 40px; margin: -20px 0 0 -20px; border: 3.5px solid var(--c); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(0, 0, 0, 0.45); opacity: 0.9; }
+.op-handle.ring.gizmo { width: 56px; height: 56px; margin: -28px 0 0 -28px; border: 4px solid var(--c); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(0, 0, 0, 0.45); opacity: 0.9; }
 /* (the square itself is drawn in its plane — an SVG shape, as the move gizmo's; this is just where it's grabbed) */
 .op-handle.plane { width: 20px; height: 20px; margin: -10px 0 0 -10px; border-radius: 2px; border: none; background: transparent; box-shadow: none; }
 .op-handle.plane:hover { background: rgba(255, 255, 255, 0.18); }

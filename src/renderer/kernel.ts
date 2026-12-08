@@ -8177,6 +8177,58 @@ export function loftOutlines(outlines: (Wire | Face)[], smooth = false): Solid {
   return solid;
 }
 
+/**
+ * Loft through open paths: a face — the surface running from one path to the next (a panel's skin between two curves,
+ * to Thicken or cut with). The paths lined up to run the same way (the next flipped if it starts nearer the last one's
+ * end: else a bow-tie); a path of several pieces made one smooth curve through its points first, so it comes back one
+ * face (a face object is one face). Two paths: straight between them; more: straight between each two, or (`smooth`)
+ * one smooth surface through all.
+ */
+export function loftFace(paths: Wire[], smooth = false): Face {
+  if (paths.length < 2) throw new Error("Loft: pick two or more paths (open lines) — or closed outlines for a solid");
+  if (paths.some((w) => w.isClosed)) throw new Error("Loft: all open paths (a face) or all closed outlines (a solid) — not both");
+  /** The path's points in order along it (each piece walked the way the chain runs). */
+  const pointsOf = (w: Wire): V3[] => {
+    const edges = w.edges.length > 1 ? chainEdges(w.edges) : w.edges;
+    const total = edges.reduce((n, e) => n + e.length, 0) || 1, out: V3[] = [];
+    let last: V3 | null = null;
+    for (const e of edges) {
+      const a = e.startPoint.toTuple() as V3, b = e.endPoint.toTuple() as V3;
+      const flip = last !== null && dist3(last, b) < dist3(last, a);
+      const n = Math.max(4, Math.round((60 * e.length) / total));
+      for (let k = out.length ? 1 : 0; k <= n; k++) out.push(e.pointAt(flip ? 1 - k / n : k / n).toTuple() as V3);
+      last = out[out.length - 1];
+    }
+    return out;
+  };
+  // One curve each (a single piece kept exact), all running the same way
+  let prev: V3[] | null = null;
+  const wires = paths.map((w) => {
+    let pts = pointsOf(w);
+    const flipped = !!prev && dist3(pts[0], prev[prev.length - 1]) + dist3(pts[pts.length - 1], prev[0]) < dist3(pts[0], prev[0]) + dist3(pts[pts.length - 1], prev[prev.length - 1]);
+    if (flipped) pts = pts.reverse();
+    prev = pts;
+    if (w.edges.length === 1 && !flipped) return w;
+    if (w.edges.length === 1) return assembleWire([makeBSplineApproximation(pts, { tolerance: 1e-4, degMin: 3, degMax: 3 })]);
+    return assembleWire([makeBSplineApproximation(pts, { tolerance: 1e-3, degMin: 3, degMax: 3 })]);
+  });
+  const builder = new oc.BRepOffsetAPI_ThruSections(false, !smooth, 1e-6);
+  let shape: AnyShape;
+  try {
+    for (const w of wires) builder.AddWire(w.wrapped);
+    builder.Build(new oc.Message_ProgressRange());
+    if (!builder.IsDone()) throw new Error("Loft: OpenCascade couldn't loft through these paths (crossing, or one folding back?)");
+    shape = cast(builder.Shape());
+  } finally {
+    builder.delete();
+  }
+  const faces = [...iterTopo(shape.wrapped, "face")].map((f) => cast(f) as Face);
+  if (faces.length !== 1) throw new Error(`Loft: the paths gave ${faces.length} faces, not one — draw each path as one curve (or select fewer)`);
+  if (!isValidShape(faces[0])) throw new Error("Loft: the face came out broken (the paths crossing each other?)");
+  return faces[0];
+}
+const dist3 = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
 /** The loft through the outlines (lined up: alignedOutlines) — a solid, or (`solid` false) just its sides. */
 function loftThrough(outlines: (Wire | Face)[], smooth: boolean, solid: boolean): Shape3D {
   if (outlines.length < 2) throw new Error("Loft: pick two or more closed outlines (paths or flat faces)");
