@@ -234,7 +234,7 @@ export const pushPullMoves = (shape: ShapeRef, faces: number[]): Promise<{ moves
 export const pushPullPointMoves = (shape: ShapeRef, faces: number[], pts: unknown): Promise<V3[]> => call("pushPullPointMoves", [shape, faces, pts]);
 /** kernel.ts throughDepth: how far a flat face can be pushed in to the flat face straight behind it */
 export const throughDepth = (shape: ShapeRef, face: FaceRef | number): Promise<number | null> => call("throughDepth", [shape, face]);
-/** kernel.ts roundSome (edges: places, null: all; tries: what 2.5 s buys at the first try's time): skipped edges by place */
+/** kernel.ts roundSome (edges: places, null: all; a fixed 24 tries after the whole one, as the job kernel): skipped edges by place */
 export const roundSome = (kind: string, shape: ShapeRef, edges: unknown, size: number): Promise<{ shape: ShapeRef; skipped: number[]; asked: number; largest: number | null }> => call("roundSome", [kind, shape, edges, size]);
 /** kernel.ts shellSolid (faces left open) and the way that made it (shellSteps) */
 export const shellSolidWay = (shape: ShapeRef, faces: number[], thickness: number): Promise<{ shape: ShapeRef; steps: string[] }> => call("shellSolidWay", [shape, faces, thickness]);
