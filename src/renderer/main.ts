@@ -236,6 +236,7 @@ import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh,
 import { brepText, hasReplicad, isNShape, nativeBodies, nshapeOf } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import * as mn from "./mainNativeOps";
+import * as nx from "./mainNativeEdit";
 import { cancel as docCancel, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
 import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
@@ -2220,7 +2221,7 @@ export class App implements ToolHost {
     this.hud(sp ? `${fmt(v)} ${units} · ${sp.kind}` : `${fmt(v)} ${units}`, drag.at ? new THREE.Vector3(...drag.at(this.opValues().values)) : O.clone().addScaledVector(D, v * unit));
     // (worked out in the background kernel, with an instant preview — Push/Pull on a free-form solid: that one while
     // dragging too, however quick the background is — its answers would come a frame or more behind the arrow)
-    if ((op.previewMs ?? 0) > SLOW_PREVIEW_MS || (!!op.spec.computeAsync && !!op.spec.fastDrag && this.bgKernel.ready)) {
+    if ((op.previewMs ?? 0) > SLOW_PREVIEW_MS || (!!op.spec.fastDrag && this.asyncOn(op.spec))) {
       // Heavy geometry: recomputing every frame would keep the CPU pegged. Show the instant
       // approximate preview if the op has one, and the real one once the drag pauses.
       if (op.spec.fastDrag?.(this.opValues().values)) op.key = ""; // the real preview must redraw
@@ -2330,6 +2331,34 @@ export class App implements ToolHost {
     requestAnimationFrame(() => setTimeout(() => this.op === op && this.previewOp(), 0));
   }
 
+  /**
+   * Op panels worked out in the native doc kernel (kernel=native: their computeAsync, no background kernel needed) and
+   * outcomes Applied there (their commitAsync) — mainNativeEdit.ts. The same queue as the background kernel's: one
+   * preview at a time, the newest values next.
+   */
+  private nativeSpecs = new WeakSet<OpSpec>();
+  /** Native ops whose Apply doesn't use the preview (Push/Pull: the exact solid made then): Apply for these values. */
+  private nativeApply = new WeakMap<OpSpec, (values: Record<string, number>) => Promise<{ select: number[]; solidMode?: boolean } | null>>();
+  private nativeCommits = new WeakSet<OpOutcome>();
+  private asyncOn(spec: OpSpec): boolean {
+    // (kernel=native: always — native ops (here, macros.ts…) need no background kernel; the others' jobs wait for it)
+    return !!spec.computeAsync && (this.bgKernel.ready || this.nativeSpecs.has(spec) || nativeBodies());
+  }
+  private commitAsyncOn(r: OpOutcome): boolean {
+    return !!r.commitAsync && (this.bgKernel.ready || this.nativeCommits.has(r) || nativeBodies());
+  }
+  /** `spec` worked out natively (see nativeSpecs). */
+  private nativeSpec(spec: OpSpec): OpSpec {
+    this.nativeSpecs.add(spec);
+    return spec;
+  }
+  /** `o` Applied natively: its commitAsync (commit, never used then, says so). */
+  private nativeOutcome(o: Omit<OpOutcome, "commit"> & { commitAsync: NonNullable<OpOutcome["commitAsync"]> }): OpOutcome {
+    const out: OpOutcome = { ...o, commit: () => { throw new Error("native kernel: Apply waits for it"); } };
+    this.nativeCommits.add(out);
+    return out;
+  }
+
   previewOp(): OpOutcome | null {
     const op = this.op;
     if (!op) return null;
@@ -2340,7 +2369,7 @@ export class App implements ToolHost {
       if (Object.values(values).some((v) => !Number.isFinite(v))) throw new Error("enter a number");
       // Worked out in the background kernel: the app stays live; the newest values go next when this one's done
       // (the kernel loading again after a stopped job: wait for it — not seconds of work on the main thread)
-      if (op.spec.computeAsync && this.bgKernel.restarting) {
+      if (op.spec.computeAsync && !this.nativeSpecs.has(op.spec) && this.bgKernel.restarting) {
         err.textContent = "Working… (Esc stops it)";
         err.classList.add("waiting");
         if (!op.waitingKernel) {
@@ -2352,12 +2381,12 @@ export class App implements ToolHost {
         }
         return null;
       }
-      if (op.spec.computeAsync && this.bgKernel.ready) {
+      if (this.asyncOn(op.spec)) {
         if (op.job) {
           if (op.job.key !== key) {
             op.wanted = true;
             // (a slow job for old values, alone in the kernel: stopped — the new values next, not after it)
-            if (performance.now() - op.job.started > STOP_STALE_JOB_MS && this.bgKernel.jobs === 1) this.bgKernel.cancel();
+            if (!this.nativeSpecs.has(op.spec) && performance.now() - op.job.started > STOP_STALE_JOB_MS && this.bgKernel.jobs === 1) this.bgKernel.cancel();
           }
           return null;
         }
@@ -2385,6 +2414,8 @@ export class App implements ToolHost {
       .then(
         (result) => {
           if (this.op !== op) return;
+          // (native, with an instant drag preview: a result for values gone by isn't drawn over it — the newest next)
+          if (op.spec.fastDrag && this.nativeSpecs.has(op.spec) && this.opValues().key !== key) return;
           this.showOpResult(op, result, key, err);
           op.previewMs = performance.now() - t0;
         },
@@ -2498,7 +2529,11 @@ export class App implements ToolHost {
     clearTimeout(op.timer);
     const t0 = performance.now(), marks: [string, number][] = [];
     const mark = (what: string) => marks.push([what, performance.now()]);
-    while (op.spec.computeAsync && this.bgKernel.ready && this.op === op) {
+    // (kernel=native Push/Pull: Apply makes the exact result at once — not after the preview of the values now, which it
+    // doesn't use; see nativeApply)
+    const direct = this.nativeApply.get(op.spec);
+    const skip = !!direct && !(op.key === this.opValues().key && op.result);
+    while (!skip && this.asyncOn(op.spec) && this.op === op) {
       const { key } = this.opValues();
       if (op.key === key && op.result) break;
       if (op.failedKey === key && !op.job) return; // (its error is in the panel)
@@ -2510,7 +2545,7 @@ export class App implements ToolHost {
     }
     if (this.op !== op) return;
     mark("waiting for its preview");
-    const result = this.previewOp();
+    const result = skip ? this.nativeOutcome({ ghost: new Map(), commitAsync: () => direct!(this.opValues().values) }) : this.previewOp();
     if (!result) return;
     mark("preview again");
     op.spec.remember?.(this.opValues().values);
@@ -2519,7 +2554,7 @@ export class App implements ToolHost {
     try {
       // (a transform preview builds the exact result only now — in the background kernel if it can: Stop / Esc ends it)
       const values = this.opValues().values, on = this.opLogOn();
-      done = result.commitAsync && this.bgKernel.ready
+      done = this.commitAsyncOn(result)
         ? await this.whileBusy(`${op.spec.label}…`, () => logged(`${op.spec.label} apply (background kernel)`, values, on, () => result.commitAsync!()))
         : logged(`${op.spec.label} apply`, values, on, () => result.commit());
     } catch (e) {
@@ -2532,7 +2567,7 @@ export class App implements ToolHost {
     if (!done) return void this.toast(`${op.spec.label}: the model changed meanwhile — nothing changed`, "error");
     if (this.op === op) this.closeOpPanel();
     const shown = this.docChangeMs;
-    mark(`result (${result.commitAsync && this.bgKernel.ready ? "background kernel" : "here"})`);
+    mark(`result (${this.commitAsyncOn(result) ? (this.nativeCommits.has(result) ? "native kernel" : "background kernel") : "here"})`);
     const { select, solidMode, then } = done;
     this.opApplied = select;
     if (solidMode) this.setMode("body");
@@ -2582,6 +2617,23 @@ export class App implements ToolHost {
     this.showGuides(); // (Revolve / Sweep show their guide selected)
     this.viewport.canvas.style.cursor = this.selCursor();
     this.renderToolbarState();
+  }
+
+  /**
+   * A replaceOutcome Applied natively (kernel=native): the preview's shapes kept — their BREP texts fetched — unless a
+   * body changed meanwhile.
+   */
+  private nativeReplace(o: OpOutcome, label: string): OpOutcome {
+    const before = new Map([...o.ghost.keys()].map((id) => [id, this.doc.get(id)]));
+    return this.nativeOutcome({
+      ...o,
+      commitAsync: async () => {
+        const shapes = new Map(await Promise.all([...o.ghost].map(async ([id, g]) => [id, isMesh(g) ? g : await nx.withText(g)] as const)));
+        if ([...before].some(([id, b]) => this.doc.get(id) !== b)) return null;
+        this.doc.replaceShapes(shapes as Map<number, Geom>, label);
+        return { select: [...shapes.keys()] };
+      },
+    });
   }
 
   /** Outcome that replaces body shapes in place (fillet, shell, join push/pull...). */
@@ -2642,12 +2694,22 @@ export class App implements ToolHost {
     const { bodyId, faceId } = target;
     const body = this.shapeBody(bodyId, "Push/Pull");
     if (!body) return;
-    const axis = faceAxis(body.shape, faceId);
+    // (kernel=native: the face's axis asked for first — the handle; the faces it moves (the instant preview) and the depth
+    // behind it (double-click) asked for just after, while the panel opens — read as it goes)
+    const native = mn.goesNative(body.shape);
+    if (native && nx.cachedFaceAxis(body.shape, faceId) === undefined) {
+      const s = body.shape, per = new Map([[bodyId, [faceId]]]);
+      void Promise.all([nx.faceAxisAsync(s, faceId), ...(body.kind === "face" ? [] : [this.pushPullDimsAsync(per)])])
+        .then(() => this.doc.get(bodyId) === body && !this.op && this.opPushPull(), (e) => this.fail(e));
+      if (body.kind !== "face") void nx.movesAsync(s, [faceId]).then(() => nx.throughDepthAsync(s, faceId));
+      return;
+    }
+    const axis = native ? nx.cachedFaceAxis(body.shape, faceId)! : faceAxis(body.shape, faceId);
     const drag: OpDrag | undefined = axis ? { origin: axis.center, dir: axis.normal, key: "d" } : undefined;
 
     if (body.kind === "face") {
       // Flat face → extrude into a brand-new solid that replaces the face.
-      this.startOp({
+      const espec: OpSpec = {
         title: "Push / Pull → new solid",
         panelOnTab: true,
         label: "Extrude face",
@@ -2672,15 +2734,48 @@ export class App implements ToolHost {
             },
           };
         },
+        // (kernel=native: the same in the doc kernel — the exact solid kept on Apply)
+        computeAsync: !native ? undefined : async ({ d, scale }) => {
+          const plain = Math.abs(scale - 100) < 1e-9;
+          const instant = plain && !!axis && this.dragPushPull(new Map(), d, new Map([[bodyId, axis.normal]]));
+          const solid = instant ? null : await nx.extruded(body.shape, faceId, d, scale / 100, false);
+          return this.nativeOutcome({
+            ghost: solid ? new Map([[bodyId, solid]]) : new Map(),
+            drawn: instant,
+            commitAsync: async () => {
+              const made = solid ? await nx.withText(solid) : await nx.extruded(body.shape, faceId, d, scale / 100, true);
+              if (this.doc.get(bodyId) !== body) return null;
+              const nb = extrudedFrom(this.doc.makeBody(made, "Solid"), body);
+              this.doc.commit(this.doc.bodies.map((b) => (b.id === bodyId ? nb : b)), "Extrude face");
+              return { select: [nb.id], solidMode: true };
+            },
+          });
+        },
         remember: () => {},
         fastDrag: ({ d, scale }) => Math.abs(scale - 100) < 1e-9 && !!axis && this.dragPushPull(new Map(), d, new Map([[bodyId, axis.normal]])),
         drag,
         then: PUSHPULL_THEN, // G / Shift+G / R / Shift+R / S: applied, then that (as Scale)
-      });
+      };
+      this.startOp(native ? this.nativeSpec(espec) : espec);
       return;
     }
 
     // Face of a solid → modify that solid, or (checkbox) create a separate new solid.
+    /** kernel=native Apply: the exact solid (a new solid: the preview's, if there is one) put in the model. */
+    const applyNative = async ({ d, newBody }: Record<string, number>, preview?: Shape) => {
+      if (newBody) {
+        const kept = preview ? await nx.withText(preview) : await nx.extruded(body.shape, faceId, d, 1, true);
+        if (this.doc.get(bodyId) !== body) return null;
+        const nb = inGroupOf(this.doc.makeBody(kept, "Solid"), body);
+        this.doc.commit([...this.doc.bodies, nb], "Extrude face");
+        return { select: [nb.id], solidMode: true };
+      }
+      this.pushPullDims(new Map([[bodyId, [faceId]]]), d);
+      const made = await nx.pushPulled(this.solidOf(bodyId, "Push/Pull"), [faceId], d, false);
+      if (this.doc.get(bodyId) !== body) return null;
+      this.doc.replaceShapes(new Map([[bodyId, made]]), "Push/Pull");
+      return { select: [bodyId] };
+    };
     let exactMs = 0; // (the last exact preview's time: slow → typed values get the instant one too)
     let opened = false;
     // A free-form solid (B-spline faces: a lofted or curved shape): its exact result can take very long — 0.2 mm on a
@@ -2696,7 +2791,19 @@ export class App implements ToolHost {
         { key: "d", label: "Distance (mm)", value: 0.2, step: 1 },
         { key: "newBody", label: "New solid", value: 0, type: "checkbox" }, // (unticked each time: not remembered)
       ],
-      computeAsync: freeForm ? async (values) => {
+      // (kernel=native: worked out in the doc kernel — the instant preview drawn meanwhile, the exact solid on Apply)
+      computeAsync: native ? async ({ d, newBody }) => {
+        if (newBody) {
+          this.setDimMove(null);
+          const solid = await nx.extruded(body.shape, faceId, d, 1, false);
+          return this.nativeOutcome({ ghost: new Map([[-1, solid]]), commitAsync: () => applyNative({ d, newBody }, solid) });
+        }
+        const per = new Map([[bodyId, [faceId]]]);
+        this.pushPullDims(per, d);
+        this.dragPushPull(per, d); // (the instant preview while it's worked out)
+        const ghost = await nx.pushPulled(this.solidOf(bodyId, "Push/Pull"), [faceId], d, true);
+        return this.nativeOutcome({ ghost: new Map([[bodyId, ghost]]), commitAsync: () => applyNative({ d, newBody }) });
+      } : freeForm ? async (values) => {
         const { d, newBody } = values;
         if (newBody) return spec.compute(values);
         this.pushPullDims(new Map([[bodyId, [faceId]]]), d);
@@ -2761,12 +2868,13 @@ export class App implements ToolHost {
         ...drag,
         title: "Drag to push / pull · double-click: push through to the face behind (takes that part off)",
         dblclick: () => {
-          const k = throughDepth(body.shape, faceId);
+          const k = native ? (nx.cachedThroughDepth(body.shape, faceId) ?? null) : throughDepth(body.shape, faceId);
           return k === null ? "Push through: no flat face straight behind this one (divide the face behind too — a guide line, Shift+P)" : -k;
         },
       },
     };
-    this.startOp(spec);
+    if (native) this.nativeApply.set(spec, (v) => applyNative(v));
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
   /**
@@ -3071,16 +3179,59 @@ export class App implements ToolHost {
     const first = this.selection[0];
     const fb = this.shapeBody(first.body, "Push/Pull");
     if (!fb) return;
-    const axis = faceAxis(fb.shape, fb.kind === "face" ? fb.shape.faces[0].hashCode : first.id);
+    // (kernel=native: the faces' axes and the faces they move asked for first — the panel reads them as it goes)
+    const native = [fb.id, ...perSolid.keys(), ...flats.map((b) => b.id)].every((id) => mn.goesNative(this.doc.get(id)?.shape));
+    const axisOf = (b: ShapeBody, faceId: number) => (native ? nx.cachedFaceAxis(b.shape, faceId) : faceAxis(b.shape, faceId));
+    const firstFace = fb.kind === "face" ? fb.shape.faces[0].hashCode : first.id;
+    if (native && [[fb, firstFace] as const, ...flats.map((b) => [b, b.shape.faces[0].hashCode] as const)].some(([b, f]) => axisOf(b, f) === undefined)) {
+      const version = this.doc.version;
+      void Promise.all([
+        nx.faceAxisAsync(fb.shape, firstFace),
+        ...flats.map((b) => nx.faceAxisAsync(b.shape, b.shape.faces[0].hashCode)),
+        ...[...perSolid].map(([id, faces]) => nx.movesAsync(this.solidOf(id, "Push/Pull"), faces)),
+        this.pushPullDimsAsync(perSolid),
+      ]).then(() => this.doc.version === version && !this.op && this.opPushPullMany(), (e) => this.fail(e));
+      return;
+    }
+    const axis = axisOf(fb, firstFace);
     const drag = axis ? { origin: axis.center, dir: axis.normal, key: "d" } : undefined;
     // Which way each flat face object goes (its normal, as extrudeFace): for the instant drag preview
     const flatDirs = new Map<number, V3>();
     for (const b of flats) {
-      const a = faceAxis(b.shape, b.shape.faces[0].hashCode);
+      const a = axisOf(b, b.shape.faces[0].hashCode);
       if (a) flatDirs.set(b.id, a.normal);
     }
     let exactMs = 0; // (as in opPushPull)
-    this.startOp({
+    /** kernel=native: the pushed solids (`keep`: exact, else asPreview's) and the face objects' prisms, from the doc kernel. */
+    const nativeMade = async (d: number, keep: boolean) => {
+      const solids = new Map(await Promise.all([...perSolid].map(async ([id, faces]) => [id, await nx.pushPulled(this.solidOf(id, "Push/Pull"), faces, d, !keep)] as const)));
+      const prisms = new Map(await Promise.all(flats.map(async (b) => [b.id, await nx.extruded(b.shape, b.shape.faces[0].hashCode, d, 1, keep)] as const)));
+      return { solids, prisms };
+    };
+    const before = new Map([...perSolid.keys(), ...flats.map((b) => b.id)].map((id) => [id, this.doc.get(id)]));
+    /** kernel=native Apply: the exact solids and prisms put in the model (one undo step). */
+    const applyNative = async (d: number) => {
+      this.pushPullDims(perSolid, d);
+      const { solids, prisms } = await nativeMade(d, true);
+      if ([...before].some(([id, b]) => this.doc.get(id) !== b)) return null;
+      const made = new Map(flats.map((b) => [b.id, extrudedFrom(this.doc.makeBody(prisms.get(b.id)!, "Solid"), b)]));
+      this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? (solids.has(b.id) ? withShape(b, solids.get(b.id)!) : b)), "Push/Pull");
+      return { select: [...solids.keys(), ...[...made.values()].map((b) => b.id)], solidMode: made.size > 0 && !solids.size };
+    };
+    this.startOp((native ? (x: OpSpec) => (this.nativeApply.set(x, (v) => applyNative(v.d)), this.nativeSpec(x)) : (x: OpSpec) => x)({
+      // (kernel=native: the instant preview drawn (face objects only: just that), the solids' asPreview ones from the
+      // doc kernel; Apply makes the exact ones there)
+      computeAsync: !native ? undefined : async ({ d }) => {
+        this.pushPullDims(perSolid, d);
+        const instant = flatDirs.size === flats.length && this.dragPushPull(perSolid, d, flatDirs);
+        const flatsOnly = !perSolid.size && instant;
+        const got = flatsOnly ? null : await nativeMade(d, false);
+        return this.nativeOutcome({
+          ghost: got ? new Map<number, Shape>([...got.solids, ...got.prisms]) : new Map(),
+          drawn: flatsOnly,
+          commitAsync: () => applyNative(d),
+        });
+      },
       title: `Push / Pull (${n} faces)`,
       then: PUSHPULL_THEN, // G / Shift+G / R / Shift+R / S: applied, then that (as Scale)
       panelOnTab: true,
@@ -3125,7 +3276,7 @@ export class App implements ToolHost {
         return flatDirs.size === flats.length && this.dragPushPull(perSolid, d, flatDirs);
       },
       drag,
-    });
+    }));
   }
 
   /**
@@ -3160,7 +3311,17 @@ export class App implements ToolHost {
         let m = this.ppMoves.get(k);
         if (!m) {
           if (this.ppMoves.size > 20) this.ppMoves.clear();
-          m = pushPullMoves(this.solidOf(id, "Push/Pull"), faces);
+          const solid = this.solidOf(id, "Push/Pull");
+          if (mn.goesNative(solid)) {
+            // (kernel=native: asked for when the panel opened — else now, for the next frame; an Error: a curved wall)
+            const got = nx.cachedMoves(solid, faces);
+            if (!got) {
+              void nx.movesAsync(solid, faces);
+              return false;
+            }
+            if (got instanceof Error) throw got;
+            m = got;
+          } else m = pushPullMoves(solid, faces);
           this.ppMoves.set(k, m);
         }
         prism ||= m.prism;
@@ -3235,6 +3396,27 @@ export class App implements ToolHost {
       this.toast(`${title} works on solids — "${flat[0].name}" is a flat face. Push/Pull it first.`, "error");
       return;
     }
+    // (kernel=native: worked out in the doc kernel — the edges along Z / at one height and the handle asked for first)
+    const native = [...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape));
+    if (native) {
+      const [id0, picked0] = [...perBody][0], s0 = this.solidOf(id0, title);
+      const whole = [...perBody].filter(([, v]) => v === null).map(([id]) => this.solidOf(id, title));
+      const missing = nx.cachedFilletAxis(s0, picked0) === undefined || (picked0 === null && (["vertical", "horizontal"] as const).some((w) => {
+        const e = nx.cachedEdgesAlong(s0, w);
+        return !e || (e.size > 0 && nx.cachedFilletAxis(s0, e) === undefined);
+      })) || whole.some((s) => nx.cachedEdgesAlong(s, "vertical") === undefined || nx.cachedEdgesAlong(s, "horizontal") === undefined);
+      if (missing) {
+        const version = this.doc.version, sel = this.selection;
+        void Promise.all([
+          nx.filletAxisAsync(s0, picked0),
+          ...whole.flatMap((s) => (["vertical", "horizontal"] as const).map(async (w) => {
+            const e = await nx.edgesAlongAsync(s, w);
+            if (s === s0 && !(e instanceof Error) && e.size) await nx.filletAxisAsync(s, e);
+          })),
+        ]).then(() => this.doc.version === version && this.selection === sel && !this.op && this.opEdges(kind), (e) => this.fail(e));
+        return;
+      }
+    }
     // (right after Shell asked for rounds on this solid: its smallest R — once, the remembered one left as it was)
     const hint = isFillet && this.shellRoundR && perBody.has(this.shellRoundR.body) ? this.shellRoundR.r : null;
     this.shellRoundR = null;
@@ -3250,7 +3432,7 @@ export class App implements ToolHost {
     const edgesOf = (id: number, picked: Set<number> | null, which: number | undefined) => {
       const shape = this.solidOf(id, title);
       const w = WHICH[which ?? 0] ?? "all";
-      return { shape, w, edges: picked ?? (w === "all" ? null : edgesAlong(shape, w)) };
+      return { shape, w, edges: picked ?? (w === "all" ? null : (native ? nx.cachedEdgesAlong(shape, w) : undefined) ?? edgesAlong(shape, w)) };
     };
     // Drag handle on the first selected edge (or the top edge of the first solid), across its face.
     const dragFor = (which: number | undefined): OpDrag | undefined => {
@@ -3258,7 +3440,7 @@ export class App implements ToolHost {
       let axis: { origin: V3; dir: V3 } | null = null;
       try {
         const { shape, edges } = edgesOf(id, picked, which);
-        axis = filletDragAxis(shape, edges);
+        axis = native ? (nx.cachedFilletAxis(shape, edges) ?? null) : filletDragAxis(shape, edges);
       } catch {
         // not a solid (e.g. a mesh): compute reports it
       }
@@ -3337,11 +3519,26 @@ export class App implements ToolHost {
         }
         return outcome(got, r);
       },
-      // The same in the background kernel: the shape goes as BREP text, its edges by place in the edge list
+      // The same in the background kernel: the shape goes as BREP text, its edges by place in the edge list (kernel=native:
+      // in the doc kernel, the preview's shapes kept on Apply)
       computeAsync: async ({ r, which }) => {
         if (wholeSolids) spec.drag = dragFor(which);
         if (r <= 0) throw new Error("value must be greater than 0");
         const got = new Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>();
+        if (native) {
+          try {
+            for (const [id, picked] of perBody) {
+              const { shape, edges } = checked(id, picked, which);
+              const res = await nx.roundedSome(kind, shape, edges, r, false);
+              got.set(id, { ...res, shape: res.shape as Solid, skipped: res.skipped.length });
+            }
+          } catch (e) {
+            const o = tooBig(e, r);
+            if (o) return this.nativeReplace(o, title);
+            throw e;
+          }
+          return this.nativeReplace(outcome(got, r), title);
+        }
         try {
           for (const [id, picked] of perBody) {
             const { shape, edges } = checked(id, picked, which);
@@ -3369,7 +3566,7 @@ export class App implements ToolHost {
       slow: [...perBody].reduce((n, [id, picked]) => n + (picked?.size ?? (this.doc.get(id)?.shape as Shape | undefined)?.edges?.length ?? 0), 0) >= SLOW_EDGES
         || [...meshPer.keys()].reduce((n, id) => { const b = this.doc.get(id); return n + (b?.kind === "mesh" ? b.shape.triangleCount : 0); }, 0) > 50_000,
     };
-    this.startOp(spec);
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
   /**
@@ -3706,6 +3903,16 @@ export class App implements ToolHost {
       return this.meshShell(b.id, new Set([faces[0].id, other]), "Tube");
     }
     if (!b || b.kind === "face" || b.kind === "path" || !isBrep(b)) return this.toast("Tube: select one flat end face of a solid (Face mode, key 2) — it and the face at the other end are opened", "error");
+    // (kernel=native: the other end found in the doc kernel)
+    if (mn.goesNative(b.shape)) {
+      const version = this.doc.version, sel = this.selection;
+      void nx.tubeOtherEndAsync(b.shape, faces[0].id).then((other) => {
+        if (this.doc.version !== version || this.selection !== sel || this.op) return;
+        if (other === null) return this.toast("Tube: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
+        this.shellOp(b.id, new Set([faces[0].id, other]), "Tube");
+      }, (e) => this.fail(e));
+      return;
+    }
     const other = tubeOtherEnd(b.shape as Solid, faces[0].id);
     if (other === null) return this.toast("Tube: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
     this.shellOp(b.id, new Set([faces[0].id, other]), "Tube");
@@ -3714,8 +3921,43 @@ export class App implements ToolHost {
   /** Shell / Tube: the panel (Thickness), the draft preview, the exact one on Apply (see opShell) — `ids` the faces opened. */
   private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube"): void {
     // The preview a quick draft (Viewport.showGhostShell); the exact shell, slow on curved solids (seconds), made only on
-    // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes)
-    this.startOp({
+    // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes); kernel=native: in the doc kernel
+    const native = mn.goesNative(this.doc.get(bodyId)?.shape);
+    const nativeShell = async (t: number) => {
+      const before = this.doc.get(bodyId), res = await nx.shelled(this.solidOf(bodyId, name), ids, t);
+      if (this.timing) console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
+      return this.doc.get(bodyId) === before ? res.shape : null;
+    };
+    const spec: OpSpec = {
+      computeAsync: !native ? undefined : async ({ t }) => {
+        if (t <= 0) throw new Error("thickness must be greater than 0");
+        const put = (s: Shape) => {
+          this.doc.replaceShapes(new Map([[bodyId, s]]), name);
+          return { select: [bodyId] };
+        };
+        // (not on screen: the exact one as the preview)
+        if (!this.viewport.showGhostShell(bodyId, ids, t)) {
+          const exact = await nativeShell(t);
+          if (!exact) throw new Error(`${name}: the model changed meanwhile`);
+          return this.nativeReplace(this.replaceOutcome(new Map([[bodyId, exact]]), name), name);
+        }
+        return this.nativeOutcome({
+          ghost: new Map(),
+          drawn: true,
+          commitAsync: async () => {
+            const before = this.doc.get(bodyId);
+            let made: Shape | null;
+            try {
+              made = await nativeShell(t);
+            } catch (e) {
+              // (as the background kernel's: sharp edges between the walls selected — F rounds them; no mesh stand-in)
+              if (this.doc.get(bodyId) === before) this.sharpForShell(e, bodyId, ids, t);
+              throw e;
+            }
+            return made ? put(made) : null;
+          },
+        });
+      },
       title: name,
       label: name,
       note: "Preview: a quick draft — the exact shell is made on Apply",
@@ -3767,7 +4009,8 @@ export class App implements ToolHost {
         };
       },
       remember: ({ t }) => (this.defaults.shell = t),
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
 
@@ -4005,12 +4248,31 @@ export class App implements ToolHost {
     const { bodyId, faceId } = target;
     const body = this.shapeBody(bodyId, "Offset");
     if (!body) return;
-    if (findFace(body.shape, faceId)?.geomType !== "PLANE") {
+    const native = mn.goesNative(body.shape);
+    if ((native ? (mn.nativeFace(body.shape, faceId) ?? findFace(body.shape, faceId)) : findFace(body.shape, faceId))?.geomType !== "PLANE") {
       this.toast("Offset works on flat faces only", "error");
       return;
     }
-    const axis = offsetDragAxis(body.shape, faceId);
-    this.startOp({
+    // (kernel=native: the handle's axis asked for first; the faces made in the doc kernel, kept on Apply)
+    if (native && nx.cachedOffsetAxis(body.shape, faceId) === undefined) {
+      const sel = this.selection;
+      void nx.offsetAxisAsync(body.shape, faceId).then(() => this.selection === sel && this.doc.get(bodyId) === body && !this.op && this.opOffset(), (e) => this.fail(e));
+      return;
+    }
+    const axis = native ? nx.cachedOffsetAxis(body.shape, faceId)! : offsetDragAxis(body.shape, faceId);
+    this.startOp((native ? (x: OpSpec) => this.nativeSpec(x) : (x: OpSpec) => x)({
+      computeAsync: !native ? undefined : async ({ d, round, ring }) => {
+        const faces = await nx.offsetFaced(body.shape, faceId, d, !!round, !!ring, false);
+        return this.nativeOutcome({
+          ghost: new Map(faces.map((f, i) => [-1 - i, f] as [number, Shape])),
+          commitAsync: async () => {
+            const kept = await Promise.all(faces.map((f) => nx.withText(f)));
+            const made = kept.map((f) => this.doc.makeBody(f, ring ? "Ring" : "Face", "face"));
+            this.doc.commit([...this.doc.bodies, ...made], ring ? "Offset ring" : "Offset face");
+            return { select: made.map((b) => b.id), solidMode: true };
+          },
+        });
+      },
       title: "Offset face",
       label: "Offset",
       fields: [
@@ -4036,7 +4298,7 @@ export class App implements ToolHost {
         this.defaults.offsetRing = !!ring;
       },
       drag: axis ? { origin: axis.origin, dir: axis.dir, key: "d" } : undefined,
-    });
+    }));
   }
 
   /** The selected faces: faces picked in Face mode, and every face of the face objects picked whole. */
@@ -4058,22 +4320,42 @@ export class App implements ToolHost {
    * New face objects; the faces themselves stay.
    */
   private opOffsetMany(items: { bodyId: number; faceId: number }[]): void {
+    // (kernel=native: the faces offset in the doc kernel, by body shape and id — no replicad faces made)
+    const native = items.every(({ bodyId }) => mn.goesNative(this.doc.get(bodyId)?.shape));
     const faces: NonNullable<ReturnType<typeof findFace>>[] = [];
+    const nativeItems: { shape: Shape; faceId: number }[] = [];
     for (const { bodyId, faceId } of items) {
-      const b = this.shapeBody(bodyId, "Offset"), f = b && findFace(b.shape, faceId);
+      const b = this.shapeBody(bodyId, "Offset");
+      if (!b) return;
+      if (native) {
+        const f = mn.nativeFace(b.shape, faceId) ?? findFace(b.shape, faceId);
+        if (!f) return;
+        if (f.geomType !== "PLANE") return this.toast("Offset works on flat faces only", "error");
+        nativeItems.push({ shape: b.shape, faceId });
+        continue;
+      }
+      const f = findFace(b.shape, faceId);
       if (!f) return;
       if (f.geomType !== "PLANE") return this.toast("Offset works on flat faces only", "error");
       faces.push(f);
     }
-    const first = this.doc.get(items[0].bodyId)!, axis = isBrep(first) ? offsetDragAxis(first.shape, items[0].faceId) : null;
+    const first = this.doc.get(items[0].bodyId)!;
+    if (native && isBrep(first) && nx.cachedOffsetAxis(first.shape, items[0].faceId) === undefined) {
+      const sel = this.selection, version = this.doc.version;
+      void nx.offsetAxisAsync(first.shape, items[0].faceId).then(() => this.selection === sel && this.doc.version === version && !this.op && this.opOffsetMany(items), (e) => this.fail(e));
+      return;
+    }
+    const axis = !isBrep(first) ? null : native ? nx.cachedOffsetAxis(first.shape, items[0].faceId)! : offsetDragAxis(first.shape, items[0].faceId);
+    const n = native ? nativeItems.length : faces.length;
     // The panel previews a quick outline (Clipper alone: offsetFacesQuick — milliseconds); Apply makes the exact one in the
     // background kernel behind the busy dialog (a script name: ~1–2 s) — as Macro → Nut and bolt; Stop: nothing added
     let breps: string[] | undefined;
     const make = (v: { d: number; round: number; fill: number; ring: number; join: number }) =>
-      this.runBusy(true, `Offsetting ${faces.length} faces…`, async () => {
+      this.runBusy(true, `Offsetting ${n} faces…`, async () => {
         let out: Shape[];
         try {
-          if (this.bgKernel.ready) {
+          if (native) out = await nx.offsetFacesOf(nativeItems, v.d, { round: !!v.round, fill: !!v.fill, ring: !!v.ring, join: !!v.join }, false);
+          else if (this.bgKernel.ready) {
             breps ??= faces.map((f) => serializeShape(f as unknown as Shape));
             const res = await this.bgKernel.run({ op: "offsetFaces", faces: breps, distance: v.d, round: !!v.round, fill: !!v.fill, ring: !!v.ring, join: !!v.join });
             out = res.faces.map((m) => solidFrom(m) as unknown as Shape);
@@ -4086,8 +4368,13 @@ export class App implements ToolHost {
         this.setMode("body");
         this.setSelection(made.map((b) => ({ kind: "body", body: b.id, id: 0 })));
       });
-    this.startOp({
-      title: `Offset ${faces.length} faces`,
+    this.startOp((native ? (x: OpSpec) => this.nativeSpec(x) : (x: OpSpec) => x)({
+      // (kernel=native: the quick outline from the doc kernel; Apply as below)
+      computeAsync: !native ? undefined : async (v) => {
+        const quick = await nx.offsetFacesOf(nativeItems, v.d, { round: !!v.round, fill: !!v.fill, ring: !!v.ring, join: !!v.join }, true);
+        return { ghost: new Map(quick.map((f, i) => [-1 - i, f] as [number, Shape])), commit: () => ({ select: [], then: () => make(v as never) }) };
+      },
+      title: `Offset ${n} faces`,
       label: "Offset",
       fields: [
         { key: "d", label: "Distance (mm)", value: this.defaults.offset, step: 1 },
@@ -4111,7 +4398,7 @@ export class App implements ToolHost {
         this.defaults.offsetRing = !!ring;
       },
       drag: axis ? { origin: axis.origin, dir: axis.dir, key: "d" } : undefined,
-    });
+    }));
   }
 
   /** Offset edges: new flat strip(s) centred on the selected straight edges (closed loops, circles too: a ring outside / inside each), in the plane of an adjacent flat face. */
@@ -4124,29 +4411,41 @@ export class App implements ToolHost {
     const body = this.shapeBody(bodyId, "Offset");
     if (!body) return;
     const edgeIds = this.selection.map((s) => s.id);
+    // (kernel=native: the set-up below in one doc-kernel call, first — mainNativeEdit offsetEdgesSetup)
+    const native: boolean = mn.goesNative(body.shape);
+    const nset = native && this.nativeOE?.shape === body.shape && this.nativeOE.key === edgeIds.join() ? this.nativeOE.v : null;
+    if (native && !nset) {
+      const sel = this.selection;
+      void nx.offsetEdgesSetup(body.shape, edgeIds).then((v) => {
+        this.nativeOE = { shape: body.shape, key: edgeIds.join(), v };
+        if (this.selection === sel && this.doc.get(bodyId) === body && !this.op) this.opOffsetEdges();
+      }, (e) => this.fail(e));
+      return;
+    }
     // Most horizontal face first, so a top edge extends the top by default (like an eave).
     const tilt = (id: number) => Math.abs(faceAxis(body.shape, id)?.normal[2] ?? 0);
-    const faceIds = edgeOffsetFaces(body.shape, edgeIds).sort((a, b) => tilt(b) - tilt(a));
+    const faceIds = nset ? nset.faces : edgeOffsetFaces(body.shape, edgeIds).sort((a, b) => tilt(b) - tilt(a));
     if (!faceIds.length) {
       this.toast("Offset: the selected edges must all lie on one flat face", "error");
       return;
     }
     try {
-      offsetEdges(body.shape, edgeIds, faceIds[0], 1); // reject loops / curves / branches before opening the panel
+      if (nset?.check) throw new Error(nset.check);
+      if (!nset) offsetEdges(body.shape, edgeIds, faceIds[0], 1); // reject loops / curves / branches before opening the panel
     } catch (e) {
       this.toast(errorMessage(e), "error");
       return;
     }
     const faceOf = (other: number) => faceIds[other && faceIds.length > 1 ? 1 : 0];
     // Closed loops (a circle, a whole outline): a ring outside (+) or inside (−) each, 3 mm out to start with
-    const loops = edgesMakeLoops(body.shape, edgeIds, faceIds[0]);
+    const loops = nset ? nset.loops : edgesMakeLoops(body.shape, edgeIds, faceIds[0]);
     const fields: OpField[] = loops
       ? [{ key: "d", label: "Distance (mm): + outside, − inside", value: 3, step: 1 }]
       : [{ key: "d", label: "Each side (mm)", value: Math.abs(this.defaults.offset) || 5, step: 1, min: 0 }];
     if (faceIds.length > 1) fields.push({ key: "other", label: "Other face", value: 0, type: "checkbox" });
     const dragFor = (faceId: number) => {
       if (loopHandle && faceId === faceIds[0]) return { origin: loopHandle.origin, dir: loopHandle.dir, key: "d" };
-      const axis = offsetEdgesAxis(body.shape, edgeIds, faceId);
+      const axis = nset ? nset.axes.get(faceId) : offsetEdgesAxis(body.shape, edgeIds, faceId);
       return axis ? { origin: axis.origin, dir: axis.dir, key: "d" } : undefined;
     };
     const outcome = (faces: Shape[]): OpOutcome => ({
@@ -4159,7 +4458,7 @@ export class App implements ToolHost {
     });
     // Closed loops: while dragging, a quick ring (the loops as polygons grown / shrunk flat) — the exact one follows
     // when the drag pauses (an inward offset of a curved loop takes a while)
-    const quick = loops ? loopOutlines(body.shape, edgeIds, faceIds[0]) : null;
+    const quick = loops ? (nset ? nset.quick : loopOutlines(body.shape, edgeIds, faceIds[0])) : null;
     // Closed loops: the handle where the loops' outward direction shows longest on screen (most pixels a mm: the side
     // towards the camera) — at the first edge's middle it could sit at the back, its arrow pointing away: a few pixels
     // there grew the ring a lot at the front
@@ -4197,6 +4496,18 @@ export class App implements ToolHost {
       // drag paused — the solid as BREP text (once), the edges and the face by place in its lists
       computeAsync: async ({ d, other }) => {
         spec.drag = dragFor(faceOf(other));
+        if (native) {
+          const faces = await nx.offsetEdged(body.shape, edgeIds, faceOf(other), d, false);
+          return this.nativeOutcome({
+            ...outcome(faces),
+            commitAsync: async () => {
+              const kept = await Promise.all(faces.map((f) => nx.withText(f)));
+              const made = kept.map((f) => this.doc.makeBody(f, "Face", "face"));
+              this.doc.commit([...this.doc.bodies, ...made], "Offset edges");
+              return { select: made.map((b) => b.id), solidMode: true };
+            },
+          });
+        }
         const { brep } = this.brepFor(body.shape), e = this.placesFor(body.shape.edges, edgeIds), f = this.placesFor(body.shape.faces, [faceOf(other)]);
         const res = await this.bgKernel.run({ op: "offsetEdges", brep, edges: e.places, prints: e.prints, face: f.places[0], facePrint: f.prints[0], distance: d });
         return outcome(res.faces.map((m) => solidFrom(m) as unknown as Shape));
@@ -4206,8 +4517,11 @@ export class App implements ToolHost {
       },
       drag: dragFor(faceIds[0]),
     };
-    this.startOp(spec);
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
+
+  /** kernel=native: Offset edges' set-up for these edges of this shape (asked for before the panel opens). */
+  private nativeOE: { shape: unknown; key: string; v: nx.OffsetEdgesSetup } | null = null;
 
   /** The see-through fill of Offset's quick ring while dragging. */
   private quickRingMat = new THREE.MeshBasicMaterial({ color: 0x6f9bd1, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
@@ -5641,6 +5955,8 @@ export class App implements ToolHost {
       // its pieces turned / moved into place — one cut, and the display reuses their triangles.
       const { like, recs } = this.cutLikeSource(ids, point, normal);
       const halves = new Map<number, { above: Solid | null; below: Solid | null }>();
+      // (kernel=native: each solid cut in the doc kernel, its sides' pieces from there too — mainNativeEdit cutBody)
+      const nparts = new Map<number, { above: Shape[] | null; below: Shape[] | null }>();
       const order = [...ids.filter((id) => !like.has(id)), ...ids.filter((id) => like.has(id))];
       for (const [i, id] of order.entries()) {
         const body = this.doc.get(id)!;
@@ -5648,6 +5964,13 @@ export class App implements ToolHost {
         const same = like.get(id);
         if (!same || !halves.has(same.from)) {
           if (say && i) await say(`Cutting ${i + 1} of ${ids.length}…`);
+          const solid = this.solidOf(id, "Cut");
+          if (mn.goesNative(solid)) {
+            const got = await nx.cutBody(solid, point, normal, !like.has(id) && !recs.some((r) => r.sources.includes(id)));
+            nparts.set(id, got);
+            halves.set(id, { above: (got.above?.[0] ?? null) as Solid | null, below: (got.below?.[0] ?? null) as Solid | null });
+            continue;
+          }
           if (say && this.bgKernel.ready) {
             const r = await this.bgKernel.run({ op: "cut", brep: serializeShape(this.solidOf(id, "Cut")), point, normal });
             halves.set(id, { above: r.above && solidFrom(r.above), below: r.below && solidFrom(r.below) });
@@ -5688,7 +6011,8 @@ export class App implements ToolHost {
           const ps = loose ? solidPieces(s) : [];
           return ps.length > 1 ? ps.map((p) => ({ p, v: solidVolume(p) })).sort((a, b) => b.v - a.v).map(({ p }) => p) : [s];
         };
-        const [low, ...lowRest] = parts(below), [top, ...topRest] = parts(above);
+        const np = nparts.get(id);
+        const [low, ...lowRest] = np ? (np.below as Solid[]) : parts(below), [top, ...topRest] = np ? (np.above as Solid[]) : parts(above);
         kept.set(id, low);
         lowerExtra.set(id, lowRest.map((p) => inGroupOf(this.doc.makeBody(p, "Solid"), body)));
         uppers.set(id, inGroupOf(this.doc.makeBody(top, "Solid"), body));
@@ -7194,7 +7518,15 @@ export class App implements ToolHost {
       if (!unit) {
         if (this.ppDimMoves.size > 20) this.ppDimMoves.clear();
         try {
-          const got = pushPullPointMoves(this.solidOf(id, "Push/Pull"), faces, pts);
+          const solid = this.solidOf(id, "Push/Pull");
+          // (kernel=native: asked for when the panel opened — pushPullDimsAsync)
+          const nat = mn.goesNative(solid) ? nx.cachedPointMoves(solid, faces, pts) : null;
+          if (nat === undefined) {
+            void nx.pointMovesAsync(solid, faces, pts);
+            continue;
+          }
+          if (nat instanceof Error) throw nat;
+          const got = nat ?? pushPullPointMoves(solid, faces, pts);
           unit = new Map(pts.map((p, i) => [p.join(), got[i]]));
         } catch {
           unit = new Map(); // (a curved wall: they wait for Apply)
@@ -7205,6 +7537,15 @@ export class App implements ToolHost {
       moves.set(id, { shift: (p) => (u.get(p.join()) ?? [0, 0, 0]).map((n) => n * d) as V3 });
     }
     this.setDimMove(moves.size ? moves : null);
+  }
+
+  /** kernel=native: what pushPullDims reads, asked for (before the panel opens). */
+  private pushPullDimsAsync(perBody: Map<number, number[]>): Promise<unknown> {
+    return Promise.all([...perBody].map(([id, faces]) => {
+      const pts = this.doc.dimensions.flatMap((x) => (x.body === id ? [x.a, x.b, ...(x.c ? [x.c] : [])] : []));
+      const b = this.doc.get(id);
+      return pts.length && b && isBrep(b) && mn.goesNative(b.shape) ? nx.pointMovesAsync(b.shape, faces, pts) : null;
+    }));
   }
 
   /** Per mm of a push/pull, where linked dimensions' points go (cached as ppMoves). */

@@ -8,7 +8,8 @@
  * replicad answers a hover until it's come), faceSegments (Random waits for it before it uses the face), gearPlace.
  */
 import { faceSegments, findFace, gearPlace, hasBoxRim, type Gear, type GearPlace, type Shape, type Solid, type V3 } from "./kernel";
-import { twinOf, twinView } from "./kernelClient";
+import { call, nativeFunctions, twinOf, twinView, type Want } from "./kernelClient";
+import { BODY, nativeBodies, nshape, nshapes, placeOf, refFor } from "./mainNative";
 import * as kernelApi from "./kernelApi.gen";
 import type { ShapeRef } from "./shapeRef";
 
@@ -112,4 +113,27 @@ export function gearPlaceOf(shape: Shape, g: Gear): GearPlace | null | Promise<G
     console.warn(`[kernel] gearPlace natively: ${String(e)}`);
     return gearPlace(shape, g);
   });
+}
+
+// ---------------------------------------------------------------- results made natively (kernel=native)
+
+/** Whether `fn` makes bodies in the native doc kernel now (kernel=native, running, with the row). */
+export const makesNatively = (...fns: string[]): boolean => nativeBodies() && fns.every((f) => nativeFunctions.has(f));
+
+/** A body shape (or several) from the doc kernel's row `fn` (calls_macros.rs / calls_agent.rs …): native bodies' shapes. */
+export async function nativeMade(fn: string, args: unknown[], want: Want = BODY): Promise<Shape> {
+  return nshape(await call<ShapeRef>(fn, args, want));
+}
+export async function nativeMadeAll(fn: string, args: unknown[], want: Want = BODY): Promise<Shape[]> {
+  return nshapes(await call<ShapeRef[]>(fn, args, want));
+}
+
+/** A body's shape in the doc kernel (its own, or a replicad shape read in) and a face's place in it by its id. */
+export async function shapeArg(shape: Shape): Promise<ShapeRef> {
+  return refFor(shape);
+}
+export function faceArg(shape: Shape, faceId: number): number {
+  const p = placeOf(shape, "face", faceId);
+  if (p < 0) throw new Error("the face isn't there any more");
+  return p;
 }

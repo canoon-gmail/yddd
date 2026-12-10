@@ -10,7 +10,9 @@
 import type { Edge, Face } from "replicad";
 import { faceSegments, isValidShape, listHoles, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, type Shape, type Solid, type V3 } from "./kernel";
 import { measureArea, measureDistanceBetween } from "replicad";
-import { isNative, twinView, whenFull } from "./kernelClient";
+import { call, isNative, twinView, whenFull } from "./kernelClient";
+import { makesNatively, nativeMade, nativeMadeAll } from "./macrosNative";
+import { drop, refFor } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import type { ShapeRef } from "./shapeRef";
 
@@ -268,3 +270,20 @@ export function trianglesOf(shape: Solid): { vertices: ArrayLike<number>; triang
   if (n?.mesh && !n.mesh.standIn && !n.mesh.preview) return { vertices: n.mesh.positions, triangles: n.mesh.indices };
   return tessellate(shape).faces;
 }
+
+// ---------------------------------------------------------------- results made natively (kernel=native)
+
+/**
+ * A doc-kernel row's result (crates/kernel-host calls_agent.rs / calls_tools.rs / calls_macros.rs) as a native body's
+ * shape, its full facts along (the agent reports boxes / volumes / faces of what it made at once).
+ */
+export const natShape = (fn: string, args: unknown[]): Promise<Shape> => nativeMade(fn, args, { mesh: "auto", info: "full" });
+export const natShapes = (fn: string, args: unknown[]): Promise<Shape[]> => nativeMadeAll(fn, args, { mesh: "auto", info: "full" });
+/** A body's shape as a row's argument (its own ShapeRef, or a replicad shape read into the doc kernel). */
+export const refArg = (s: Shape): Promise<ShapeRef> => refFor(s);
+/** A doc-kernel intermediate (a face to extrude…) let go of. */
+export const dropRefs = (refs: (ShapeRef | null | undefined)[]): void => drop(refs);
+/** A ShapeRef row result (not a body yet). */
+export const natRef = (fn: string, args: unknown[]): Promise<ShapeRef> => call<ShapeRef>(fn, args, { mesh: "none", info: null });
+export const natRefs = (fn: string, args: unknown[]): Promise<ShapeRef[]> => call<ShapeRef[]>(fn, args, { mesh: "none", info: null });
+export { makesNatively };

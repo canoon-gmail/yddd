@@ -84,8 +84,8 @@ export const makePolygonFace = (frame: unknown, center: V3, r: number, sides: nu
 export const makeTextFaces = (frame: unknown, anchor: V3, text: string, o: unknown, keepTiny: boolean): Promise<ShapeRef[]> => call("makeTextFaces", [frame, anchor, text, o, keepTiny]);
 /** kernel.ts wrappedTextFaces: the letters stood round a curved face from at */
 export const wrappedTextFaces = (shape: ShapeRef, face: FaceRef | number, at: V3, text: string, o: unknown): Promise<ShapeRef[]> => call("wrappedTextFaces", [shape, face, at, text, o]);
-/** kernel.ts loadTextFont(name, data): a font file (base64) kept under its name for the text functions */
-export const loadTextFont = (name: string, data: string): Promise<boolean> => call("loadTextFont", [name, data]);
+/** kernel.ts loadTextFont(name, data): a font file (base64: one string, or a list of pieces joined — a call's strings over 1 KB travel as blobs a row can't read) kept under its name for the text functions */
+export const loadTextFont = (name: string, data: unknown): Promise<boolean> => call("loadTextFont", [name, data]);
 /** kernel.ts textFontReady: that font (and the built-in ones) loaded here */
 export const textFontReady = (name: string): Promise<boolean> => call("textFontReady", [name]);
 /** kernel.ts cloneShape (a copy sharing the geometry) */
@@ -224,6 +224,40 @@ export const exactSide = (shape: ShapeRef, k: number, side: number): Promise<num
 export const booleanBody = (kind: string, target: ShapeRef, tools: ShapeRef[]): Promise<{ empty?: true; valid?: false; apart?: number[]; parts?: ShapeRef[]; pieces?: number }> => call("booleanBody", [kind, target, tools]);
 /** main.ts Move / Rotate steps in turn ({type: "translate", vector} | {type: "rotate", angleDeg, center, axis}) */
 export const transformShape = (shape: ShapeRef, steps: unknown): Promise<ShapeRef> => call("transformShape", [shape, steps]);
+/** kernel.ts pushPullMany (one face: pushPull); preview: asPreview (a drag preview's glued booleans) */
+export const pushPullMany = (shape: ShapeRef, faces: number[], distance: number, preview: boolean): Promise<ShapeRef> => call("pushPullMany", [shape, faces, distance, preview]);
+/** kernel.ts extrudeFaceScaled (endScale 1: extrudeFace) */
+export const extrudeFaceScaled = (shape: ShapeRef, face: FaceRef | number, distance: number, endScale: number): Promise<ShapeRef> => call("extrudeFaceScaled", [shape, face, distance, endScale]);
+/** kernel.ts pushPullMoves: the faces a push/pull moves (places) and their ways — the instant drag preview; throws for a curved wall */
+export const pushPullMoves = (shape: ShapeRef, faces: number[]): Promise<{ moves: [number, V3][]; prism: boolean }> => call("pushPullMoves", [shape, faces]);
+/** kernel.ts pushPullPointMoves: per point, the way of a moved face it lies on (linked dimensions' preview) */
+export const pushPullPointMoves = (shape: ShapeRef, faces: number[], pts: unknown): Promise<V3[]> => call("pushPullPointMoves", [shape, faces, pts]);
+/** kernel.ts throughDepth: how far a flat face can be pushed in to the flat face straight behind it */
+export const throughDepth = (shape: ShapeRef, face: FaceRef | number): Promise<number | null> => call("throughDepth", [shape, face]);
+/** kernel.ts roundSome (edges: places, null: all; tries: what 2.5 s buys at the first try's time): skipped edges by place */
+export const roundSome = (kind: string, shape: ShapeRef, edges: unknown, size: number): Promise<{ shape: ShapeRef; skipped: number[]; asked: number; largest: number | null }> => call("roundSome", [kind, shape, edges, size]);
+/** kernel.ts shellSolid (faces left open) and the way that made it (shellSteps) */
+export const shellSolidWay = (shape: ShapeRef, faces: number[], thickness: number): Promise<{ shape: ShapeRef; steps: string[] }> => call("shellSolidWay", [shape, faces, thickness]);
+/** kernel.ts offsetRing: the band between a flat face's outline and its offset */
+export const offsetRing = (shape: ShapeRef, face: FaceRef | number, distance: number, round: boolean): Promise<ShapeRef[]> => call("offsetRing", [shape, face, distance, round]);
+/** kernel.ts offsetFaces of shapes[i]'s face faces[i] (Offset of several flat faces) */
+export const offsetFacesOf = (shapes: ShapeRef[], faces: number[], distance: number, round: boolean, fill: boolean, ring: boolean, join: boolean): Promise<ShapeRef[]> => call("offsetFacesOf", [shapes, faces, distance, round, fill, ring, join]);
+/** kernel.ts offsetFacesQuick of shapes[i]'s face faces[i] (its quick preview) */
+export const offsetFacesQuickOf = (shapes: ShapeRef[], faces: number[], distance: number, round: boolean, fill: boolean, ring: boolean, join: boolean): Promise<ShapeRef[]> => call("offsetFacesQuickOf", [shapes, faces, distance, round, fill, ring, join]);
+/** kernel.ts offsetDragAxis: Offset's handle */
+export const offsetDragAxis = (shape: ShapeRef, face: FaceRef | number): Promise<{ origin: V3; dir: V3 } | null> => call("offsetDragAxis", [shape, face]);
+/** kernel.ts filletDragAxis (edges: places, null: all): Fillet / Chamfer's handle */
+export const filletDragAxis = (shape: ShapeRef, edges: unknown): Promise<{ origin: V3; dir: V3 } | null> => call("filletDragAxis", [shape, edges]);
+/** kernel.ts edgesAlong: "vertical" (true) / "horizontal" edges, by place */
+export const edgesAlong = (shape: ShapeRef, vertical: boolean): Promise<number[]> => call("edgesAlong", [shape, vertical]);
+/** kernel.ts tubeOtherEnd: Tube's far end face (place) */
+export const tubeOtherEnd = (shape: ShapeRef, face: FaceRef | number): Promise<number | null> => call("tubeOtherEnd", [shape, face]);
+/** main.ts opOffsetEdges' set-up: edgeOffsetFaces (most horizontal first), the 1 mm check, edgesMakeLoops, loopOutlines, offsetEdgesAxis per face */
+export const offsetEdgesSetup = (shape: ShapeRef, edges: number[]): Promise<{ faces: number[]; check?: string | null; loops?: boolean; quick?: { o: V3; x: V3; y: V3; loops: [number, number][][] } | null; axes?: ({ origin: V3; dir: V3 } | null)[] }> => call("offsetEdgesSetup", [shape, edges]);
+/** kernel.ts offsetEdges: flat strips centred on straight edges (rings round closed loops) in a face's plane */
+export const offsetEdges = (shape: ShapeRef, edges: number[], face: FaceRef | number, distance: number): Promise<ShapeRef[]> => call("offsetEdges", [shape, edges, face, distance]);
+/** main.ts Cut (solids): splitByPlane, each side's pieces largest first (loose) or whole; null: nothing that side */
+export const cutBody = (shape: ShapeRef, point: V3, normal: V3, loose: boolean): Promise<{ above: ShapeRef[] | null; below: ShapeRef[] | null }> => call("cutBody", [shape, point, normal, loose]);
 
 /** The functions the native doc kernel has. */
-export const KERNEL_FUNCTIONS = ["nearestOnEdge", "nearestOnFace", "nearestOnShape", "normalNear", "normalAtUV", "pointAt", "circleOf", "faceInfo", "edgeInfo", "axisCrossEdge", "pointCenter", "faceAxis", "planarFaceFrame", "edgeChain", "facesBorderEdges", "listHoles", "distanceBetween", "selectByName", "measureArea", "measureDistanceBetween", "isValid", "massProps", "bounds", "translateShape", "rotateShape", "booleanOp", "selectFaces", "selectEdges", "matchStraightEdge", "matchCircleEdge", "makeBox", "makeCylinder", "makeSphereAt", "makeCone", "makePolygonPrism", "makeRectFace", "makeCircleFace", "makePolygonFace", "makeTextFaces", "wrappedTextFaces", "loadTextFont", "textFontReady", "cloneShape", "edgePoints", "sketchFaces", "sketchPath", "joinFlatFaces", "flatFaceBoolean", "sketchOfShape", "sketchOnPlane", "sketchRegion", "sketchRegionLoops", "sketchRegionMesh", "boxFromFace", "hasBoxRim", "boxLid", "boxDividers", "batteryCase", "gridfinityBin", "gridfinityBaseplate", "nutBoltParts", "nutBoltPreview", "nutBoltCoil", "gearFace", "gearPlace", "gearMate", "faceSegments", "edgeBetween", "splitFaceByLine", "moveEdges", "pullToPoint", "planeOf", "faceFromSegments", "outlineWire", "pointsWire", "smoothCurve", "touches", "faceList", "solidVolume", "solidPieces", "extrudeFace", "pushPull", "filletEdges", "chamferEdges", "shellSolid", "offsetSolid", "offsetFace", "faceWithHoles", "revolveFace", "sweepFace", "loftOutlines", "loftFace", "scrapeSurface", "scrapeSplit", "extendStraight", "thickenFaces", "embossProject", "curveFacesOnto", "splitByPlane", "mirrorShape", "scaleShape", "helixFromRows", "boltSolid", "nutSolid", "nutTrap", "threadCutter", "solidTips", "exactSide", "booleanBody", "transformShape"] as const;
+export const KERNEL_FUNCTIONS = ["nearestOnEdge", "nearestOnFace", "nearestOnShape", "normalNear", "normalAtUV", "pointAt", "circleOf", "faceInfo", "edgeInfo", "axisCrossEdge", "pointCenter", "faceAxis", "planarFaceFrame", "edgeChain", "facesBorderEdges", "listHoles", "distanceBetween", "selectByName", "measureArea", "measureDistanceBetween", "isValid", "massProps", "bounds", "translateShape", "rotateShape", "booleanOp", "selectFaces", "selectEdges", "matchStraightEdge", "matchCircleEdge", "makeBox", "makeCylinder", "makeSphereAt", "makeCone", "makePolygonPrism", "makeRectFace", "makeCircleFace", "makePolygonFace", "makeTextFaces", "wrappedTextFaces", "loadTextFont", "textFontReady", "cloneShape", "edgePoints", "sketchFaces", "sketchPath", "joinFlatFaces", "flatFaceBoolean", "sketchOfShape", "sketchOnPlane", "sketchRegion", "sketchRegionLoops", "sketchRegionMesh", "boxFromFace", "hasBoxRim", "boxLid", "boxDividers", "batteryCase", "gridfinityBin", "gridfinityBaseplate", "nutBoltParts", "nutBoltPreview", "nutBoltCoil", "gearFace", "gearPlace", "gearMate", "faceSegments", "edgeBetween", "splitFaceByLine", "moveEdges", "pullToPoint", "planeOf", "faceFromSegments", "outlineWire", "pointsWire", "smoothCurve", "touches", "faceList", "solidVolume", "solidPieces", "extrudeFace", "pushPull", "filletEdges", "chamferEdges", "shellSolid", "offsetSolid", "offsetFace", "faceWithHoles", "revolveFace", "sweepFace", "loftOutlines", "loftFace", "scrapeSurface", "scrapeSplit", "extendStraight", "thickenFaces", "embossProject", "curveFacesOnto", "splitByPlane", "mirrorShape", "scaleShape", "helixFromRows", "boltSolid", "nutSolid", "nutTrap", "threadCutter", "solidTips", "exactSide", "booleanBody", "transformShape", "pushPullMany", "extrudeFaceScaled", "pushPullMoves", "pushPullPointMoves", "throughDepth", "roundSome", "shellSolidWay", "offsetRing", "offsetFacesOf", "offsetFacesQuickOf", "offsetDragAxis", "filletDragAxis", "edgesAlong", "tubeOtherEnd", "offsetEdgesSetup", "offsetEdges", "cutBody"] as const;

@@ -82,12 +82,18 @@ interface NewShape {
   type: string;
   info?: ShapeInfo;
   mesh?: Uint8Array;
+  /** its BREP text, as `write` gives it (asked with `brep`) */
+  text?: string;
 }
+
+/** BREP texts that came with new shapes (Want.brep): `write` answers from here, no round trip. */
+const texts = new WeakMap<ShapeRef, string>();
 
 /** The ShapeRef of a NewShape (asked with info: null, an empty fast info — `await info(ref)` for its facts). */
 function refOf(n: NewShape): ShapeRef {
   const info = n.info ?? ({ level: "fast", kind: n.kind, type: n.type, counts: { faces: 0, edges: 0, vertices: 0 }, heavy: false, faces: [], edges: [], seamEdges: [], nearSmoothEdges: [] } as ShapeInfo);
   const ref = new ShapeRef(n.$shape, info, n.mesh ? readMesh(n.mesh) : null);
+  if (typeof n.text === "string") texts.set(ref, n.text);
   live.add(ref.id);
   return ref;
 }
@@ -142,17 +148,25 @@ export interface Want {
   mesh?: "auto" | "display" | "preview" | "standIn" | "none";
   /** ShapeInfo level: "fast" (default), "full", or null (none) — shapeRef.ts ShapeInfo */
   info?: "fast" | "full" | null;
+  /**
+   * New shapes' BREP text in the same reply (then `write(ref)` needs no round trip — mainNative.ts nshape fetches it
+   * for each body). Default for `call`: on when `info` is given (the wants of results that become bodies:
+   * mainNative.ts BODY / bodyWant), else off. `read` never sends it back (the page has the text).
+   */
+  brep?: boolean;
 }
 
 /** BREP text (a .yddd body, the clipboard) → a ShapeRef (kernel.ts deserialize). */
 export async function read(text: string, want: Want = {}): Promise<ShapeRef> {
-  const r = await request<{ shape: NewShape }>({ op: "read", text, ...want });
+  const r = await request<{ shape: NewShape }>({ op: "read", text, ...want, brep: false });
   return refOf(r.shape);
 }
 
 /** BREP text of a shape (kernel.ts serializeShape: save, copy). */
 export async function write(ref: ShapeRef): Promise<string> {
-  return (await request<{ text: string }>({ op: "write", id: arg(ref) })).text;
+  const id = arg(ref), t = texts.get(ref.root);
+  if (t !== undefined) return t;
+  return (await request<{ text: string }>({ op: "write", id })).text;
 }
 
 const fetching = new WeakMap<ShapeRef, Promise<ShapeInfo>>();
@@ -187,7 +201,7 @@ export async function mesh(ref: ShapeRef, quality: "display" | "preview" | "stan
  * `args` go as ids / places; new shapes in the result come back as ShapeRefs (their info / mesh as `want` asks).
  */
 export async function call<T>(f: string, args: unknown[], want: Want = {}): Promise<T> {
-  const r = await request<{ value: unknown }>({ op: "call", f, args: args.map(arg), ...want });
+  const r = await request<{ value: unknown }>({ op: "call", f, args: args.map(arg), ...want, brep: want.brep ?? want.info !== undefined });
   return adopt(r.value) as T;
 }
 

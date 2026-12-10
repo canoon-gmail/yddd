@@ -31,9 +31,14 @@ import {
   type V3,
   type Solid,
   type Shape,
+  type Geom,
 } from "./kernel";
-import { randomCopies } from "./randomCopies";
-import { boxRim, boxRimsSoon, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace } from "./macrosNative";
+import { randomCopies, randomCopiesAsync, type RandomCopy, type RandomCopyAsync } from "./randomCopies";
+import { boxRim, boxRimsSoon, faceArg, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace, makesNatively, nativeMade, nativeMadeAll, shapeArg } from "./macrosNative";
+import { call, release } from "./kernelClient";
+import { BODY, nshape } from "./mainNative";
+import * as kn from "./kernelApi.gen";
+import type { ShapeRef } from "./shapeRef";
 import { isBrep, withShape, type Body } from "./document";
 import { type SelItem, type ShownDimension } from "./viewport";
 import { JobCancelled, KernelWorker, solidFrom } from "./kernelWorker";
@@ -112,6 +117,8 @@ export function openBoxFromFace(app: App, target: { bodyId: number; faceId: numb
     // (in the background kernel: a scanned outline's box can take seconds)
     computeAsync: async ({ wall, bottom, height, round, radius }) => {
       if (!body) throw new OpWaiting(todo[0].toUpperCase() + todo.slice(1));
+      // (kernel=native: in the doc kernel — a native body)
+      if (makesNatively("boxFromFace")) return outcome((await nativeMade("boxFromFace", [await shapeArg(body.shape), faceArg(body.shape, faceId), { wall, bottom, height, radius: round ? radius : 0 }])) as Solid);
       return outcome(solidFrom(await app.bgKernel.run({ op: "boxFromFace", ...app.brepFor(body.shape, faceId), o: { wall, bottom, height, radius: round ? radius : 0 } })));
     },
     remember: ({ wall, bottom, height, round, radius }) => (app.boxDefaults = { wall, bottom, height, round, radius }),
@@ -185,6 +192,7 @@ export function openBoxLid(app: App, over: boolean, boxId: number | null): void 
     // (in the background kernel)
     computeAsync: async ({ thickness, depth, wall, clearance }) => {
       if (!box) throw new OpWaiting(todo[0].toUpperCase() + todo.slice(1));
+      if (makesNatively("boxLid")) return outcome((await nativeMade("boxLid", [await shapeArg(box.shape), { over, thickness, lipDepth: depth, lipWall: wall, clearance }])) as Solid);
       return outcome(solidFrom(await app.bgKernel.run({ op: "boxLid", brep: app.brepFor(box.shape).brep, o: { over, thickness, lipDepth: depth, lipWall: wall, clearance } })));
     },
     remember: ({ thickness, depth, wall, clearance }) => (app.lidDefaults[over ? "over" : "in"] = { thickness, depth, wall, clearance }),
@@ -248,6 +256,7 @@ export function openDividers(app: App, boxId: number | null): void {
     // (in the background kernel: many walls fused into the box can take seconds)
     computeAsync: async ({ columns, rows, wall, topGap }) => {
       if (!box) throw new OpWaiting(todo[0].toUpperCase() + todo.slice(1));
+      if (makesNatively("boxDividers")) return outcome((await nativeMade("boxDividers", [await shapeArg(box.shape), { columns, rows, wall, topGap }])) as Solid);
       return outcome(solidFrom(await app.bgKernel.run({ op: "boxDividers", brep: app.brepFor(box.shape).brep, o: { columns, rows, wall, topGap } })));
     },
     remember: ({ columns, rows, wall, topGap }) => (app.dividerDefaults = { columns, rows, wall, topGap }),
@@ -301,20 +310,36 @@ export function openBatteryCase(app: App): void {
     label: "Battery case",
     fields,
     compute: (v) => {
-      const p = params(v), t = types[v.battery];
+      const p = params(v);
       let solid = batteryCase(p);
       if (right > -Infinity) solid = translateShape(solid, [right + 10 - solid.boundingBox.bounds[0][0], 0, 0]);
-      return {
-        ghost: new Map([[-1, solid]]),
-        commit: () => {
-          const b = app.doc.makeBody(solid, `Battery case ${t ? t.name : `${fmt(p.diameter)} mm`}`);
-          app.doc.commit([...app.doc.bodies, b], "Battery case");
-          return { select: [b.id], solidMode: true };
-        },
-      };
+      return outcome(v, solid);
     },
+    // (kernel=native: in the doc kernel — a native body; beside the others: made, then moved by its box)
+    computeAsync: makesNatively("batteryCase", "translateShape") ? async (v) => {
+      const p = params(v);
+      if (right === -Infinity) return outcome(v, (await nativeMade("batteryCase", [p, [0, 0, 0]])) as Solid);
+      const at0 = await call<ShapeRef>("batteryCase", [p, [0, 0, 0]], { mesh: "none", info: null });
+      try {
+        const [lo] = await kn.bounds(at0);
+        return outcome(v, (await nativeMade("translateShape", [at0, [right + 10 - lo[0], 0, 0]])) as Solid);
+      } finally {
+        release([at0]);
+      }
+    } : undefined,
     remember: (v) => (app.batteryDefaults = { ...d, ...v }),
   });
+  function outcome(v: Record<string, number>, solid: Solid): OpOutcome {
+    const p = params(v), t = types[v.battery];
+    return {
+      ghost: new Map([[-1, solid]]),
+      commit: () => {
+        const b = app.doc.makeBody(solid, `Battery case ${t ? t.name : `${fmt(p.diameter)} mm`}`);
+        app.doc.commit([...app.doc.bodies, b], "Battery case");
+        return { select: [b.id], solidMode: true };
+      },
+    };
+  }
 }
 
 /**
@@ -358,7 +383,9 @@ export function openNutBolt(app: App): void {
       try {
         if (!app.bgKernel.ready && !textFontReady()) await loadTextFont(); // (the thread cutter's size label)
         const at = places(o);
-        if (app.bgKernel.ready && extra?.ready) {
+        // (kernel=native: in the doc kernel — native bodies)
+        if (makesNatively("nutBoltParts")) solids = (await nativeMadeAll("nutBoltParts", [o, at.slice(0, 4), null])) as Solid[];
+        else if (app.bgKernel.ready && extra?.ready) {
           const [bolt, rest] = await Promise.all([app.bgKernel.run({ op: "nutbolt", o, at, parts: [0] }), extra.run({ op: "nutbolt", o, at, parts: [1, 2, 3] })]);
           solids = [...bolt.solids, ...rest.solids].map(solidFrom);
         } else solids = app.bgKernel.ready ? (await app.bgKernel.run({ op: "nutbolt", o, at })).solids.map(solidFrom) : nutBoltParts(o, at);
@@ -438,6 +465,39 @@ export function openRandom(app: App): void {
   const names = sources.map((source) => source.name.replace(/\s+\d+$/, ""));
   const d = app.randomDefaults;
   const ALIGN = ["On the face", "Half in", "Sunk in"]; // (its bottom / middle / top on the face)
+  const native = makesNatively("edgePoints", "bounds", "scaleShape", "transformShape");
+  const asked = ({ count, smallest, biggest, align, spin, overlap, seed }: Record<string, number>) => {
+    const face = target && faceOf(target.body, target.face);
+    if (!face) throw new OpWaiting("Click the flat face to scatter the copies on");
+    if (!(count >= 1) || count !== Math.round(count)) throw new Error("Count must be a whole number, 1 or more");
+    if (count > 500) throw new Error("At most 500 copies");
+    if (!(smallest > 0) || !(biggest > 0)) throw new Error("Sizes must be more than 0 %");
+    if (biggest < smallest) throw new Error("Biggest must be at least Smallest");
+    return { face, o: { count, smallest: smallest / 100, biggest: biggest / 100, align, spin: !!spin, overlap: !!overlap, seed } };
+  };
+  const outcome = (copies: (RandomCopy & Partial<RandomCopyAsync>)[], { count, overlap }: Record<string, number>): OpOutcome => {
+    if (!copies.length) throw new Error("None fit on that face — smaller sizes, or a bigger face");
+    const commitWith = (shapes: Geom[]) => {
+      const group = app.newGroupName("Random");
+      const made = copies.map((c, i) => ({ ...app.doc.makeBody(shapes[i], names[c.pick], sources[c.pick].kind), group }) as Body);
+      app.doc.commit([...app.doc.bodies, ...made], `Random ×${made.length}`);
+      return { made, group };
+    };
+    return {
+      ghost: new Map(),
+      placed: copies.map((c) => ({ id: sources[c.pick].id, matrix: c.matrix })),
+      warn: copies.length < count ? { text: `${copies.length} of ${count} fit — fewer, smaller, or Allow overlap`, action: overlap ? undefined : { label: "Allow overlap", set: { overlap: 1 } } } : undefined,
+      commit: () => {
+        const { made, group } = commitWith(copies.map((c) => c.build()));
+        return { select: made.map((b) => b.id), solidMode: true, then: () => app.toast(`${made.length} copies of ${sources.map((b) => b.name).join(", ")} as "${group}" in the Bodies panel`) };
+      },
+      // (built in the doc kernel: native bodies)
+      commitAsync: copies.every((c) => c.buildAsync) ? async () => {
+        const { made } = commitWith(await Promise.all(copies.map((c) => c.buildAsync!())));
+        return { select: made.map((b) => b.id), solidMode: true };
+      } : undefined,
+    };
+  };
   const open = () => app.startOp({
     title: "Random",
     label: "Random",
@@ -468,27 +528,16 @@ export function openRandom(app: App): void {
       app.viewport.setHighlight(app.selection, t ? { kind: "face", body: t.body, id: t.face } : null);
       app.viewport.canvas.style.cursor = t ? "pointer" : "crosshair";
     },
-    compute: ({ count, smallest, biggest, align, spin, overlap, seed }) => {
-      const face = target && faceOf(target.body, target.face);
-      if (!face) throw new OpWaiting("Click the flat face to scatter the copies on");
-      if (!(count >= 1) || count !== Math.round(count)) throw new Error("Count must be a whole number, 1 or more");
-      if (count > 500) throw new Error("At most 500 copies");
-      if (!(smallest > 0) || !(biggest > 0)) throw new Error("Sizes must be more than 0 %");
-      if (biggest < smallest) throw new Error("Biggest must be at least Smallest");
-      const copies = randomCopies(sources, face, { count, smallest: smallest / 100, biggest: biggest / 100, align, spin: !!spin, overlap: !!overlap, seed });
-      if (!copies.length) throw new Error("None fit on that face — smaller sizes, or a bigger face");
-      return {
-        ghost: new Map(),
-        placed: copies.map((c) => ({ id: sources[c.pick].id, matrix: c.matrix })),
-        warn: copies.length < count ? { text: `${copies.length} of ${count} fit — fewer, smaller, or Allow overlap`, action: overlap ? undefined : { label: "Allow overlap", set: { overlap: 1 } } } : undefined,
-        commit: () => {
-          const group = app.newGroupName("Random");
-          const made = copies.map((c) => ({ ...app.doc.makeBody(c.build(), names[c.pick], sources[c.pick].kind), group }) as Body);
-          app.doc.commit([...app.doc.bodies, ...made], `Random ×${made.length}`);
-          return { select: made.map((b) => b.id), solidMode: true, then: () => app.toast(`${made.length} copies of ${sources.map((b) => b.name).join(", ")} as "${group}" in the Bodies panel`) };
-        },
-      };
+    compute: (v) => {
+      const { face, o } = asked(v);
+      return outcome(randomCopies(sources, face, o), v);
     },
+    // (kernel=native: the sources' boxes / footprints read in the doc kernel and the copies built there — native
+    // bodies; randomCopies.ts randomCopiesAsync)
+    computeAsync: native ? async (v) => {
+      const { face, o } = asked(v);
+      return outcome(await randomCopiesAsync(sources, face, o), v);
+    } : undefined,
     remember: (v) => (app.randomDefaults = { ...d, ...v }),
   });
   // (a face selected with it, natively: its outline first)
@@ -553,6 +602,7 @@ export function openGridfinityBin(app: App): void {
     // (in the background kernel: a big bin takes a second or more)
     computeAsync: async (v) => {
       const p = params(v), at = place(p);
+      if (makesNatively("gridfinityBin")) return outcome(p, at, (await nativeMade("gridfinityBin", [p, at])) as Solid);
       return outcome(p, at, solidFrom(await app.bgKernel.run({ op: "gridfinity", bin: p, at })));
     },
     remember: (v) => (app.gridfinityDefaults = { ...d, ...v }),
@@ -610,6 +660,7 @@ export function openGridfinityBaseplate(app: App): void {
     // (in the background kernel: a drawer-sized plate takes a second or more)
     computeAsync: async (v) => {
       const p = params(v), at = place(p);
+      if (makesNatively("gridfinityBaseplate")) return outcome(p, at, (await nativeMade("gridfinityBaseplate", [p, at])) as Solid);
       return outcome(p, at, solidFrom(await app.bgKernel.run({ op: "gridfinity", baseplate: p, at })));
     },
     remember: (v) => (app.baseplateDefaults = { ...d, ...v }),
@@ -643,27 +694,33 @@ export function openGear(app: App): void {
     label: "Gear",
     note: `<span class="op-help">A flat outline: Push/Pull (P) it into a gear. Two gears mesh with the same module and pressure angle, their centres the two pitch radii apart</span>`,
     fields,
-    compute: (v) => {
-      const p = params(v), z = gearSizes(p);
-      const at: V3 = [right > -Infinity ? right + 10 + z.ra : 0, 0, 0];
-      const face = gearFace(p, at);
-      const gap = 6;
-      const dims: ShownDimension[] = [
-        { a: [at[0] - z.ra, at[1] - z.ra, 0], b: [at[0] + z.ra, at[1] - z.ra, 0], o: [0, -gap, 0], text: `outside Ø ${fmt(2 * z.ra)} mm` },
-        { a: [at[0] - z.rp, at[1] + z.ra, 0], b: [at[0] + z.rp, at[1] + z.ra, 0], o: [0, gap, 0], text: `pitch Ø ${fmt(2 * z.rp)} mm · module ${fmt(p.module)}` },
-      ];
-      return {
-        ghost: new Map([[-1, face]]),
-        dims,
-        commit: () => {
-          const b = { ...app.doc.makeBody(face, `Gear ${p.teeth} teeth`, "face"), gear: { teeth: p.teeth, module: p.module, angle: p.pressureAngle, clearance: p.clearance } };
-          app.doc.commit([...app.doc.bodies, b], "Gear");
-          return { select: [b.id], solidMode: true };
-        },
-      };
-    },
+    compute: (v) => shown(v, null),
+    // (kernel=native: in the doc kernel — a native body)
+    computeAsync: makesNatively("gearFace") ? async (v) => shown(v, await nativeMade("gearFace", [params(v), atOf(params(v)), null])) : undefined,
     remember: (v) => (app.gearDefaults = { ...d, ...v }),
   });
+  function atOf(p: Gear): V3 {
+    return [right > -Infinity ? right + 10 + gearSizes(p).ra : 0, 0, 0];
+  }
+  function shown(v: Record<string, number>, made: Shape | null): OpOutcome {
+    const p = params(v), z = gearSizes(p);
+    const at = atOf(p);
+    const face = made ?? gearFace(p, at);
+    const gap = 6;
+    const dims: ShownDimension[] = [
+      { a: [at[0] - z.ra, at[1] - z.ra, 0], b: [at[0] + z.ra, at[1] - z.ra, 0], o: [0, -gap, 0], text: `outside Ø ${fmt(2 * z.ra)} mm` },
+      { a: [at[0] - z.rp, at[1] + z.ra, 0], b: [at[0] + z.rp, at[1] + z.ra, 0], o: [0, gap, 0], text: `pitch Ø ${fmt(2 * z.rp)} mm · module ${fmt(p.module)}` },
+    ];
+    return {
+      ghost: new Map([[-1, face]]),
+      dims,
+      commit: () => {
+        const b = { ...app.doc.makeBody(face, `Gear ${p.teeth} teeth`, "face"), gear: { teeth: p.teeth, module: p.module, angle: p.pressureAngle, clearance: p.clearance } };
+        app.doc.commit([...app.doc.bodies, b], "Gear");
+        return { select: [b.id], solidMode: true };
+      },
+    };
+  }
 }
 
 /**
@@ -694,23 +751,29 @@ function openGearMateAt(app: App, from: Body, g: Gear, place: GearPlace | null):
     label: "Gear",
     note: `<span class="op-help">Module ${fmt(r.module * place.scale)}, ${fmt(r.angle)}°, clearance ${fmt(r.clearance * place.scale)} — as the selected gear. A new gear of its own: Macro → Gear with nothing selected</span>`,
     fields,
-    compute: (v) => {
-      const n = teethOf(v), m = gearMate(g, place, n, v.around);
-      const z = gearSizes(m.gear), gap = 6, c = place.center;
-      const dims: ShownDimension[] = [
-        { a: c, b: m.center, o: place.normal.map((k) => k * gap) as V3, text: `centres ${fmt(m.distance)} mm · ratio ${fmt(n / r.teeth)} : 1` },
-        { a: [m.center[0] - z.ra, m.center[1] - z.ra, m.center[2]], b: [m.center[0] + z.ra, m.center[1] - z.ra, m.center[2]], o: [0, -gap, 0], text: `${n} teeth · outside Ø ${fmt(2 * z.ra)} mm` },
-      ];
-      return {
-        ghost: new Map([[-1, m.face]]),
-        dims,
-        commit: () => {
-          const b = { ...app.doc.makeBody(m.face, `Gear ${n} teeth`, "face"), gear: { teeth: n, module: m.gear.module, angle: m.gear.pressureAngle, clearance: m.gear.clearance } };
-          app.doc.commit([...app.doc.bodies, b], "Gear");
-          return { select: [b.id], solidMode: true };
-        },
-      };
-    },
+    compute: (v) => shown(v, gearMate(g, place, teethOf(v), v.around)),
+    // (kernel=native: in the doc kernel — a native body)
+    computeAsync: makesNatively("gearMate") ? async (v) => {
+      const m = await call<{ face: ShapeRef; gear: Gear; center: V3; distance: number }>("gearMate", [g, place, teethOf(v), v.around], BODY);
+      return shown(v, { ...m, face: await nshape(m.face) });
+    } : undefined,
     remember: (v) => (app.gearMateDefaults = { ...d, ...v }),
   });
+  function shown(v: Record<string, number>, m: { face: Shape; gear: Gear; center: V3; distance: number }): OpOutcome {
+    const n = teethOf(v);
+    const z = gearSizes(m.gear), gap = 6, c = place!.center;
+    const dims: ShownDimension[] = [
+      { a: c, b: m.center, o: place!.normal.map((k) => k * gap) as V3, text: `centres ${fmt(m.distance)} mm · ratio ${fmt(n / r.teeth)} : 1` },
+      { a: [m.center[0] - z.ra, m.center[1] - z.ra, m.center[2]], b: [m.center[0] + z.ra, m.center[1] - z.ra, m.center[2]], o: [0, -gap, 0], text: `${n} teeth · outside Ø ${fmt(2 * z.ra)} mm` },
+    ];
+    return {
+      ghost: new Map([[-1, m.face]]),
+      dims,
+      commit: () => {
+        const b = { ...app.doc.makeBody(m.face, `Gear ${n} teeth`, "face"), gear: { teeth: n, module: m.gear.module, angle: m.gear.pressureAngle, clearance: m.gear.clearance } };
+        app.doc.commit([...app.doc.bodies, b], "Gear");
+        return { select: [b.id], solidMode: true };
+      },
+    };
+  }
 }

@@ -88,8 +88,10 @@ function releaseSoon(ref: ShapeRef): void {
 /** replicad classes by TopAbs type (kernelClient NewShape.type), as replicad's cast. */
 const CLASS: Record<string, { prototype: object }> = { solid: Solid, compound: Compound, compsolid: CompSolid, shell: Shell, face: Face, wire: Wire, edge: Edge, vertex: Vertex };
 
-/** Shapes with at most this many faces get their full facts as soon as they're made (~/test10's 428: ~2 s). */
-export const FULL_SOON_FACES = 200;
+/** Shapes with at most this many faces get their full facts as soon as they're made (~/test10's 428: ~0.4 s, parallel). */
+export const FULL_SOON_FACES = 500;
+/** Results with at most this many faces get them in the reply that makes them (bodyWant); bigger ones just after. */
+export const FULL_INLINE_FACES = 200;
 
 /** Stats: replicad views made (count, ms), stand-ins made. */
 export const stats = { views: 0, viewMs: 0, made: 0, textMs: 0, texts: 0 };
@@ -137,9 +139,10 @@ function idsFor(ref: ShapeRef): { base: number; view: ShapeRef } {
 
 /**
  * The body shape for the doc kernel's shape `ref` (one per ref): `text` its BREP text if known (else it must be fetched
- * first: use `nshape`), `real` a replicad shape already read from that text (an open reads the file's both ways).
+ * first: use `nshape`), `real` a replicad shape already read from that text (an open reads the file's both ways);
+ * `fullSoon` false: its full facts not asked for now (a drag preview's: the doc kernel kept free for the next one).
  */
-export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null = null): Shape {
+export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null = null, fullSoon = true): Shape {
   ref = ref.root;
   const had = byId.get(ref.id)?.deref();
   if (had) {
@@ -169,12 +172,12 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
   states.set(proxy, st);
   byId.set(ref.id, new WeakRef(proxy));
   gone.register(proxy, { ref, id: ref.id });
-  setNative(proxy, view, ref.info.counts.faces <= FULL_SOON_FACES);
+  setNative(proxy, view, fullSoon && ref.info.counts.faces <= FULL_SOON_FACES);
   stats.made++;
   giveMesh(proxy, ref);
   // (its full facts — centres, areas, box — asked for now if it's not big: the viewport's gizmo, snapping and the
   // agent read them; until they come those read the replicad shape. Big ones' take seconds in the doc kernel)
-  if (!ref.full && ref.info.counts.faces <= FULL_SOON_FACES) void info(ref).catch(() => {});
+  if (fullSoon && !ref.full && ref.info.counts.faces <= FULL_SOON_FACES) void info(ref).catch(() => {});
   return proxy as Shape;
 }
 
@@ -313,11 +316,14 @@ export function drop(refs: (ShapeRef | null | undefined)[]): void {
   if (keep.length) release(keep);
 }
 
-/** Want for results that become bodies: their info + display mesh. */
-export const BODY: Want = { mesh: "auto", info: "fast" };
+/** Want for results that become bodies: their info + display mesh, and their BREP text in the reply (nshape needs it). */
+export const BODY: Want = { mesh: "auto", info: "fast", brep: true };
 
-/** Want for a result about `faces` big (its source's): small ones' full facts at once (no second request). */
-export const bodyWant = (faces: number, mesh: Want["mesh"] = "auto"): Want => ({ mesh, info: faces <= FULL_SOON_FACES ? "full" : "fast" });
+/**
+ * Want for a result about `faces` big (its source's): small ones' full facts at once (no second request); its BREP text
+ * in the reply — not for a preview (`brep` false: only drawn; mainNativeEdit withText fetches it if it's kept).
+ */
+export const bodyWant = (faces: number, mesh: Want["mesh"] = "auto", brep = true): Want => ({ mesh, info: faces <= FULL_INLINE_FACES ? "full" : "fast", brep });
 
 // ---------------------------------------------------------------- meshes moved in place
 

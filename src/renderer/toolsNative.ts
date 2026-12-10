@@ -7,9 +7,11 @@
  * edge's vertices too, which can stand ~1e-7 off its curve), latest wins; `pending` resolves when it has come (ask
  * again). Meanwhile a straight edge's point is worked out here from its exact ends (`guess`), else the display mesh's.
  */
-import { twinView } from "./kernelClient";
-import { axisCrossEdge, nearestOnEdge } from "./kernelApi.gen";
-import type { EdgeRef, Frame, V3 } from "./shapeRef";
+import { call, nativeFunctions, twinView } from "./kernelClient";
+import { axisCrossEdge, loadTextFont, nearestOnEdge } from "./kernelApi.gen";
+import type { EdgeRef, Frame, ShapeRef, V3 } from "./shapeRef";
+import type { Shape } from "./kernel";
+import { bodyWant, nativeBodies, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
 
 /** planarFaceFrame(shape, faceId) from the twin's full facts; undefined: not known natively. */
 export function nativePlanarFrame(shape: unknown, faceId: number): Frame | null | undefined {
@@ -138,3 +140,83 @@ export function nativeAxisCrossEdge(shape: unknown, edgeId: number, origin: V3, 
 
 /** A native answer (null included), else `wasm()`'s (undefined: not known natively). */
 export const nativeOr = <T>(v: T | undefined, wasm: () => T): T => (v !== undefined ? v : wasm());
+
+// ---------------------------------------------------------------- shapes made natively (kernel=native)
+
+/** Whether `fn` makes its shapes in the native doc kernel now (kernel=native, running, with the row). */
+export const makesNatively = (fn: string): boolean => nativeBodies() && nativeFunctions.has(fn);
+
+/**
+ * A primitive (kernel.ts makeBox / makeCylinder / … — the row of the same name, crates/kernel-host calls_tools.rs)
+ * made in the doc kernel as a native body's shape (mainNative.ts: ShapeRef + display mesh + its BREP text); null: not
+ * natively (kernel=wasm, or no such row) — make it with kernel.ts.
+ */
+export function nativePrimitive(fn: string, args: unknown[]): Promise<Shape> | null {
+  if (!makesNatively(fn)) return null;
+  return call<ShapeRef>(fn, args, bodyWant(0)).then((r) => nshape(r));
+}
+
+/** Font files sent to the doc kernel (loadTextFont), by name. */
+const fontsSent = new Set<string>();
+
+/** Send a system font's file to the doc kernel once (the built-in ones are there). */
+export async function sendFont(font: string | undefined, again = false): Promise<void> {
+  if (!font || font.startsWith("builtin:") || (fontsSent.has(font) && !again)) return;
+  const data = await (window as unknown as { yddd?: { readFont?(f: string): Promise<Uint8Array | null> } }).yddd?.readFont?.(font);
+  if (!data) throw new Error("the text font isn't loaded yet");
+  let s = "";
+  for (let i = 0; i < data.length; i += 0x8000) s += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  // (in pieces under 1 KB: a call's longer strings travel as blobs, which the rows don't read)
+  const b64 = btoa(s), pieces: string[] = [];
+  for (let i = 0; i < b64.length; i += 1000) pieces.push(b64.slice(i, i + 1000));
+  await loadTextFont(font, pieces);
+  fontsSent.add(font);
+}
+
+/** A text job's options (kernel.ts TextOptions) — tools.ts TextJob. */
+export interface NativeTextJob {
+  text: string;
+  o: { height: number; align: string; lineSpacing: number; letterSpacing?: number; font?: string };
+  frame: Frame;
+  anchor: V3;
+  curved: { shape: Shape; faceId: number; at: V3 } | null;
+}
+
+/**
+ * The Text tool's letters (kernel.ts makeTextFaces / wrappedTextFaces — kernel::text, Legacy shaping) made in the doc
+ * kernel: native bodies' shapes whose BREP text isn't fetched yet (a preview while typing; `withTexts` before they
+ * become bodies). A system font is sent once (again if the doc kernel was restarted meanwhile). null: not natively.
+ */
+export function nativeTextFaces(job: NativeTextJob): Promise<Shape[]> | null {
+  if (!makesNatively(job.curved ? "wrappedTextFaces" : "makeTextFaces")) return null;
+  const font = job.o.font;
+  const make = async (): Promise<ShapeRef[]> => {
+    if (!job.curved) return call<ShapeRef[]>("makeTextFaces", [job.frame, job.anchor, job.text, job.o, false], bodyWant(0));
+    const { shape, faceId, at } = job.curved;
+    const place = placeOf(shape, "face", faceId);
+    if (place < 0) throw new Error("Text: the face isn't there any more");
+    return call<ShapeRef[]>("wrappedTextFaces", [await refFor(shape), place, at, job.text, job.o], bodyWant(0));
+  };
+  return (async () => {
+    await sendFont(font);
+    let refs: ShapeRef[];
+    try {
+      refs = await make();
+    } catch (e) {
+      // (the doc kernel restarted since the font was sent: again)
+      if (!font || font.startsWith("builtin:") || !/isn't loaded/.test(String(e))) throw e;
+      await sendFont(font, true);
+      refs = await make();
+    }
+    return refs.map((r) => nshapeOf(r, null));
+  })();
+}
+
+/** Native shapes' BREP texts fetched (before they become bodies: save, undo, the replicad view need them). */
+export async function withTexts<T>(shapes: T[]): Promise<T[]> {
+  await Promise.all(shapes.map((s) => {
+    const v = nativeView(s);
+    return v && nativeText(s) === undefined ? nshape(v.root) : null;
+  }));
+  return shapes;
+}

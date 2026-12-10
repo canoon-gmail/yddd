@@ -25,7 +25,7 @@ import { PICTURE_TYPES } from "./picture";
 import * as THREE from "three";
 import type { Tool, ToolHost } from "./tools";
 import { sketchFaces, sketchOfShape, sketchPath, type Shape, type SketchLoop, type SketchSeg, type V3, type Wire } from "./kernel";
-import { nativeOnPlane, nativeRegionLoops, nativeRegionMesh, nativeRegions, regionFaces, regionMesh, type RegionMesh, type SketchRegion } from "./sketchNative";
+import { nativeOnPlane, nativeRegionLoops, nativeRegionMesh, nativeRegions, nativeSketchFaces, regionFaces, regionMesh, type RegionMesh, type SketchRegion } from "./sketchNative";
 import { circleSize, num, parseLen, typedUnit } from "./format";
 import { FILLET_CURSOR, ICONS, SCAN_CURSOR, TAPE_CURSOR } from "./icons";
 import { scanGrid, type GP, type ScanOptions } from "./scan";
@@ -3998,6 +3998,8 @@ export class SketchTool implements Tool {
   private finish(): void {
     if (this.roundPicks.length || this.bridge.length === 2) this.roundDone();
     const groups = this.nested();
+    // (kernel=native: the faces made in the doc kernel — native bodies; paths stay replicad wires)
+    if (this.finishNative(groups)) return;
     try {
       const n = this.frame.z.toArray() as V3;
       // Faces of each outline (with its holes); outlines joined with J are merged into one face.
@@ -4009,6 +4011,38 @@ export class SketchTool implements Tool {
     } catch (e) {
       this.host.toast(e instanceof Error ? e.message : String(e), "error");
     }
+  }
+
+  /** finish's faces made natively (sketchNative.ts nativeSketchFaces); false: not natively — finish makes them here. */
+  private finishing = false;
+  private finishNative(groups: ReturnType<SketchTool["nested"]>): boolean {
+    if (this.finishing) return true;
+    const n = this.frame.z.toArray() as V3;
+    const outlines = groups.filter((x) => this.loops[x.outer].g === undefined).map((x) => ({ outer: this.kernelLoop(this.loops[x.outer]), holes: x.holes.map((h) => this.kernelLoop(this.loops[h])) }));
+    const regions = [...new Set(this.loops.map((l) => l.g).filter((x): x is number => x !== undefined))].map((g) => this.groupRegion(g, groups));
+    const made = nativeSketchFaces(outlines, regions, n);
+    if (!made) return false;
+    let paths: Wire[];
+    try {
+      const opens = this.path.length ? [...this.opens, this.path] : this.opens;
+      paths = opens.map((o) => sketchPath(o.map((g) => this.kernelSeg(g))));
+    } catch (e) {
+      this.host.toast(e instanceof Error ? e.message : String(e), "error");
+      return true;
+    }
+    const guides = this.guides3D();
+    this.finishing = true;
+    void made.then(
+      (faces) => {
+        this.finishing = false;
+        if (!this.gone) this.done(faces, paths, guides);
+      },
+      (e) => {
+        this.finishing = false;
+        this.host.toast(e instanceof Error ? e.message : String(e), "error");
+      },
+    );
+    return true;
   }
 
   // ------------------------------------------------------------ drawing

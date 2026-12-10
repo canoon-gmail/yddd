@@ -1,0 +1,218 @@
+/**
+ * main.ts's editing commands in the native doc kernel (kernel=native, step 3.5 main.ts batch 2): Push/Pull, extrude,
+ * Fillet / Chamfer (roundSome), Shell / Tube, Offset — each a row of rustocc crates/kernel-host/src/calls_main.rs (or
+ * calls_agent.rs), the shapes kept in the doc kernel, results body shapes straight from it (mainNative.ts stand-ins).
+ *
+ * Previews: `preview*` results are stand-ins without their BREP text (nothing fetched: only drawn); `withText` fetches
+ * it when one is kept (Apply). Their doc-kernel shapes are let go of when the stand-in is (mainNative.ts).
+ *
+ * Facts main.ts reads synchronously while a panel is open (a face's axis, Push/Pull's moved faces, the depth behind a
+ * face, the handles' axes) are asked for once before the panel opens (`*Async`) and then read from the cache
+ * (`cached*`: undefined while not asked for yet). Callers check mainNativeOps `goesNative` first.
+ */
+import type { Shape, V3 } from "./kernel";
+import { call, mesh } from "./kernelClient";
+import { bodyWant, idAt, isNShape, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
+import { timed } from "./mainNativeOps";
+import type { ShapeRef } from "./shapeRef";
+
+/** Places of the ids on a body shape (throws if one isn't on it any more). */
+function places(s: Shape, kind: "face" | "edge", ids: Iterable<number>): number[] {
+  return [...ids].map((id) => {
+    const p = placeOf(s, kind, id);
+    if (p < 0) throw new Error(`that ${kind} isn't there any more`);
+    return p;
+  });
+}
+
+/** A made shape as a body shape: kept (BREP text fetched — Apply) or a preview (drawn only). */
+async function asBody(r: ShapeRef, keep: boolean): Promise<Shape> {
+  if (keep) return nshape(r);
+  // (a heavy preview's quick stand-in mesh would need the replicad shape to draw a real one — which it hasn't the text
+  // for: a "preview" quality mesh instead, asked for now)
+  if (r.mesh?.standIn) r.mesh = await mesh(r, "preview");
+  return nshapeOf(r, null, null, false);
+}
+
+/** Want for a result about `faces` big: kept — bodyWant (its BREP text in the reply); a preview — no text. */
+const wantFor = (faces: number, keep: boolean) => bodyWant(faces, "auto", keep);
+
+/** A preview stand-in kept after all (Apply took the preview's shape): its BREP text fetched first. */
+export async function withText(s: Shape): Promise<Shape> {
+  const v = nativeView(s);
+  if (!v || !isNShape(s) || nativeText(s) !== undefined) return s;
+  return nshape(v.root);
+}
+
+// ---------------------------------------------------------------- Push/Pull, extrude
+
+/** kernel.ts pushPullMany (pushPull: one face) — `preview`: asPreview's quick booleans, the result not kept. */
+export const pushPulled = (shape: Shape, faceIds: number[], d: number, preview: boolean): Promise<Shape> =>
+  timed(preview ? "pushPull preview" : "pushPull", async () => {
+    const src = await refFor(shape);
+    const r = await call<ShapeRef>("pushPullMany", [src, places(shape, "face", faceIds), d, preview], wantFor(src.info.counts.faces, !preview));
+    return asBody(r, !preview);
+  });
+
+/** kernel.ts extrudeFaceScaled (endScale 1: extrudeFace) — a new solid from a face. */
+export const extruded = (shape: Shape, faceId: number, d: number, endScale: number, keep: boolean): Promise<Shape> =>
+  timed(keep ? "extrude" : "extrude preview", async () => {
+    const src = await refFor(shape);
+    const r = await call<ShapeRef>("extrudeFaceScaled", [src, places(shape, "face", [faceId])[0], d, endScale], wantFor(src.info.counts.faces + 2, keep));
+    return asBody(r, keep);
+  });
+
+// ---------------------------------------------------------------- facts asked for before a panel opens
+
+type Moves = { moves: Map<number, V3>; prism: boolean } | Error;
+const facts = new WeakMap<object, Map<string, unknown>>();
+const factOf = (s: Shape, k: string): unknown => facts.get(s)?.get(k);
+function keepFact(s: Shape, k: string, v: unknown): void {
+  let m = facts.get(s);
+  if (!m) facts.set(s, (m = new Map()));
+  m.set(k, v);
+}
+/** Ask once (the answer — or the error — kept). */
+async function fact<T>(s: Shape, k: string, ask: (ref: ShapeRef) => Promise<T>): Promise<T> {
+  if (facts.get(s)?.has(k)) return factOf(s, k) as T;
+  let v: unknown;
+  try {
+    v = await ask(await refFor(s));
+  } catch (e) {
+    v = e instanceof Error ? e : new Error(String(e));
+  }
+  keepFact(s, k, v);
+  return v as T;
+}
+
+/** kernel.ts faceAxis (centre point, normal); null: no such face. */
+export const faceAxisAsync = (s: Shape, faceId: number): Promise<{ center: V3; normal: V3 } | null | Error> =>
+  fact(s, `axis:${faceId}`, async (ref) => {
+    const p = placeOf(s, "face", faceId);
+    if (p < 0) return null;
+    const [center, normal] = await call<[V3, V3]>("faceAxis", [ref, p]);
+    return { center, normal };
+  });
+export const cachedFaceAxis = (s: Shape, faceId: number): { center: V3; normal: V3 } | null | undefined => {
+  const v = factOf(s, `axis:${faceId}`) as { center: V3; normal: V3 } | null | Error | undefined;
+  return v instanceof Error ? null : v;
+};
+
+/** kernel.ts pushPullMoves (ids → ways; an Error for a curved wall: no instant preview). */
+export const movesAsync = (s: Shape, faceIds: number[]): Promise<Moves> =>
+  fact(s, `moves:${faceIds.join()}`, async (ref) => {
+    const r = await call<{ moves: [number, V3][]; prism: boolean }>("pushPullMoves", [ref, places(s, "face", faceIds)]);
+    return { moves: new Map(r.moves.map(([p, n]) => [idAt(s, "face", p), n])), prism: r.prism };
+  });
+export const cachedMoves = (s: Shape, faceIds: number[]): Moves | undefined => factOf(s, `moves:${faceIds.join()}`) as Moves | undefined;
+
+/** kernel.ts pushPullPointMoves for these points (as many ways). */
+export const pointMovesAsync = (s: Shape, faceIds: number[], pts: V3[]): Promise<V3[] | Error> =>
+  fact(s, `pmoves:${faceIds.join()}:${pts.join(";")}`, (ref) => call<V3[]>("pushPullPointMoves", [ref, places(s, "face", faceIds), pts]));
+export const cachedPointMoves = (s: Shape, faceIds: number[], pts: V3[]): V3[] | Error | undefined => factOf(s, `pmoves:${faceIds.join()}:${pts.join(";")}`) as V3[] | Error | undefined;
+
+/** kernel.ts throughDepth. */
+export const throughDepthAsync = (s: Shape, faceId: number): Promise<number | null | Error> =>
+  fact(s, `through:${faceId}`, (ref) => call<number | null>("throughDepth", [ref, places(s, "face", [faceId])[0]]));
+export const cachedThroughDepth = (s: Shape, faceId: number): number | null | undefined => {
+  const v = factOf(s, `through:${faceId}`) as number | null | Error | undefined;
+  return v instanceof Error ? null : v;
+};
+
+type Axis = { origin: V3; dir: V3 } | null;
+/** kernel.ts offsetDragAxis. */
+export const offsetAxisAsync = (s: Shape, faceId: number): Promise<Axis | Error> =>
+  fact(s, `oaxis:${faceId}`, (ref) => call<Axis>("offsetDragAxis", [ref, places(s, "face", [faceId])[0]]));
+export const cachedOffsetAxis = (s: Shape, faceId: number): Axis | undefined => {
+  const v = factOf(s, `oaxis:${faceId}`) as Axis | Error | undefined;
+  return v instanceof Error ? null : v;
+};
+
+/** kernel.ts filletDragAxis (edges: ids, null: all). */
+export const filletAxisAsync = (s: Shape, edgeIds: Set<number> | null): Promise<Axis | Error> =>
+  fact(s, `faxis:${edgeIds ? [...edgeIds].join() : "all"}`, (ref) => call<Axis>("filletDragAxis", [ref, edgeIds ? places(s, "edge", edgeIds) : null]));
+export const cachedFilletAxis = (s: Shape, edgeIds: Set<number> | null): Axis | undefined => {
+  const v = factOf(s, `faxis:${edgeIds ? [...edgeIds].join() : "all"}`) as Axis | Error | undefined;
+  if (v instanceof Error) throw v;
+  return v;
+};
+
+/** kernel.ts edgesAlong (ids). */
+export const edgesAlongAsync = (s: Shape, w: "vertical" | "horizontal"): Promise<Set<number> | Error> =>
+  fact(s, `along:${w}`, async (ref) => new Set((await call<number[]>("edgesAlong", [ref, w === "vertical"])).map((p) => idAt(s, "edge", p))));
+export const cachedEdgesAlong = (s: Shape, w: "vertical" | "horizontal"): Set<number> | undefined => {
+  const v = factOf(s, `along:${w}`) as Set<number> | Error | undefined;
+  if (v instanceof Error) throw v;
+  return v;
+};
+
+/** kernel.ts tubeOtherEnd (an id; null: none). */
+export const tubeOtherEndAsync = (s: Shape, faceId: number): Promise<number | null> =>
+  timed("tubeOtherEnd", async () => {
+    const p = await call<number | null>("tubeOtherEnd", [await refFor(s), places(s, "face", [faceId])[0]]);
+    return p === null ? null : idAt(s, "face", p);
+  });
+
+// ---------------------------------------------------------------- fillet / chamfer, shell, offset
+
+/** kernel.ts roundSome (edges: ids, null: every real edge): skipped as ids. A preview unless `keep`. */
+export const roundedSome = (kind: "fillet" | "chamfer", shape: Shape, edgeIds: Set<number> | null, size: number, keep: boolean): Promise<{ shape: Shape; skipped: number[]; asked: number; largest: number | null }> =>
+  timed(keep ? kind : `${kind} preview`, async () => {
+    const src = await refFor(shape);
+    const r = await call<{ shape: ShapeRef; skipped: number[]; asked: number; largest: number | null }>("roundSome", [kind, src, edgeIds ? places(shape, "edge", edgeIds) : null, size], wantFor(src.info.counts.faces * 2, keep));
+    return { shape: await asBody(r.shape, keep), skipped: r.skipped.map((p) => idAt(shape, "edge", p)), asked: r.asked, largest: r.largest };
+  });
+
+/** kernel.ts shellSolid (faces left open) and the way that made it. */
+export const shelled = (shape: Shape, faceIds: Iterable<number>, t: number): Promise<{ shape: Shape; steps: string[] }> =>
+  timed("shell", async () => {
+    const src = await refFor(shape);
+    const r = await call<{ shape: ShapeRef; steps: string[] }>("shellSolidWay", [src, places(shape, "face", faceIds), t], bodyWant(src.info.counts.faces * 2));
+    return { shape: await nshape(r.shape), steps: r.steps };
+  });
+
+/** kernel.ts offsetFace / offsetRing: new face(s) from a flat face (`keep`: their texts fetched). */
+export const offsetFaced = (shape: Shape, faceId: number, d: number, round: boolean, ring: boolean, keep: boolean): Promise<Shape[]> =>
+  timed(keep ? "offset" : "offset preview", async () => {
+    const src = await refFor(shape), p = places(shape, "face", [faceId])[0];
+    const want = wantFor(1, keep);
+    const r = ring ? await call<ShapeRef[]>("offsetRing", [src, p, d, round], want) : [await call<ShapeRef>("offsetFace", [src, p, d, round], want)];
+    return Promise.all(r.map((x) => asBody(x, keep)));
+  });
+
+/** kernel.ts offsetFaces (`quick`: offsetFacesQuick, a preview) of faces given by body shape and id. */
+export const offsetFacesOf = (items: { shape: Shape; faceId: number }[], d: number, o: { round: boolean; fill: boolean; ring: boolean; join: boolean }, quick: boolean): Promise<Shape[]> =>
+  timed(quick ? "offsetFaces preview" : "offsetFaces", async () => {
+    const refs = await Promise.all(items.map((x) => refFor(x.shape)));
+    const ps = items.map((x) => places(x.shape, "face", [x.faceId])[0]);
+    const r = await call<ShapeRef[]>(quick ? "offsetFacesQuickOf" : "offsetFacesOf", [refs, ps, d, o.round, o.fill, o.ring, o.join], wantFor(items.length, !quick));
+    return Promise.all(r.map((x) => asBody(x, !quick)));
+  });
+
+/** main.ts opOffsetEdges' set-up (rustocc calls_main.rs offsetEdgesSetup): faces (ids, most horizontal first) and the rest by face id. */
+export type OffsetEdgesSetup = { faces: number[]; check: string | null; loops: boolean; quick: { o: V3; x: V3; y: V3; loops: [number, number][][] } | null; axes: Map<number, { origin: V3; dir: V3 } | null> };
+export const offsetEdgesSetup = (shape: Shape, edgeIds: number[]): Promise<OffsetEdgesSetup> =>
+  timed("offsetEdges setup", async () => {
+    type Got = { faces: number[]; check?: string | null; loops?: boolean; quick?: OffsetEdgesSetup["quick"]; axes?: ({ origin: V3; dir: V3 } | null)[] };
+    const r = await call<Got>("offsetEdgesSetup", [await refFor(shape), places(shape, "edge", edgeIds)]);
+    const faces = r.faces.map((p) => idAt(shape, "face", p));
+    return { faces, check: r.check ?? null, loops: !!r.loops, quick: r.quick ?? null, axes: new Map(faces.map((f, i) => [f, r.axes?.[i] ?? null])) };
+  });
+
+/** kernel.ts offsetEdges: new face(s) (`keep`: their texts fetched). */
+export const offsetEdged = (shape: Shape, edgeIds: number[], faceId: number, d: number, keep: boolean): Promise<Shape[]> =>
+  timed(keep ? "offsetEdges" : "offsetEdges preview", async () => {
+    const r = await call<ShapeRef[]>("offsetEdges", [await refFor(shape), places(shape, "edge", edgeIds), places(shape, "face", [faceId])[0], d], wantFor(1, keep));
+    return Promise.all(r.map((x) => asBody(x, keep)));
+  });
+
+// ---------------------------------------------------------------- cut
+
+/** main.ts cutBodies' solid part (rustocc calls_main.rs cutBody): each side's pieces (`loose`: apart, largest first); null: none that side. */
+export const cutBody = (shape: Shape, point: V3, normal: V3, loose: boolean): Promise<{ above: Shape[] | null; below: Shape[] | null }> =>
+  timed("cut", async () => {
+    const src = await refFor(shape);
+    const r = await call<{ above: ShapeRef[] | null; below: ShapeRef[] | null }>("cutBody", [src, point, normal, loose], bodyWant(src.info.counts.faces));
+    const side = async (x: ShapeRef[] | null) => (x ? Promise.all(x.map((p) => nshape(p))) : null);
+    return { above: await side(r.above), below: await side(r.below) };
+  });

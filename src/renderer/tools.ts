@@ -34,7 +34,8 @@ import {
   type V3,
 } from "./kernel";
 import { circleSize, parseLen, typedUnit } from "./format";
-import { nativeAxisCrossEdge, nativeBounds, nativeIsPlanar, nativeNearestOnEdge, nativeOr, nativePlanarFrame } from "./toolsNative";
+import { nativeAxisCrossEdge, nativeBounds, nativeIsPlanar, nativeNearestOnEdge, nativeOr, nativePlanarFrame, nativePrimitive, nativeTextFaces, withTexts } from "./toolsNative";
+import { nativeView } from "./mainNative";
 
 /** The Text tool's letters to make: flat in `frame` at `anchor`, or round a curved face (`curved`). */
 export interface TextJob {
@@ -297,7 +298,13 @@ export abstract class DrawTool implements Tool {
     return g;
   }
 
-  protected emit(shapeFn: () => Shape, baseName: string, kind: BodyKind = "solid"): void {
+  /**
+   * Make the shape and hand it to the host. `native`: the doc kernel's row of the same kernel.ts function and its
+   * arguments — with kernel=native the shape is made there (a native body: toolsNative.ts nativePrimitive).
+   */
+  protected emit(shapeFn: () => Shape, baseName: string, kind: BodyKind = "solid", native?: [string, unknown[]]): void {
+    const made = native ? nativePrimitive(native[0], native[1]) : null;
+    if (made) return void made.then((s) => this.host.finish(s, baseName, kind), (e) => this.host.fail(e));
     try {
       this.host.finish(shapeFn(), baseName, kind);
     } catch (err) {
@@ -539,14 +546,14 @@ export class BoxTool extends DrawTool {
     const w = Math.abs(this.u2 - this.u1);
     const d = Math.abs(this.v2 - this.v1);
     const h = this.h;
-    this.emit(() => makeBox(this.frame.toKernel(), [c.x, c.y, c.z], w, d, h), "Box");
+    this.emit(() => makeBox(this.frame.toKernel(), [c.x, c.y, c.z], w, d, h), "Box", "solid", ["makeBox", [this.frame.toKernel(), [c.x, c.y, c.z], w, d, h]]);
   }
 
   private buildFace(): void {
     const c = this.rectCenter();
     const w = Math.abs(this.u2 - this.u1);
     const d = Math.abs(this.v2 - this.v1);
-    this.emit(() => makeRectFace(this.frame.toKernel(), [c.x, c.y, c.z], w, d), "Rectangle", "face");
+    this.emit(() => makeRectFace(this.frame.toKernel(), [c.x, c.y, c.z], w, d), "Rectangle", "face", ["makeRectFace", [this.frame.toKernel(), [c.x, c.y, c.z], w, d]]);
   }
 }
 
@@ -679,13 +686,13 @@ export class CylinderTool extends DrawTool {
     const c = this.center();
     const r = this.r;
     const h = this.h;
-    this.emit(() => makeCylinder(this.frame.toKernel(), [c.x, c.y, c.z], r, h), "Cylinder");
+    this.emit(() => makeCylinder(this.frame.toKernel(), [c.x, c.y, c.z], r, h), "Cylinder", "solid", ["makeCylinder", [this.frame.toKernel(), [c.x, c.y, c.z], r, h]]);
   }
 
   private buildFace(): void {
     const c = this.center();
     const r = this.r;
-    this.emit(() => makeCircleFace(this.frame.toKernel(), [c.x, c.y, c.z], r), "Circle", "face");
+    this.emit(() => makeCircleFace(this.frame.toKernel(), [c.x, c.y, c.z], r), "Circle", "face", ["makeCircleFace", [this.frame.toKernel(), [c.x, c.y, c.z], r]]);
   }
 }
 
@@ -809,7 +816,7 @@ export class ConeTool extends DrawTool {
   private build(): void {
     const c = this.center();
     const { r, top, h } = this;
-    this.emit(() => makeCone(this.frame.toKernel(), [c.x, c.y, c.z], r, top, h), "Cone");
+    this.emit(() => makeCone(this.frame.toKernel(), [c.x, c.y, c.z], r, top, h), "Cone", "solid", ["makeCone", [this.frame.toKernel(), [c.x, c.y, c.z], r, top, h]]);
   }
 }
 
@@ -883,7 +890,7 @@ export class SphereTool extends DrawTool {
   private build(): void {
     const c = this.c;
     const r = this.r;
-    this.emit(() => makeSphereAt([c.x, c.y, c.z], r), "Sphere");
+    this.emit(() => makeSphereAt([c.x, c.y, c.z], r), "Sphere", "solid", ["makeSphereAt", [[c.x, c.y, c.z], r]]);
   }
 }
 
@@ -1073,14 +1080,14 @@ export class PolygonTool extends DrawTool {
     const c = this.center();
     const { r, sides, h } = this;
     const deg = THREE.MathUtils.radToDeg(this.a);
-    this.emit(() => makePolygonPrism(this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg, h), "Polygon");
+    this.emit(() => makePolygonPrism(this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg, h), "Polygon", "solid", ["makePolygonPrism", [this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg, h]]);
   }
 
   private buildFace(): void {
     const c = this.center();
     const { r, sides } = this;
     const deg = THREE.MathUtils.radToDeg(this.a);
-    this.emit(() => makePolygonFace(this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg), "Polygon", "face");
+    this.emit(() => makePolygonFace(this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg), "Polygon", "face", ["makePolygonFace", [this.frame.toKernel(), [c.x, c.y, c.z], r, sides, deg]]);
   }
 }
 
@@ -1214,6 +1221,11 @@ export class TextTool extends DrawTool {
     if (!this.faces.length) return this.host.toast("Text: type some letters first", "error");
     const faces = this.faces;
     this.faces = [];
+    // (native letters: their BREP texts fetched first — the bodies keep them)
+    if (faces.some((f) => nativeView(f))) {
+      const s = TextTool.settings;
+      return void withTexts(faces).then((fs) => this.done(fs, s), (e) => this.host.fail(e));
+    }
     this.done(faces, TextTool.settings);
   }
 
@@ -1232,7 +1244,8 @@ export class TextTool extends DrawTool {
       anchor: [this.at.x, this.at.y, this.at.z],
       curved: this.curved,
     };
-    const bg = this.host.textInBackground?.(job);
+    // (kernel=native: in the doc kernel — the letters native bodies' shapes; else the background kernel's)
+    const bg = nativeTextFaces(job) ?? this.host.textInBackground?.(job);
     if (bg) {
       // In the background kernel: the letters shown so far stay until these come
       this.making = true;

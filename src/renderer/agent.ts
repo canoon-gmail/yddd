@@ -13,8 +13,11 @@ import {
 } from "./kernel";
 import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
-import { boxOf, distanceOf, faceSegmentsAt, holesOf, nativeFacts, nearestOnFaceAt, readerOf, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
-import { randomCopies } from "./randomCopies";
+import { boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natRef, natRefs, natShape, nearestOnFaceAt, readerOf, refArg, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
+import { sendFont } from "./toolsNative";
+import type { ShapeRef } from "./shapeRef";
+import { randomCopiesAsync } from "./randomCopies";
+import * as mn from "./mainNativeOps";
 import { scanGrid } from "./scan";
 import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
 import { write3mf } from "./threemf";
@@ -424,6 +427,9 @@ function spansOf(pieces: [P2, P2][], levels: number[]): Args[] {
   });
 }
 
+/** A doc-kernel row's result as a native body's shape (kernel=native, with the row); null: make it with kernel.ts. */
+const nat = async (fn: string, args: unknown[]): Promise<Shape | null> => (makesNatively(fn) ? natShape(fn, args) : null);
+
 export class Agent {
   constructor(private host: AgentHost) {}
 
@@ -577,18 +583,20 @@ export class Agent {
     switch (t) {
       case "box": {
         const s = vec(a.size, "size"), c = vec(a.center ?? [0, 0, 0], "center");
-        return solid(makeBox(frameAlong(c, [0, 0, 1]), c, s[0], s[1], s[2]), "Box");
+        return solid((await nat("makeBox", [frameAlong(c, [0, 0, 1]), c, s[0], s[1], s[2]])) ?? makeBox(frameAlong(c, [0, 0, 1]), c, s[0], s[1], s[2]), "Box");
       }
       case "cylinder": {
-        const c = vec(a.center ?? [0, 0, 0], "center");
-        return solid(makeCylinder(frameAlong(c, axis), c, num(a.radius, "radius"), num(a.height, "height")), "Cylinder");
+        const c = vec(a.center ?? [0, 0, 0], "center"), r = num(a.radius, "radius"), h = num(a.height, "height");
+        return solid((await nat("makeCylinder", [frameAlong(c, axis), c, r, h])) ?? makeCylinder(frameAlong(c, axis), c, r, h), "Cylinder");
       }
       case "cone": {
-        const c = vec(a.center ?? [0, 0, 0], "center");
-        return solid(makeCone(frameAlong(c, axis), c, num(a.radius, "radius"), num(a.topRadius, "topRadius", 0), num(a.height, "height")), "Cone");
+        const c = vec(a.center ?? [0, 0, 0], "center"), r = num(a.radius, "radius"), top = num(a.topRadius, "topRadius", 0), h = num(a.height, "height");
+        return solid((await nat("makeCone", [frameAlong(c, axis), c, r, top, h])) ?? makeCone(frameAlong(c, axis), c, r, top, h), "Cone");
       }
-      case "sphere":
-        return solid(makeSphereAt(vec(a.center ?? [0, 0, 0], "center"), num(a.radius, "radius")), "Sphere");
+      case "sphere": {
+        const c = vec(a.center ?? [0, 0, 0], "center"), r = num(a.radius, "radius");
+        return solid((await nat("makeSphereAt", [c, r])) ?? makeSphereAt(c, r), "Sphere");
+      }
       case "sketch": {
         // (from: a flat face — a solid's (face, default "top") or a face object — its outline moved in by inset (−: out;
         // its holes the other way), as a new sketch: a pocket's plan with its walls, a lip; extrude along the face's
@@ -604,6 +612,8 @@ export class Agent {
           f = { origin: c, x, y: cross(z, x), z } as Frame;
         } else {
           f = planeOf(a.plane, num(a.offset, "offset", 0));
+          // (kernel=native: the face, and what's made of it, in the doc kernel — native bodies)
+          if (makesNatively("faceFromSegments", "extrudeFace", "translateShape", "revolveFace")) return this.sketchNative(a, f, name);
           face = sketchFace(f, a.outline, a.holes);
         }
         if (a.extrude !== undefined) {
@@ -648,6 +658,7 @@ export class Agent {
         const f = planeOf(a.plane, num(a.offset, "offset", 0)), at = a.at ? p2(a.at, "at") : ([0, 0] as P2);
         const align = (["left", "center", "right"].includes(String(a.align)) ? a.align : "center") as "left" | "center" | "right";
         const font = a.font === undefined ? "" : String(a.font);
+        if (makesNatively("makeTextFaces", "extrudeFace", "booleanOp")) return solid(await this.textNative(f, on(f, at), String(a.text ?? ""), { height: num(a.height, "height", 10), align, lineSpacing: 1, letterSpacing: num(a.letterSpacing, "letterSpacing", 0), font }, num(a.depth, "depth", 2)), "Text");
         const faces = makeTextFaces(f, on(f, at), String(a.text ?? ""), { height: num(a.height, "height", 10), align, lineSpacing: 1, letterSpacing: num(a.letterSpacing, "letterSpacing", 0), font });
         if (!faces.length) throw new Error("text: nothing to write");
         const d = num(a.depth, "depth", 2);
@@ -658,12 +669,12 @@ export class Agent {
       case "gridfinity_bin": {
         const at = vec(a.center ?? [0, 0, 0], "center");
         const o = { width: num(a.width, "width", 2), depth: num(a.depth, "depth", 1), height: num(a.height, "height", 6), columns: num(a.columns, "columns", 1), rows: num(a.rows, "rows", 1), lip: a.lip !== false, magnets: !!a.magnets, wall: num(a.wall, "wall", 1.2) };
-        return solid(gridfinityBin(o, at), `Gridfinity bin ${o.width}×${o.depth}×${o.height}`);
+        return solid((await nat("gridfinityBin", [o, at])) ?? gridfinityBin(o, at), `Gridfinity bin ${o.width}×${o.depth}×${o.height}`);
       }
       case "gridfinity_baseplate": {
         const at = vec(a.center ?? [0, 0, 0], "center");
         const o = { width: num(a.width, "width", 3), depth: num(a.depth, "depth", 3), drawerWidth: num(a.drawerWidth, "drawerWidth", 0), drawerDepth: num(a.drawerDepth, "drawerDepth", 0), magnets: !!a.magnets };
-        return solid(gridfinityBaseplate(o, at), "Gridfinity baseplate");
+        return solid((await nat("gridfinityBaseplate", [o, at])) ?? gridfinityBaseplate(o, at), "Gridfinity baseplate");
       }
       case "bolt":
       case "nut":
@@ -672,7 +683,9 @@ export class Agent {
         if (!size) throw new Error(`${t}: size is one of ${METRIC_SIZES.map((m) => m.name).join(", ")}`);
         const o = { size, length: num(a.length, "length", 30), thread: num(a.thread, "thread", 20), clearance: num(a.clearance, "clearance", 0.3) };
         const at = vec(a.center ?? [0, 0, 0], "center");
-        return solid(t === "bolt" ? boltSolid(o, at) : t === "nut" ? nutSolid(o, at) : nutTrap(o, at), `${size.name} ${t === "nut_trap" ? "nut trap" : t}`);
+        const fn = t === "bolt" ? "boltSolid" : t === "nut" ? "nutSolid" : "nutTrap";
+        const made = await nat(fn, [size.name, o.length, o.thread, o.clearance, at]);
+        return solid(made ?? (t === "bolt" ? boltSolid(o, at) : t === "nut" ? nutSolid(o, at) : nutTrap(o, at)), `${size.name} ${t === "nut_trap" ? "nut trap" : t}`);
       }
       case "storage_box": {
         // An open box: outside w × d, `height` tall, walls / floor, corners rounded `radius`; bottom at center's Z
@@ -680,11 +693,56 @@ export class Agent {
         // (boxFromFace: the floor under the face, the walls `height` above it)
         // (and the walls outside it: the face is the inside)
         const bottom = num(a.bottom, "bottom", 2), wall = num(a.wall, "wall", 2), at: V3 = [c[0], c[1], c[2] + bottom];
+        if (makesNatively("makeRectFace", "boxFromFace")) {
+          const face = await natRef("makeRectFace", [{ origin: at, x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }, at, s[0] - 2 * wall, s[1] - 2 * wall]);
+          try {
+            return solid(await natShape("boxFromFace", [face, 0, { wall, bottom, height: s[2] - bottom, radius: num(a.radius, "radius", 3) }]), "Box");
+          } finally {
+            dropRefs([face]);
+          }
+        }
         const face = makeRectFace({ origin: at, x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }, at, s[0] - 2 * wall, s[1] - 2 * wall);
         return solid(boxFromFace(face, face.faces[0].hashCode, { wall, bottom, height: s[2] - bottom, radius: num(a.radius, "radius", 3) }), "Box");
       }
       default:
         throw new Error(`create: type is box, cylinder, cone, sphere, sketch, path, text, gridfinity_bin, gridfinity_baseplate, bolt, nut, nut_trap or storage_box (got "${t}")`);
+    }
+  }
+
+  /** create sketch (plane + outline) in the doc kernel: the face (agent.ts sketchFace = rustocc faceFromSegments), extruded / revolved there. */
+  private async sketchNative(a: Args, f: Frame, name: string | null): Promise<Args> {
+    const solid = (shape: Geom, base: string) => this.added([{ shape, name: name ?? base, kind: "solid", exact: !!name }], `create ${base}`);
+    const args = [a.plane ?? null, num(a.offset, "offset", 0), a.outline, a.holes ?? null];
+    if (a.extrude === undefined && !a.revolve) return this.added([{ shape: await natShape("faceFromSegments", args), name: name ?? "Face", kind: "face", exact: !!name }], "create face");
+    const face = await natRef("faceFromSegments", args), made: ShapeRef[] = [face];
+    try {
+      if (a.extrude !== undefined) {
+        const d = num(a.extrude, "extrude");
+        const base = a.symmetric ? await natRef("translateShape", [face, mul(f.z, -d / 2)]) : face;
+        made.push(base);
+        return solid(await natShape("extrudeFace", [base, 0, d]), "Solid");
+      }
+      const r = a.revolve as Args, o = p2(r.origin ?? [0, 0], "revolve.origin"), d = p2(r.dir ?? [0, 1], "revolve.dir");
+      const dir = unit(add(mul(f.x, d[0]), mul(f.y, d[1])));
+      return solid(await natShape("revolveFace", [face, 0, on(f, o), dir, num(r.angle, "revolve.angle", 360)]), "Revolve");
+    } finally {
+      dropRefs(made);
+    }
+  }
+
+  /** create text in the doc kernel: the letters (kernel::text, Legacy shaping) extruded and joined into one solid. */
+  private async textNative(f: Frame, anchor: V3, text: string, o: { height: number; align: string; lineSpacing: number; letterSpacing: number; font: string }, depth: number): Promise<Shape> {
+    await sendFont(o.font || undefined);
+    const faces = await natRefs("makeTextFaces", [f, anchor, text, o, false]);
+    const made: ShapeRef[] = [...faces];
+    try {
+      if (!faces.length) throw new Error("text: nothing to write");
+      if (faces.length === 1) return await natShape("extrudeFace", [faces[0], 0, depth]);
+      const letters = await Promise.all(faces.map((x) => natRef("extrudeFace", [x, 0, depth])));
+      made.push(...letters);
+      return await natShape("booleanOp", ["union", letters[0], letters.slice(1)]);
+    } finally {
+      dropRefs(made);
     }
   }
 
@@ -698,6 +756,9 @@ export class Agent {
         const r = num(a.radius ?? a.distance, op === "fillet" ? "radius" : "distance");
         const round = (sh: Solid, set: Set<number>) => (op === "fillet" ? filletEdges(sh, set, r) : chamferEdges(sh, set, r));
         try {
+          // (kernel=native: in the doc kernel, by place — the one-by-one retry below stays kernel.ts's)
+          const fn = op === "fillet" ? "filletEdges" : "chamferEdges";
+          if (makesNatively(fn)) return this.changed(b, await natShape(fn, [await refArg(b.shape as Shape), places, r]), label);
           return this.changed(b, round(b.shape as Solid, ids), label);
         } catch (e) {
           if (ids.size < 2) throw e;
@@ -724,7 +785,9 @@ export class Agent {
       }
       case "pushpull": {
         const b = this.brep(a.target), d = num(a.distance, "distance");
-        const ids = this.hashes(b, "face", await this.pick(b, a.face, "face"));
+        const picked = await this.pick(b, a.face, "face"), ids = this.hashes(b, "face", picked);
+        // (kernel=native: one face in the doc kernel — several stay kernel.ts's: each push renumbers the faces)
+        if (picked.length === 1 && makesNatively("extrudeFace", "pushPull")) return this.changed(b, await natShape(b.kind === "face" ? "extrudeFace" : "pushPull", [await refArg(b.shape as Shape), picked[0], d]), label);
         if (b.kind === "face") return this.changed(b, extrudeFace(b.shape, ids[0], d), label);
         let s = b.shape as Solid;
         for (const id of ids) s = pushPull(s, id, d);
@@ -796,16 +859,24 @@ export class Agent {
         const b = this.body(a.target);
         const g = b.shape as Shape | Wire | TriMesh;
         const [lo, hi] = boxOf(g), mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
-        const s: Geom = op === "move" ? translateShape(g, vec(a.by, "by"))
+        // (kernel=native: a solid / face in the doc kernel — mainNativeOps, as the app's Move / Rotate / Scale / Mirror)
+        const s: Geom = mn.goesNative(g as Geom) ? await (op === "move" ? mn.transformed(g as Shape, [{ type: "translate", vector: vec(a.by, "by") }])
+          : op === "rotate" ? mn.transformed(g as Shape, [{ type: "rotate", angleDeg: num(a.angle, "angle"), center: vec(a.center ?? mid, "center"), axis: vec(a.axis ?? [0, 0, 1], "axis") }])
+          : op === "scale" ? mn.scaled(g as Shape, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center"))
+          : mn.mirrored(g as Shape, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [1, 0, 0], "normal")))
+          : op === "move" ? translateShape(g, vec(a.by, "by"))
           : op === "rotate" ? rotateShape(g, num(a.angle, "angle"), vec(a.center ?? mid, "center"), vec(a.axis ?? [0, 0, 1], "axis"))
           : op === "scale" ? scaleShape(g, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center"))
           : mirrorShape(g, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [1, 0, 0], "normal"));
+        await nativeFacts([s]);
         if (op === "mirror" && a.copy !== false) return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} mirror`, kind: b.kind, exact: typeof a.name === "string" }], label);
         return this.changed(b, s, label);
       }
       case "copy": {
         const b = this.body(a.target);
-        const s = a.by ? translateShape(b.shape as Shape | Wire | TriMesh, vec(a.by, "by")) : b.shape;
+        const s = mn.goesNative(b.shape as Geom) ? await (a.by ? mn.transformed(b.shape as Shape, [{ type: "translate", vector: vec(a.by, "by") }]) : mn.cloned(b.shape as Shape))
+          : a.by ? translateShape(b.shape as Shape | Wire | TriMesh, vec(a.by, "by")) : b.shape;
+        await nativeFacts([s]);
         return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
       }
       case "tip": {
@@ -877,7 +948,9 @@ export class Agent {
           return { ...this.changed(mb, new TriMesh(res.positions, res.faceIds ?? null), label), ...(ids.size ? {} : { sealed: true }) };
         }
         const b = this.solid(a.target);
-        return this.changed(b, shellSolid(b.shape as Solid, new Set(a.open === undefined ? [] : this.hashes(b, "face", await this.pick(b, a.open, "face"))), num(a.thickness, "thickness")), label);
+        const open = a.open === undefined ? [] : await this.pick(b, a.open, "face");
+        if (makesNatively("shellSolid")) return this.changed(b, await natShape("shellSolid", [await refArg(b.shape as Shape), open, num(a.thickness, "thickness")]), label);
+        return this.changed(b, shellSolid(b.shape as Solid, new Set(this.hashes(b, "face", open)), num(a.thickness, "thickness")), label);
       }
       case "sweep": {
         const p = this.brep(a.profile), path = this.path(a.path);
@@ -946,14 +1019,19 @@ export class Agent {
         const n = Math.round(num(a.count, "count"));
         if (!(n >= 2 && n <= 200)) throw new Error(`${op}: count 2…200`);
         const g = b.shape as Shape | Wire, made: { shape: Geom; name: string; kind: Body["kind"] }[] = [];
+        // (kernel=native: each copy moved in the doc kernel — mainNativeOps, as the app's Array)
+        const native = mn.goesNative(g as Geom);
         if (op === "array") {
           const step = vec(a.step, "step");
-          for (let i = 1; i < n; i++) made.push({ shape: translateShape(g, mul(step, i)), name: b.name, kind: b.kind });
+          const at = (i: number) => (native ? mn.transformed(g as Shape, [{ type: "translate", vector: mul(step, i) }]) : translateShape(g, mul(step, i)));
+          made.push(...(await Promise.all(Array.from({ length: n - 1 }, (_, k) => at(k + 1)))).map((shape) => ({ shape, name: b.name, kind: b.kind })));
         } else {
           const total = num(a.angle, "angle", 360), each = Math.abs(Math.abs(total) - 360) < 1e-9 ? total / n : total / (n - 1);
           const center = vec(a.center ?? [0, 0, 0], "center"), axis = vec(a.axis ?? [0, 0, 1], "axis");
-          for (let i = 1; i < n; i++) made.push({ shape: rotateShape(g, each * i, center, axis), name: b.name, kind: b.kind });
+          const at = (i: number) => (native ? mn.transformed(g as Shape, [{ type: "rotate", angleDeg: each * i, center, axis }]) : rotateShape(g, each * i, center, axis));
+          made.push(...(await Promise.all(Array.from({ length: n - 1 }, (_, k) => at(k + 1)))).map((shape) => ({ shape, name: b.name, kind: b.kind })));
         }
+        await nativeFacts(made.map((m) => m.shape));
         return this.added(made, label);
       }
       case "random": {
@@ -975,17 +1053,20 @@ export class Agent {
         const aligns = { on: 0, half: 1, sunk: 2 } as const;
         const align = aligns[(a.align as keyof typeof aligns) ?? "on"];
         if (align === undefined) throw new Error('random: align is "on" (standing on the face), "half" (half in) or "sunk" (top on the face)');
-        const copies = randomCopies(sources, face, { count, smallest: smallest / 100, biggest: biggest / 100, align, spin: a.spin !== false, overlap: a.overlap === true, seed: Math.round(num(a.seed, "seed", 1)) });
+        // (randomCopiesAsync: kernel=native, the copies of native bodies built in the doc kernel; else as randomCopies)
+        const copies = await randomCopiesAsync(sources, face, { count, smallest: smallest / 100, biggest: biggest / 100, align, spin: a.spin !== false, overlap: a.overlap === true, seed: Math.round(num(a.seed, "seed", 1)) });
         if (!copies.length) throw new Error("random: none fit on that face — smaller sizes, fewer, or overlap: true");
         const used = new Set(this.doc.bodies.map((b) => b.group));
         let g = 1;
         while (used.has(`Random ${g}`)) g++;
         const group = typeof a.name === "string" && !used.has(a.name) ? a.name : `Random ${g}`;
-        const made = copies.map((c) => ({ ...this.doc.makeBody(c.build(), sources[c.pick].name.replace(/\s+\d+$/, ""), sources[c.pick].kind), group }) as Body);
+        const shapes = await Promise.all(copies.map((c) => c.buildAsync()));
+        const made = copies.map((c, i) => ({ ...this.doc.makeBody(shapes[i], sources[c.pick].name.replace(/\s+\d+$/, ""), sources[c.pick].kind), group }) as Body);
+        await nativeFacts(made.map((b) => b.shape));
         this.doc.commit([...this.doc.bodies, ...made], `AI: ${label}`);
         const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
         for (const b of made) {
-          const [p, q] = boundsOf(b.shape);
+          const [p, q] = isBrep(b) ? boxOf(b.shape) : boundsOf(b.shape);
           for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], q[k]); }
         }
         return { group, made: made.length, box: { min: lo.map(r3), max: hi.map(r3) }, ...(made.length < count ? { note: `${made.length} of ${count} fit — fewer, smaller, or overlap: true` } : {}) };
@@ -1096,6 +1177,7 @@ export class Agent {
       case "offset": {
         // The whole solid grown (> 0) / shrunk (< 0) square to its faces — a fit's clearance, glass standing clear of a body
         const b = this.solid(a.target);
+        if (makesNatively("offsetSolid")) return this.changed(b, await natShape("offsetSolid", [await refArg(b.shape as Shape), num(a.distance, "distance")]), label);
         return this.changed(b, offsetSolid(b.shape as Solid, num(a.distance, "distance")), label);
       }
       case "emboss": {
@@ -1174,12 +1256,14 @@ export class Agent {
       case "lid": {
         // A lid for an open box (storage_box / gridfinity…): over = slips over the walls, else a lip inside
         const b = this.solid(a.target), over = !!a.over;
-        const lid = boxLid(b.shape as Solid, { over, thickness: num(a.thickness, "thickness", 2), lipDepth: num(a.lipDepth, "lipDepth", over ? 5 : 3), lipWall: num(a.lipWall, "lipWall", 1.5), clearance: num(a.clearance, "clearance", 0.2) });
+        const lo = { over, thickness: num(a.thickness, "thickness", 2), lipDepth: num(a.lipDepth, "lipDepth", over ? 5 : 3), lipWall: num(a.lipWall, "lipWall", 1.5), clearance: num(a.clearance, "clearance", 0.2) };
+        const lid = makesNatively("boxLid") ? await natShape("boxLid", [await refArg(b.shape as Shape), lo]) : boxLid(b.shape as Solid, lo);
         return this.added([{ shape: lid, name: typeof a.name === "string" ? a.name : `${b.name} lid`, kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "dividers": {
         const b = this.solid(a.target);
-        return this.changed(b, boxDividers(b.shape as Solid, { columns: num(a.columns, "columns", 2), rows: num(a.rows, "rows", 1), wall: num(a.wall, "wall", 1.2), topGap: num(a.topGap, "topGap", 0) }), label);
+        const o = { columns: num(a.columns, "columns", 2), rows: num(a.rows, "rows", 1), wall: num(a.wall, "wall", 1.2), topGap: num(a.topGap, "topGap", 0) };
+        return this.changed(b, makesNatively("boxDividers") ? await natShape("boxDividers", [await refArg(b.shape as Shape), o]) : boxDividers(b.shape as Solid, o), label);
       }
       case "color": {
         const which = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.body(x));

@@ -10,7 +10,9 @@
  * span from centre, normal and radius) — undefined if it has no twin or an edge is neither (read with replicad then).
  */
 import { flatFaceBoolean, joinFlatFaces, sketchFaces, tessellate, type Shape, type SketchLoop, type V3 } from "./kernel";
-import { isNative, nativeFunctions, twinView } from "./kernelClient";
+import { call, isNative, nativeFunctions, twinView } from "./kernelClient";
+import { bodyWant, nativeBodies, nshape } from "./mainNative";
+import type { ShapeRef } from "./shapeRef";
 import { sketchRegionLoops, sketchRegionMesh } from "./kernelApi.gen";
 import { readMesh } from "./shapeRef";
 
@@ -108,4 +110,20 @@ export function nativeOnPlane(shape: unknown, o: V3, z: V3): boolean | undefined
     unsure = true;
   }
   return unsure ? undefined : true;
+}
+
+/**
+ * Sketch Done's faces made in the doc kernel (kernel=native): each outline with its holes (sketchFaces rows) and each
+ * group of joined outlines (`groups`: their regions — sketchRegion) as native bodies' shapes, in the order kernel.ts
+ * gives them. null: not natively (kernel=wasm, or a row missing) — sketchFaces / regionFaces as before.
+ */
+export function nativeSketchFaces(outlines: { outer: SketchLoop; holes: SketchLoop[] }[], groups: SketchRegion[], n: V3): Promise<Shape[]> | null {
+  if (!nativeBodies() || !nativeFunctions.has("sketchFaces") || !nativeFunctions.has("sketchRegion")) return null;
+  return (async () => {
+    const lists = await Promise.all([
+      ...outlines.map((o) => call<ShapeRef[]>("sketchFaces", [o.outer, o.holes, n], bodyWant(0))),
+      ...groups.map((g) => call<ShapeRef[]>("sketchRegion", [g, n], bodyWant(0))),
+    ]);
+    return Promise.all(lists.flat().map((r) => nshape(r)));
+  })();
 }

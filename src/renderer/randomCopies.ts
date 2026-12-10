@@ -10,7 +10,7 @@ import { isBrep, type Body } from "./document";
 import { call, release } from "./kernelClient";
 import * as kn from "./kernelApi.gen";
 import { goesNative, refFor } from "./mainNativeOps";
-import { nshape } from "./mainNative";
+import { BODY, nshape } from "./mainNative";
 import type { ShapeRef } from "./shapeRef";
 
 export interface RandomOptions {
@@ -92,7 +92,7 @@ export async function randomCopiesAsync(sources: Body[], face: { normal: V3; poi
       if (!ref) return c.build();
       const scaled = Math.abs(steps.scale - 1) > 1e-12 ? await call<ShapeRef>("scaleShape", [ref, [steps.scale, steps.scale, steps.scale], steps.c], { mesh: "none", info: null }) : null;
       try {
-        return await nshape(await call<ShapeRef>("transformShape", [scaled ?? ref, steps.rest]));
+        return await nshape(await call<ShapeRef>("transformShape", [scaled ?? ref, steps.rest], BODY));
       } finally {
         if (scaled) release([scaled]);
       }

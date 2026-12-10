@@ -25,7 +25,7 @@ export const opStats: Record<string, { n: number; ms: number }> = {};
 let inFlight = 0;
 /** A native command is waiting for the doc kernel (the busy dialog's Stop stops it there). */
 export const nativeBusy = (): boolean => inFlight > 0;
-async function timed<T>(what: string, f: () => Promise<T>): Promise<T> {
+export async function timed<T>(what: string, f: () => Promise<T>): Promise<T> {
   const t0 = performance.now();
   inFlight++;
   try {
