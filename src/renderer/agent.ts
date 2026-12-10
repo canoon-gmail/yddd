@@ -13,7 +13,7 @@ import {
 } from "./kernel";
 import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
-import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
+import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
 import * as kn from "./kernelApi.gen";
 import { sendFont } from "./toolsNative";
 import type { ShapeRef } from "./shapeRef";
@@ -1015,7 +1015,7 @@ export class Agent {
           // (a mesh among them: Manifold, as the app's mesh booleans — solids meshed first at Fine, their faces kept and
           // gaps closed; the result a mesh in the target's place, pieces apart one object each, largest first)
           if (!mtools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
-          const asMesh = (x: Body): TriMesh => {
+          const asMesh = async (x: Body): Promise<TriMesh> => {
             if (x.kind === "mesh") return x.shape;
             if (x.kind !== "solid") throw new Error(`${op}: "${x.name}" is a ${x.kind} — solids and meshes only`);
             return this.meshOfSolidBody(x);
@@ -1023,7 +1023,7 @@ export class Agent {
           // (rustmesh's, worked out just before by run — else Manifold)
           const fast = this.fastBoolean;
           this.fastBoolean = null;
-          const r = fast ? (fast.faceIds.length ? fast : null) : meshBoolean(op, asMesh(mt), mtools.map(asMesh), [mt, ...mtools].map((x) => `"${x.name}"`));
+          const r = fast ? (fast.faceIds.length ? fast : null) : meshBoolean(op, await asMesh(mt), await Promise.all(mtools.map(asMesh)), [mt, ...mtools].map((x) => `"${x.name}"`));
           if (!r) throw new Error(op === "intersect" ? `${op}: nothing left — they don't overlap` : `${op}: nothing would be left`);
           const parts = meshPieces(r, `"${mt.name}"`).map((x) => new TriMesh(x.positions, x.faceIds ?? null));
           if (op === "union" && parts.length > 1) throw new Error(`union: "${mt.name}" and ${mtools.length === 1 ? `"${mtools[0].name}"` : "the others"} don't touch — nothing to join (overlap them a little)`);
@@ -1552,7 +1552,8 @@ export class Agent {
         const list = (Array.isArray(a.target) ? a.target : [a.target]).map((x) => this.solid(x));
         const made = new Map<number, Body>();
         for (const b of list) {
-          const m = solidToMesh(b.shape as Solid, q), closed = closeGaps(m);
+          // (kernel=native: meshed by the doc kernel — the same triangles, calls_export.rs)
+          const m = exportsNatively() ? await solidToMeshNative(b.shape as Solid, q) : solidToMesh(b.shape as Solid, q), closed = closeGaps(m);
           made.set(b.id, { ...this.doc.makeBody(closed ? new TriMesh(closed.positions, closed.faceIds) : m, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) });
         }
         this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), `AI: ${label}`);
@@ -1748,9 +1749,11 @@ export class Agent {
     if (!bodies.length) throw new Error("export: no solids");
     if ((ext === "step" || ext === "stp") && bodies.some((b) => b.kind === "mesh")) throw new Error(`export: STEP holds solids only — ${bodies.filter((b) => b.kind === "mesh").map((b) => `"${b.name}"`).join(", ")} a mesh: export STL or 3MF`);
     const q = { tolerance: 0.02, angle: 8 };
-    const data = ext === "stl" ? new Uint8Array(await exportStl(bodies.map((b) => b.shape as Solid | TriMesh), q))
-      : ext === "step" || ext === "stp" ? new Uint8Array(await exportStep(bodies.map((b) => ({ shape: b.shape as Shape, name: b.name }))))
-      : ext === "3mf" ? await write3mf(bodies.map((b) => ({ name: b.name, mesh: meshForExport(b.shape as Solid | TriMesh, q) })))
+    // (kernel=native: solids meshed / written by the doc kernel; 3MF zipped here either way — the same file)
+    const nat = exportsNatively();
+    const data = ext === "stl" ? (nat ? await exportStlNative(bodies.map((b) => b.shape as Solid | TriMesh), q) : new Uint8Array(await exportStl(bodies.map((b) => b.shape as Solid | TriMesh), q)))
+      : ext === "step" || ext === "stp" ? (nat ? await exportStepNative(bodies.map((b) => ({ shape: b.shape as Shape, name: b.name }))) : new Uint8Array(await exportStep(bodies.map((b) => ({ shape: b.shape as Shape, name: b.name })))))
+      : ext === "3mf" ? await write3mf(nat ? await Promise.all(bodies.map(async (b) => ({ name: b.name, mesh: await meshForExportNative(b.shape as Solid | TriMesh, q) }))) : bodies.map((b) => ({ name: b.name, mesh: meshForExport(b.shape as Solid | TriMesh, q) })))
       : null;
     if (!data) throw new Error("export: .stl, .step or .3mf");
     await (window as unknown as { yddd: { writeFile(p: string, d: Uint8Array): Promise<string> } }).yddd.writeFile(file, data);
@@ -2294,7 +2297,7 @@ export class Agent {
     try {
       const all = [this.body(a.target), ...(Array.isArray(a.tools) ? a.tools : [a.tools]).map((x) => this.body(x))];
       if (all.some((x) => x.kind !== "mesh" && x.kind !== "solid") || all.length < 2) return null;
-      const meshes = all.map((x) => (x.kind === "mesh" ? x.shape : this.meshOfSolidBody(x)));
+      const meshes = await Promise.all(all.map((x) => (x.kind === "mesh" ? x.shape : this.meshOfSolidBody(x))));
       return await rustBoolean(a.op as "union" | "subtract" | "intersect", meshes[0], meshes.slice(1));
     } catch (e) {
       // (a refusal of rustmesh's own: said by edit's Manifold try too, or it works there)
@@ -2303,8 +2306,10 @@ export class Agent {
     }
   }
 
-  private meshOfSolidBody(x: Body): TriMesh {
-    const m = solidToMesh(x.shape as Solid, { tolerance: 0.005, angle: 3 }), closed = closeGaps(m);
+  /** A solid body as a mesh for the mesh booleans (Fine, faces kept, gaps closed) — natively with kernel=native. */
+  private async meshOfSolidBody(x: Body): Promise<TriMesh> {
+    const q = { tolerance: 0.005, angle: 3 };
+    const m = exportsNatively() ? await solidToMeshNative(x.shape as Solid, q) : solidToMesh(x.shape as Solid, q), closed = closeGaps(m);
     return closed ? new TriMesh(closed.positions, closed.faceIds) : m;
   }
 

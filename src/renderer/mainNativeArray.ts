@@ -9,9 +9,9 @@
  * `boxesAsync` asks the doc kernel for the native ones before the panel opens, `boxNow` reads them then (a native
  * body's full facts' box, else the one asked for; a replicad shape's kernel.ts boundsOf).
  */
-import { boundsOf, probePoints, type Geom, type Shape, type V3 } from "./kernel";
-import { call, type Want } from "./kernelClient";
-import { bodyWant, isNShape, movedMesh, nativeView, nshape, refFor } from "./mainNative";
+import { boundsOf, frameOnPlane, probePoints, type Geom, type Shape, type V3 } from "./kernel";
+import { call, info as kinfo, type Want } from "./kernelClient";
+import { FULL_SOON_FACES, bodyWant, isNShape, movedMesh, nativeView, nshape, refFor } from "./mainNative";
 import { boundsAsync, inheritTips, rigidOf, timed, type Step } from "./mainNativeOps";
 import type { EdgeFacts, FaceFacts, ShapeInfo, ShapeRef } from "./shapeRef";
 
@@ -64,7 +64,7 @@ export const prepAsync = (shapes: Geom[]): Promise<unknown> => Promise.all([boxe
 // ---------------------------------------------------------------- copies
 
 /** Stats: the transformCopies calls' time (ms). */
-export const copyStats = { callMs: 0 };
+export const copyStats = { callMs: 0, fullMoved: 0 };
 const IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
 /**
@@ -79,18 +79,24 @@ export function copiesOf(shape: Shape, chains: Step[][]): Promise<Shape[]> {
     const t0 = performance.now();
     // (their fast facts are their source's moved — not worked out again: ~75 ms each for 428 faces)
     const want: Want = { ...bodyWant(src.info.counts.faces, m ? "none" : "auto"), info: null };
-    const [refs] = await Promise.all([call<ShapeRef[]>("transformCopies", [src, chains], want), probesAsync([shape])]);
+    // (and the source's full facts — centres, areas, box, volume —: the copies' are theirs moved, not each worked out
+    // again in the background; asked for now if they're on their way, as a new shape's are — FULL_SOON_FACES)
+    const fullP = src.full ? Promise.resolve(src.info) : src.info.counts.faces <= FULL_SOON_FACES ? kinfo(src).catch(() => null) : Promise.resolve(null);
+    const [refs, , srcFull] = await Promise.all([call<ShapeRef[]>("transformCopies", [src, chains], want), probesAsync([shape]), fullP]);
     copyStats.callMs += performance.now() - t0;
     const box = isNShape(shape) ? (nativeView(shape)?.info.bbox ?? known.get(shape)) : undefined;
     const pts = isNShape(shape) ? probes.get(shape) : undefined;
     return Promise.all(refs.map(async (r, i) => {
       const { R, t } = rigidOf(chains[i]);
-      r.info = movedInfo(src.info, R, t);
+      const moved = R.every((v, k) => Math.abs(v - IDENTITY[k]) < 1e-15);
+      // (full: its box moved too — turned, its own box asked for: a quick read, beside other reads)
+      r.info = srcFull?.level === "full" ? movedFullInfo(srcFull, R, t, moved ? null : await call<[V3, V3]>("bounds", [r]).catch(() => undefined)) : movedInfo(src.info, R, t);
+      if (r.info.level === "full") copyStats.fullMoved++;
       if (m) r.mesh = movedMesh(m, R, t);
       const out = await nshape(r);
       inheritTips(shape, out, R, t);
       // (moved only: its box is its source's moved — no asking)
-      if (box && !r.info.bbox && R.every((v, k) => Math.abs(v - IDENTITY[k]) < 1e-15)) known.set(out, [[box[0][0] + t[0], box[0][1] + t[1], box[0][2] + t[2]], [box[1][0] + t[0], box[1][1] + t[1], box[1][2] + t[2]]]);
+      if (box && !r.info.bbox && moved) known.set(out, [[box[0][0] + t[0], box[0][1] + t[1], box[0][2] + t[2]], [box[1][0] + t[0], box[1][1] + t[1], box[1][2] + t[2]]]);
       // (its probe points: its source's moved — the same vertices in the same order)
       if (pts) probes.set(out, pts.map((p) => [0, 1, 2].map((k) => R[k * 3] * p[0] + R[k * 3 + 1] * p[1] + R[k * 3 + 2] * p[2] + t[k]) as V3));
       return out;
@@ -104,6 +110,36 @@ export const copiesOfAll = (items: { shape: Shape; chains: Step[][] }[]): Promis
 /** One body shape moved by `steps` ([]: itself). */
 export async function placed(shape: Shape, steps: Step[]): Promise<Shape> {
   return steps.length ? (await copiesOf(shape, [steps]))[0] : shape;
+}
+
+/**
+ * A shape's full facts moved rigidly (p ↦ R·p + t): a moved copy's — movedInfo's, + each face's centre / area / axis /
+ * centre of curvature / sketch frame (kernel.ts frameOnPlane of the moved centre and normal) / outline / pointCenter,
+ * volume and area as they are; the box moved (`box` null: only moved — R the identity), else `box` (asked for; undefined:
+ * not known — then the fast facts only).
+ */
+export function movedFullInfo(i: ShapeInfo, R: number[], t: V3, box: [V3, V3] | null | undefined): ShapeInfo {
+  const fast = movedInfo(i, R, t);
+  if (box === undefined) return fast;
+  const way = (v: V3): V3 => [0, 1, 2].map((k) => R[k * 3] * v[0] + R[k * 3 + 1] * v[1] + R[k * 3 + 2] * v[2]) as V3;
+  const at = (v: V3): V3 => way(v).map((x, k) => x + t[k]) as V3;
+  const faces = i.faces.map((f, k): FaceFacts => {
+    const out: FaceFacts = { ...fast.faces[k] };
+    if (f.center !== undefined) out.center = f.center && at(f.center);
+    if (f.area !== undefined) out.area = f.area;
+    if (f.axis) out.axis = [at(f.axis[0]), way(f.axis[1])];
+    if (f.curvedCenter) out.curvedCenter = at(f.curvedCenter);
+    if (f.frame) out.frame = frameOnPlane(f.center ? at(f.center) : at(f.frame.origin), way(f.frame.z));
+    if (f.outer) out.outer = f.outer;
+    if (f.inner) out.inner = f.inner;
+    if (f.pointCenter) {
+      const p = f.pointCenter;
+      out.pointCenter = { center: at(p.center), normal: way(p.normal), ...(p.circle !== undefined ? { circle: p.circle } : {}), ...(p.corners ? { corners: p.corners.map(at) } : {}) };
+    }
+    return out;
+  });
+  const bbox: [V3, V3] | null = box ?? (i.bbox ? [at(i.bbox[0]), at(i.bbox[1])] : null);
+  return { ...fast, level: "full", faces, bbox, ...(i.volume !== undefined ? { volume: i.volume } : {}), ...(i.area !== undefined ? { area: i.area } : {}) };
 }
 
 /** A shape's fast facts moved rigidly (p ↦ R·p + t): a moved copy's (types, counts, lengths, faces kept; points and ways moved). */
@@ -124,6 +160,8 @@ export function movedInfo(i: ShapeInfo, R: number[], t: V3): ShapeInfo {
       mid: opt(e.mid, at),
       ...(circle ? { circle: { center: at(circle.center), normal: way(circle.normal), radius: circle.radius } } : {}),
       ...(loopCenter ? { loopCenter: at(loopCenter) } : {}),
+      // (info.rs: a cone's tip / a sphere's pole)
+      ...((e as { degenerated?: boolean }).degenerated ? { degenerated: true } : {}),
     };
   });
   return { level: "fast", kind: i.kind, type: i.type, counts: i.counts, heavy: i.heavy, faces, edges, seamEdges: i.seamEdges, nearSmoothEdges: i.nearSmoothEdges };

@@ -8,7 +8,7 @@
  * the same BREP); `hash(kind, place)` gives the replicad hashCode kernel.ts's ops still take.
  */
 import type { Edge, Face } from "replicad";
-import { faceSegments, isValidShape, listHoles, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, type Shape, type Solid, type V3 } from "./kernel";
+import { faceSegments, isMesh, isValidShape, listHoles, meshForExport, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, TriMesh, type IndexedMesh, type Shape, type Solid, type V3 } from "./kernel";
 import { measureArea, measureDistanceBetween } from "replicad";
 import { call, info, isNative, mesh, twinView, whenFull } from "./kernelClient";
 import { makesNatively, nativeMade, nativeMadeAll } from "./macrosNative";
@@ -303,3 +303,71 @@ export const withFacts = async (ref: ShapeRef): Promise<ShapeRef> => (await info
 /** kernel.ts isValidShape of a doc-kernel shape. */
 export const refValid = (ref: ShapeRef): Promise<boolean> => kn.isValid(ref);
 export { makesNatively };
+
+// ---------------------------------------------------------------- exports / meshing solids (kernel=native)
+
+/** kernel.ts StlQuality: tolerance (mm), angle (degrees). */
+export interface ExportQuality {
+  tolerance: number;
+  angle: number;
+}
+
+/** The doc kernel exports and meshes solids (kernel=native; rustocc crates/kernel-host calls_export.rs). */
+export const exportsNatively = (): boolean => makesNatively("exportStl", "meshForExport", "solidToMesh", "stlTriangleCount", "exportStep");
+
+/**
+ * kernel.ts exportStl natively: the solids' STL from the doc kernel (OpenCascade's bytes, as replicad's blobSTL), meshes
+ * appended as kernel.ts does — the same file (bytes equal where the meshing is, calls_export.rs).
+ */
+export async function exportStlNative(shapes: (Solid | TriMesh)[], quality: ExportQuality): Promise<Uint8Array> {
+  const solids = shapes.filter((s): s is Solid => !isMesh(s)), meshes = shapes.filter(isMesh);
+  const solidStl = solids.length ? await kn.exportStl(await Promise.all(solids.map((s) => refFor(s))), quality) : null;
+  if (!meshes.length) return solidStl!.slice();
+  // (kernel.ts exportStl's tail, as it is)
+  const nSolid = solidStl ? new DataView(solidStl.buffer, solidStl.byteOffset).getUint32(80, true) : 0;
+  const n = nSolid + meshes.reduce((k, m) => k + m.triangleCount, 0);
+  const out = new Uint8Array(84 + 50 * n), dv = new DataView(out.buffer);
+  out.set(new TextEncoder().encode("YDDD binary STL"));
+  dv.setUint32(80, n, true);
+  if (solidStl) out.set(solidStl.subarray(84, 84 + 50 * nSolid), 84);
+  let o = 84 + 50 * nSolid;
+  for (const m of meshes) {
+    const P = m.positions;
+    for (let i = 0; i < P.length; i += 9, o += 50) {
+      const ux = P[i + 3] - P[i], uy = P[i + 4] - P[i + 1], uz = P[i + 5] - P[i + 2];
+      const vx = P[i + 6] - P[i], vy = P[i + 7] - P[i + 1], vz = P[i + 8] - P[i + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz) || 1;
+      dv.setFloat32(o, nx / l, true);
+      dv.setFloat32(o + 4, ny / l, true);
+      dv.setFloat32(o + 8, nz / l, true);
+      for (let k = 0; k < 9; k++) dv.setFloat32(o + 12 + 4 * k, P[i + k], true);
+    }
+  }
+  return out;
+}
+
+/** kernel.ts meshForExport natively for a solid (a mesh: kernel.ts's, plain JS). */
+export async function meshForExportNative(shape: Solid | TriMesh, quality: ExportQuality): Promise<IndexedMesh> {
+  if (isMesh(shape)) return meshForExport(shape, quality);
+  const m = await kn.meshForExport(await refFor(shape), quality);
+  return { positions: m.positions.slice(), triangles: m.triangles.slice() };
+}
+
+/** kernel.ts solidToMesh natively (Convert to mesh: each triangle numbered by its face). */
+export async function solidToMeshNative(shape: Solid, quality: ExportQuality): Promise<TriMesh> {
+  const m = await kn.solidToMesh(await refFor(shape), quality);
+  return new TriMesh(m.positions.slice(), m.faceIds.slice());
+}
+
+/** kernel.ts stlTriangleCount natively (meshes count as they are). */
+export async function stlTriangleCountNative(shapes: (Solid | TriMesh)[], quality: ExportQuality): Promise<number> {
+  const solids = shapes.filter((s): s is Solid => !isMesh(s));
+  const n = solids.length ? await kn.stlTriangleCount(await Promise.all(solids.map((s) => refFor(s))), quality) : 0;
+  return shapes.filter(isMesh).reduce((k, m) => k + m.triangleCount, n);
+}
+
+/** kernel.ts exportStep natively: named parts of one STEP file (XCAF, replicad exportSTEP's colour and settings). */
+export async function exportStepNative(items: { shape: Shape; name: string }[]): Promise<Uint8Array> {
+  const refs = await Promise.all(items.map((x) => refFor(x.shape)));
+  return (await kn.exportStep(refs, items.map((x) => x.name))).slice();
+}

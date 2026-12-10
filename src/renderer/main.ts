@@ -217,7 +217,7 @@ import { ICONS, KNIFE_CURSOR, MEASURE_CURSOR, TAPE_CURSOR } from "./icons";
 import { BIRD_HOUSE } from "./birdhouse";
 import { CABLE_STORAGE_BOX } from "./cablebox";
 import { write3mf } from "./threemf";
-import { JobCancelled, KernelWorker, solidFrom, type JobShape, type KernelJob } from "./kernelWorker";
+import { JobCancelled, solidFrom, type JobShape, type KernelJob } from "./kernelWorker";
 import { HOUSE } from "./house";
 import { PLANTER } from "./planter";
 import { PROPELLER } from "./propeller";
@@ -233,14 +233,15 @@ import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
 import { lastUnfinished, logged, opBegin, opEnd } from "./oplog";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, relinkDimensionsAsync, swatchStyle, withTextOf, type DimMove } from "./bodies";
-import { brepText, hasReplicad, isNShape, nativeBodies, nativeView, nshapeOf } from "./mainNative";
+import { brepText, isNShape, nativeBodies, nativeView, nshapeOf } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import * as mn from "./mainNativeOps";
 import * as nx from "./mainNativeEdit";
 import * as ma from "./mainNativeArray";
 import * as mh from "./mainNativeHoles";
 import * as ms from "./mainNativeSweep";
-import { cancel as docCancel, info as kinfo, nativeReady, read as docRead, twinOf } from "./kernelClient";
+import * as mb from "./mainNativeBg";
+import { cancel as docCancel, info as kinfo, kernelMode, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
 import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
 import { HISTORY_BYTES, SAVED_HISTORY, type SavedHistory, type SavedStep } from "./savefile";
@@ -406,8 +407,11 @@ export class App implements ToolHost {
     /** Waiting for the background kernel to load again (after a stopped job). */
     waitingKernel?: boolean;
   } | null = null;
-  /** The background kernel (a second OpenCascade in a worker) for slow operations: see kernelWorker.ts. */
-  bgKernel = new KernelWorker();
+  /**
+   * The background kernel (a second OpenCascade in a worker) for slow operations: see kernelWorker.ts. kernel=native:
+   * started only if a job is sent to it (mainNativeBg LazyKernel — the doc kernel does the work; export still uses it).
+   */
+  bgKernel = new mb.LazyKernel(kernelMode() === "native");
   /** Move/rotate gizmo session; with `edges` it moves those edges (reshaping their solids) instead of whole bodies. */
   /** The move / rotate gizmo session; `frame`: a move along turned axes (G / Shift+G on a round or slanted edge: Z along its circle's axis / along the edge). */
   private xf: { mode: "translate" | "rotate"; ids: number[]; pivot?: V3; frame?: GizmoFrame; edges?: SelItem[]; guide?: number } | null = null;
@@ -3282,12 +3286,38 @@ export class App implements ToolHost {
       return out;
     };
     const native = nativeBodies() && picked.some((b) => mn.goesNative(b.shape));
+    // (kernel=native: the letters' far ends' moves asked for now — the instant preview from the first frame on)
+    if (native) {
+      await Promise.all([...tops].map(([id, faces]) => {
+        const s = this.doc.get(id)?.shape;
+        return s && mn.goesNative(s) ? nx.movesAsync(s, faces).catch(() => null) : null;
+      }));
+      if (this.doc.version !== version) return;
+    }
     const n = picked.length;
-    this.startOp({
+    const spec: OpSpec = {
       title: `Push / Pull (${n} letter${n > 1 ? "s" : ""})`,
       panelOnTab: true,
       label: "Push/Pull",
       fields: [{ key: "d", label: "Distance (mm)", value: 0.2, step: 1 }],
+      // (kernel=native: the instant preview — else the doc kernel's letters, not kernel.ts's —, the letters made there on Apply)
+      computeAsync: native ? async ({ d }) => {
+        if (-d >= thick - 1e-6) throw new Error(`Push/Pull: the text is ${+thick.toFixed(3)} mm thick — it can't be pushed in that far`);
+        this.pushPullDims(tops, d);
+        const instant = this.dragPushPull(tops, d);
+        const ghost = instant ? new Map<number, Shape>() : ((await remadeNative(d)) ?? new Map<number, Shape>());
+        return this.nativeOutcome({
+          ghost,
+          drawn: instant,
+          commitAsync: async () => {
+            const version = this.doc.version;
+            const shapes = (await remadeNative(d)) ?? (await this.nativeShapeMap(remade(d)));
+            if (this.doc.version !== version) return null;
+            this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Push/Pull");
+            return { select: [...shapes.keys()] };
+          },
+        });
+      } : undefined,
       compute: ({ d }) => {
         if (-d >= thick - 1e-6) throw new Error(`Push/Pull: the text is ${+thick.toFixed(3)} mm thick — it can't be pushed in that far`);
         this.pushPullDims(tops, d);
@@ -3297,18 +3327,6 @@ export class App implements ToolHost {
           this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Push/Pull");
           return { select: [...shapes.keys()] };
         };
-        // (kernel=native: Apply makes the letters in the doc kernel — the preview, if not instant, is kernel.ts's)
-        if (native) {
-          return this.nativeOutcome({
-            ghost,
-            drawn: instant,
-            commitAsync: async () => {
-              const version = this.doc.version;
-              const shapes = (await remadeNative(d)) ?? (await this.nativeShapeMap(remade(d)));
-              return this.doc.version === version ? put(shapes) : null;
-            },
-          });
-        }
         return {
           ghost,
           drawn: instant,
@@ -3321,7 +3339,8 @@ export class App implements ToolHost {
         return this.dragPushPull(tops, d);
       },
       drag: axis ? { origin: axis.center, dir: axis.normal, key: "d" } : undefined,
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
   /** Several faces (on one or more solids) and/or flat face objects, one distance. */
@@ -6343,7 +6362,8 @@ export class App implements ToolHost {
     // it takes a moment; many or heavy solids (a circular copy's 17 sweeps: ~3 s) counted in it. Without the background
     // kernel: heavy ones behind the dialog, the rest right here.
     const solids = bodies.filter((b) => b.kind !== "face");
-    this.runBusy(solids.length > 0 && (this.bgKernel.ready || this.heavy(solids)), `Cutting ${many(ids.length, "object")}…`, (say) => this.cutBodies(ids, line, say, turn));
+    // (kernel=native: cut in the doc kernel — behind the dialog as with the background kernel; Stop stops the doc kernel)
+    this.runBusy(solids.length > 0 && (this.bgKernel.ready || nativeBodies() || this.heavy(solids)), `Cutting ${many(ids.length, "object")}…`, (say) => this.cutBodies(ids, line, say, turn));
   }
 
   private async cutBodies(ids: number[], line: CutLine, say: ((text: string) => Promise<void>) | null, turn = 0): Promise<void> {
@@ -6549,7 +6569,7 @@ export class App implements ToolHost {
     // kernel working beside it ended too)
     let stopped = false;
     // (native bodies: a doc-kernel step under way stopped too — it restarts, its shapes restored as they're used)
-    const busy = this.showBusy(text, this.bgKernel.ready ? () => ((stopped = true), this.bgKernel.cancel(), mn.nativeBusy() && docCancel(), onStop?.()) : null);
+    const busy = this.showBusy(text, this.bgKernel.ready || nativeBodies() ? () => ((stopped = true), this.bgKernel.cancel(), mn.nativeBusy() && docCancel(), onStop?.()) : null);
     const painted = () => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0)));
     const say = (t: string) => {
       busy.say(t);
@@ -7554,6 +7574,9 @@ export class App implements ToolHost {
    * it under the cursor (or at its middle) — or, with nothing like that selected, on the ground; in the Front / Right view
    * (or Back / Left: keys 1 / 3, V): on the upright plane through the origin facing the view. Done adds the closed outlines as flat faces.
    */
+  /** Sketch (K) on a native body's curved face: the touching plane the doc kernel gave (startSketch asks, then runs again). */
+  private tangentPending: { shape: unknown; faceId: number; t: { frame: Frame; at: V3 } | null } | null = null;
+
   private startSketch(): void {
     // Face objects / paths selected (whole objects): edit them in the sketch.
     const objs = this.selection.map((x) => (x.kind === "body" ? this.doc.get(x.body) : undefined));
@@ -7596,11 +7619,29 @@ export class App implements ToolHost {
         return;
       }
       const flat = nf && !(nf instanceof Error) && nf.frame ? nf : null;
-      let f = flat ? flat.frame : planarFaceFrame(b.shape, faceId), at: V3 | undefined;
+      // (kernel=native, a curved face: its facts came — no frame —, the touching plane asked for below)
+      const nfacts = native && nf && !(nf instanceof Error) ? nf : null;
+      let f = flat ? flat.frame : nfacts ? null : planarFaceFrame(b.shape, faceId), at: V3 | undefined;
       if (!f) {
         // A curved face: the flat plane touching it where the cursor is on it (else at its middle).
         const hit = this.viewport.pick(this.pointer.x, this.pointer.y, "face");
-        const t = tangentFaceFrame(b.shape, faceId, hit && hit.body === b.id && hit.id === faceId ? (hit.point.toArray() as V3) : undefined);
+        const near = hit && hit.body === b.id && hit.id === faceId ? (hit.point.toArray() as V3) : undefined;
+        let t: { frame: Frame; at: V3 } | null;
+        if (nfacts) {
+          // (kernel=native: the doc kernel's — mainNativeBg tangentFrame —, then K again with it)
+          const pre = this.tangentPending;
+          this.tangentPending = null;
+          if (pre && pre.shape === b.shape && pre.faceId === faceId) t = pre.t;
+          else {
+            const sel = this.selection;
+            void mb.tangentFrame(b.shape as Shape, faceId, near).then((t) => {
+              if (this.selection !== sel || this.tool instanceof SketchTool) return;
+              this.tangentPending = { shape: b.shape, faceId, t };
+              this.startSketch();
+            }, (e) => this.fail(e));
+            return;
+          }
+        } else t = tangentFaceFrame(b.shape, faceId, near);
         if (!t) return this.toast("Sketch: select a flat face — or nothing, to sketch on the ground", "error");
         ({ frame: f, at } = t);
         curved = true;
@@ -7612,7 +7653,7 @@ export class App implements ToolHost {
       center = v(at ?? (flat ? flat.center : faceAxis(b.shape, faceId)?.center) ?? f.origin);
       what = b.kind === "face" ? `"${b.name}"` : `a ${curved ? "curved " : ""}face of "${b.name}"`;
       // (the view shows the face and a little round it — not every body: in a city, the face was a speck far away)
-      const fb = flat ? flat.box : findFace(b.shape, faceId)?.boundingBox.bounds;
+      const fb = flat ? flat.box : nfacts ? nfacts.box : findFace(b.shape, faceId)?.boundingBox.bounds;
       if (fb) viewRadius = Math.hypot(fb[1][0] - fb[0][0], fb[1][1] - fb[0][1], fb[1][2] - fb[0][2]) / 2 + center.distanceTo(v(fb[0]).add(v(fb[1])).multiplyScalar(0.5));
     }
     this.endInteractions();
@@ -11986,8 +12027,11 @@ export class App implements ToolHost {
    * it), given to the shape — null if it can't be (meshed here then).
    */
   private async meshInBackground(shape: Shape): Promise<Tessellation | null> {
-    // (a native body read on open: its replicad shape's mesh, which open's jobs make — else a job on its BREP text)
-    if (isNShape(shape)) return hasReplicad(shape) ? this.meshInBackground(mn.replicadOf(shape)) : mn.meshLater(shape, (brep) => this.bgKernel.run({ op: "mesh", brep }).then((r) => r.mesh), () => this.bgKernel.ready);
+    // (a native body read on open: its replicad shape's mesh, which open's jobs make — else the doc kernel's display
+    // mesh of it: mainNativeBg meshLaterNative, no background kernel)
+    if (isNShape(shape)) return mb.meshLaterNative(shape);
+    // (kernel=native, a replicad shape: meshed here — the background kernel isn't started for it)
+    if (!this.bgKernel.started) return null;
     for (let k = 0; k < 600 && !this.bgKernel.ready; k++) await new Promise((r) => setTimeout(r, 50));
     if (!this.bgKernel.ready) return null;
     const brep = serializeShape(shape);
@@ -12260,7 +12304,8 @@ export class App implements ToolHost {
   async importStepData(data: Uint8Array, base: string): Promise<void> {
     try {
       // Read in the background kernel (with the display meshes): the app stays live while a big file loads
-      const shapes = this.bgKernel.ready ? (this.toast("Reading the STEP file…"), (await this.bgKernel.run({ op: "importStep", data })).solids.map(solidFrom)) : await importStep(data);
+      // (kernel=native: read by the doc kernel — native bodies; mainNativeBg importedStep)
+      const shapes = nativeBodies() ? (this.toast("Reading the STEP file…"), await mb.importedStep(data)) : this.bgKernel.ready ? (this.toast("Reading the STEP file…"), (await this.bgKernel.run({ op: "importStep", data })).solids.map(solidFrom)) : await importStep(data);
       const bodies = shapes.map((s) => this.doc.makeBody(s, base));
       this.doc.commit([...this.doc.bodies, ...bodies], "Import STEP");
       this.viewport.fit();

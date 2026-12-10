@@ -4,7 +4,7 @@
  * kernel — ShapeRefs with their display meshes (a moved copy's moved from its source's in place, no meshing).
  * Callers check `goesNative` first; kernel=wasm they run kernel.ts as before.
  */
-import { isMesh, isWire, type Geom, type Shape, type Tessellation, type Tip, type V3 } from "./kernel";
+import { isMesh, isWire, type Geom, type Shape, type Tip, type V3 } from "./kernel";
 import { call, info } from "./kernelClient";
 import * as kn from "./kernelApi.gen";
 import { FULL_SOON_FACES, bodyWant, drop, idAt, isNShape, movedMesh, nativeBodies, nativeText, nativeView, nshape, nshapeOf, nshapes, placeOf, refFor, rotation } from "./mainNative";
@@ -146,34 +146,6 @@ export function movedIdsAny(from: Shape, to: Shape): { faces: Map<number, number
 
 /** The face count of a body shape (no replicad lists made for a native one). */
 export const faceCount = (s: Shape): number => nativeView(s)?.info.counts.faces ?? s.faces.length;
-
-/**
- * A native body's real display mesh (its doc-kernel mesh was a stand-in: heavy) made by a job kernel from its BREP
- * text (main.ts meshInBackground), ids by place → the body's ids. Kept: asked again, given at once.
- */
-const lateMeshes = new WeakMap<object, Promise<Tessellation | null>>();
-export function meshLater(shape: Shape, job: (brep: string) => Promise<Tessellation>, ready: () => boolean): Promise<Tessellation | null> {
-  let p = lateMeshes.get(shape);
-  if (!p) {
-    p = (async () => {
-      for (let k = 0; k < 600 && !ready(); k++) await new Promise((r) => setTimeout(r, 50));
-      const text = nativeText(shape);
-      if (!ready() || text === undefined) return null;
-      try {
-        const m = await job(text);
-        return {
-          faces: { ...m.faces, faceGroups: m.faces.faceGroups.map((g) => ({ ...g, faceId: idAt(shape, "face", g.faceId) })) },
-          edges: { ...m.edges, edgeGroups: m.edges.edgeGroups.map((g) => ({ ...g, edgeId: idAt(shape, "edge", g.edgeId) })) },
-        };
-      } catch {
-        lateMeshes.delete(shape);
-        return null;
-      }
-    })();
-    lateMeshes.set(shape, p);
-  }
-  return p;
-}
 
 export { drop, placeOf, idAt, refFor };
 

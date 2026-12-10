@@ -23,9 +23,16 @@
  * Loft (wall + bulge, smooth through three, from a solid's face), Loft face (smooth), Scrape, Split face along a guide,
  * text placement (natively against kernel.ts's), Edit in sketch (a face object, a path) and Sketch on a solid's face
  * opened and closed — then the bodies' report and how many replicad views of native bodies were made on the way.
+ *
+ * `bg<stem>` (batch 5: what the background kernel did): Punch on 6 solids (heavy: the background job before), Scale
+ * unevenly (curved), STEP import, Sketch on a curved face (the touching plane natively against kernel.ts's), pushed
+ * text pushed again (drag frames: the instant preview), Array / Circular copies (their full facts moved from the
+ * source's — no background full info each — against the doc kernel's own), a heavy solid's display mesh (a bolt:
+ * the doc kernel's instead of a background job's) — then the bodies' report; every mode ends with a BGTRACE line
+ * (background-kernel starts / jobs: kernel=native 0 / 0).
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape } from "./kernel";
+import { lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape, type V3 } from "./kernel";
 import { measureArea, measureVolume } from "replicad";
 import { isNative, nativeReady } from "./kernelClient";
 import { replicadOf, stats } from "./mainNative";
@@ -38,6 +45,17 @@ const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
 
 export async function mainSelftest(app: any, out: string): Promise<void> {
   await nativeReady();
+  try {
+    await runMode(app, out);
+  } finally {
+    // (batch 5: what the background kernel did — kernel=native none expected)
+    const { bgTrace } = await import("./mainNativeBg");
+    log(`BGTRACE ${JSON.stringify({ mode: isNative() ? "native" : "wasm", started: app.bgKernel.started, ...bgTrace })}`);
+  }
+}
+
+async function runMode(app: any, out: string): Promise<void> {
+  if (out.startsWith("bg")) return bgJobs(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out === "probe") return probe(app);
   if (out === "bench") return bench(app);
   if (out === "editbench") return editBench(app).catch((e) => log(`FAIL ${e?.message ?? e}`));
@@ -46,7 +64,7 @@ export async function mainSelftest(app: any, out: string): Promise<void> {
   if (out.startsWith("copy")) return copies(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("holes")) return holes(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("sweep")) return sweeps(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`start (${mode})`);
   const times: Record<string, number> = {};
@@ -224,7 +242,7 @@ async function edgesAt(b: any, z: number): Promise<number[]> {
 }
 
 async function edit(app: any, out: string): Promise<void> {
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`edit start (${mode})`);
   const times: Record<string, number> = {}, drags: Record<string, unknown> = {};
@@ -379,7 +397,7 @@ async function dragBench(app: any, key: string, values: number[], set: (k: strin
 async function editBench(app: any): Promise<void> {
   for (let k = 0; k < 400 && !app.doc.bodies.length; k++) await sleep(50);
   await sleep(2000);
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   const { nativeView } = await import("./mainNative");
   const faces = (b: any) => nativeView(b.shape)?.info.counts.faces ?? (b.kind === "solid" ? b.shape.faces.length : 0);
@@ -434,7 +452,7 @@ async function editBench(app: any): Promise<void> {
 // ---------------------------------------------------------------- copy (batch 3)
 
 async function copies(app: any, out: string): Promise<void> {
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`copy start (${mode})`);
   const times: Record<string, number> = {};
@@ -547,7 +565,7 @@ async function copies(app: any, out: string): Promise<void> {
 // ---------------------------------------------------------------- holes (batch 3's leftovers)
 
 async function holes(app: any, out: string): Promise<void> {
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`holes start (${mode})`);
   const times: Record<string, number> = {};
@@ -680,7 +698,7 @@ async function holes(app: any, out: string): Promise<void> {
 }
 
 async function sweeps(app: any, out: string): Promise<void> {
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`sweep start (${mode})`);
   const K = await import("./kernel");
@@ -817,7 +835,7 @@ async function sweeps(app: any, out: string): Promise<void> {
 async function copyBench(app: any): Promise<void> {
   for (let k = 0; k < 400 && !app.doc.bodies.length; k++) await sleep(50);
   await sleep(2000);
-  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   const { nativeView } = await import("./mainNative");
   const faces = (b: any) => nativeView(b.shape)?.info.counts.faces ?? (b.kind === "solid" ? b.shape.faces.length : 0);
@@ -883,5 +901,178 @@ async function copyBench(app: any): Promise<void> {
   await op("circular6", [big.id], () => app.run("edit.circular", false), { n: 6, angle: 360, axis: 2, turn: 1 });
   const { copyStats } = await import("./mainNativeArray");
   log(`COPYBENCH ${JSON.stringify({ mode, copyCallMs: Math.round(copyStats.callMs), body: big.name, faces: faces(big), bodies: app.doc.bodies.length, times, ops: opStats, views: stats.views, viewMs: Math.round(stats.viewMs) })}`);
+  log("done");
+}
+
+// ---------------------------------------------------------------- bg (batch 5)
+
+async function bgJobs(app: any, out: string): Promise<void> {
+  let where = "";
+  try {
+    await bgSession(app, out, (w) => (where = w));
+  } catch (e: any) {
+    throw new Error(`${where}: ${e?.message ?? e}`);
+  }
+}
+
+async function bgSession(app: any, out: string, at_: (where: string) => void): Promise<void> {
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  log(`bg start (${mode})`);
+  const K = await import("./kernel");
+  const mb = await import("./mainNativeBg");
+  const ma = await import("./mainNativeArray");
+  const { nativeView, nshape, bodyWant } = await import("./mainNative");
+  const kc = await import("./kernelClient");
+  const times: Record<string, number> = {}, checks: Record<string, unknown> = {};
+  const byName = (n: string) => app.doc.bodies.find((b: any) => b.name === n);
+  const ofGroup = (g: string) => app.doc.bodies.filter((b: any) => b.group === g);
+  const settle = async (v: number, max = 3000) => {
+    for (let k = 0; k < max && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+  };
+  const step = async (name: string, f: () => unknown, max = 3000) => {
+    const v = app.doc.version, t0 = performance.now();
+    at_(name);
+    await f();
+    await settle(v, max);
+    times[name] = Math.round(performance.now() - t0);
+    if (app.doc.version === v) log(`step ${name}: no change ${app.op ? `(panel: ${app.opPanel?.querySelector(".op-error")?.textContent})` : ""}`);
+  };
+  const make = async (f: () => unknown): Promise<any> => {
+    const v = app.doc.version;
+    await f();
+    await settle(v);
+    return app.doc.bodies.at(-1);
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (!i) throw new Error(`no field ${key}`);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const select = (ids: number[], kind = "body", faces: number[] = []) => {
+    app.setMode(kind);
+    app.setSelection(ids.map((id, i) => ({ kind, body: id, id: faces[i] ?? 0 })));
+  };
+  const op = async (name: string, ids: number[], start: () => void, set: Record<string, number>) => {
+    select(ids);
+    await step(name, async () => {
+      start();
+      for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+      if (!app.op) throw new Error(`${name}: the panel didn't open`);
+      for (const [k, x] of Object.entries(set)) setField(k, x);
+      await sleep(150);
+      await app.applyOpWhenReady();
+    });
+    app.endInteractions?.();
+  };
+  const at = (z: number): Frame => ({ ...Z, origin: [0, 0, z] });
+
+  // Punch: a circle on each of 6 boxes' tops — 6 hosts: heavy (the background kernel's job before)
+  const boxes: any[] = [], circles: any[] = [];
+  for (let i = 0; i < 6; i++) {
+    boxes.push(await make(() => app.finish(makeBox(Z, [i * 30, 0, 10], 20, 20, 20), "Box", "solid")));
+    circles.push(await make(() => app.finish(makeCircleFace(at(30), [i * 30 + 3, 2, 30], 3 + i * 0.5), "Circle", "face")));
+  }
+  select(circles.map((c) => c.id));
+  await step("punch_heavy", () => app.opPunch());
+  // Scale unevenly: a cylinder (curved: the background kernel's "scale" job before)
+  const cyl = await make(() => app.finish(makeCylinder(Z, [0, 60, 0], 5, 12), "Cylinder", "solid"));
+  await op("scale_uneven", [cyl.id], () => app.opScale(), { x: 150, y: 100, z: 80 });
+  // STEP import (a file kernel.ts writes)
+  const step1 = new Uint8Array(await K.exportStep([{ shape: makeBox(Z, [0, -60, 10], 10, 10, 10), name: "a" }, { shape: makeSphereAt([30, -60, 10], 5), name: "b" }, { shape: makeCone(Z, [60, -60, 0], 5, 2, 8), name: "c" }]));
+  await step("import_step", () => app.importStepData(step1, "Imported"));
+  // Sketch (K) on a curved face: a cylinder's wall
+  at_("sketch_curved");
+  const wall = await make(() => app.finish(makeCylinder(Z, [-40, 60, 0], 6, 10), "Cylinder", "solid"));
+  const wallFace = await faceOfType(wall, "CYLINDRE");
+  {
+    select([wall.id], "face", [wallFace]);
+    const t0 = performance.now();
+    app.startSketch();
+    for (let k = 0; k < 500 && app.tool?.name !== "Sketch"; k++) await sleep(10);
+    times.sketch_curved = Math.round(performance.now() - t0);
+    checks.sketch_curved = app.tool?.name === "Sketch" ? "open" : "NOT OPEN";
+    app.endSketch();
+  }
+  // Pushed text pushed again: drag frames (the instant preview natively), then Apply
+  at_("text_repush");
+  {
+    const src = { text: "Ab1", font: "", height: 10, align: "left", letterSpacing: 0, lineSpacing: 1.2, frame: { origin: [0, 120, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] } } as any;
+    if (!isNative() && !K.textFontReady()) await K.loadTextFont();
+    const { textLettersNative } = await import("./mainNativeEdit");
+    const letters = (isNative() ? await textLettersNative(src, 2.5, false) : K.textLetters(src, 2.5, false)) as Shape[];
+    const v = app.doc.version;
+    const bodies = letters.map((l, i) => ({ ...app.doc.makeBody(l, `Letter ${i + 1}`), text: src, group: "Text Ab1" }));
+    app.doc.commit([...app.doc.bodies, ...bodies], "Text");
+    await settle(v);
+    select(ofGroup("Text Ab1").map((b: any) => b.id));
+    const v2 = app.doc.version, t0 = performance.now();
+    await app.pushTextAgain();
+    for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+    times.text_repush_open = Math.round(performance.now() - t0);
+    if (app.op) {
+      checks.text_repush_drag = await dragBench(app, "d", [0.4, 0.8, 1.2, 1.6, 2.0, 1.5, 1.0], setField);
+      setField("d", 1);
+      await sleep(150);
+      const t1 = performance.now();
+      await app.applyOpWhenReady();
+      await settle(v2);
+      times.text_repush_apply = Math.round(performance.now() - t1);
+    } else log("text re-push: the panel didn't open");
+    app.endInteractions?.();
+  }
+  // Copies: their full facts moved from the source's (kernel=native) — checked against the doc kernel's own
+  at_("copies");
+  const src1 = await make(() => app.finish(makePolygonPrism(Z, [0, 160, 0], 4, 6, 0, 8), "Polygon", "solid"));
+  if (isNative()) await kc.info(nativeView(src1.shape)!.root);
+  await op("array4", [src1.id], () => app.run("edit.array", false), { n: 4, gap: 5, total: 0, dir: 0 });
+  const src2 = await make(() => app.finish(makeCylinder(Z, [40, 200, 0], 3, 12), "Cylinder", "solid"));
+  if (isNative()) await kc.info(nativeView(src2.shape)!.root);
+  await op("circular4", [src2.id], () => app.run("edit.circular", false), { n: 4, angle: 360, axis: 2, turn: 1 });
+  if (isNative()) {
+    const copies = [...ofGroup(byName(src1.name).group), ...ofGroup(byName(src2.name).group)].filter((b: any) => b.id !== src1.id && b.id !== src2.id);
+    let full = 0, worst = 0;
+    for (const c of copies) {
+      const v = nativeView(c.shape)!;
+      if (v.full) full++;
+      const [bb, mp] = await Promise.all([kc.call<[V3, V3]>("bounds", [v.root]), kc.call<{ volume: number; area: number }>("massProps", [v.root])]);
+      const box = v.info.bbox!;
+      for (let k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(bb[0][k] - box[0][k]), Math.abs(bb[1][k] - box[1][k]));
+      worst = Math.max(worst, Math.abs(mp.volume - v.info.volume!) / mp.volume, Math.abs(mp.area - v.info.area!) / mp.area);
+    }
+    checks.copies = { n: copies.length, fullAtOnce: full, fullMoved: ma.copyStats.fullMoved, worstDiff: worst };
+  }
+  // A heavy solid (a bolt's thread): its display mesh from the doc kernel (a background job before)
+  at_("heavy_mesh");
+  {
+    const o = { size: K.METRIC_SIZES[2], length: 16, thread: 12, clearance: 0.2 };
+    const t0 = performance.now();
+    const bolt = isNative() ? await nshape(await kc.call("boltSolid", [o.size.name, o.length, o.thread, o.clearance, [100, 100, 0]], bodyWant(0))) : K.boltSolid(o, [100, 100, 0]);
+    await make(() => app.finish(bolt, "Bolt", "solid"));
+    for (let k = 0; k < 6000 && app.viewport.standIns.length; k++) await sleep(10);
+    times.heavy_mesh = Math.round(performance.now() - t0);
+    checks.heavy_mesh = { standIns: app.viewport.standIns.length, ...(isNative() ? { doc: mb.heavyMeshStats } : {}) };
+  }
+  const views = stats.views;
+  // (the touching plane natively against kernel.ts's on the replicad view — after counting views)
+  if (isNative()) {
+    const wb = byName(wall.name);
+    const got = await mb.tangentFrame(wb.shape, wallFace, [-34, 60, 5]);
+    const want = K.tangentFaceFrame(replicadOf(wb.shape) as Shape, wallFace, [-34, 60, 5]);
+    const f6 = (t: any) => t && JSON.stringify({ o: t.frame.origin.map(r6), x: t.frame.x.map(r6), z: t.frame.z.map(r6), at: t.at.map(r6) });
+    checks.tangent = { native: f6(got), same: f6(got) === f6(want) };
+  }
+  const rep = report(app);
+  const path = `${out.slice(2)}-${mode}.yddd`;
+  await app.saveTo(path);
+  await app.openFrom(path);
+  await sleep(300);
+  const reopened = report(app);
+  log(JSON.stringify({ mode, times, checks, ops: opStats, replicadViews: views, reopenSame: JSON.stringify(rep) === JSON.stringify(reopened) }));
+  rep.forEach((b: unknown, i: number) => log(`BG bodies ${i} ${JSON.stringify(b)}`));
   log("done");
 }
