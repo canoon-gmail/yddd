@@ -104,6 +104,20 @@ const trace = (): boolean => {
   }
 };
 
+/**
+ * yddd.nativeTrace = 1 (kernel=native): document.ts's steps logging the solids / faces in them that are replicad shapes,
+ * not native bodies — made by a path not native yet (each logged once, with where the step came from).
+ */
+const tracedReplicad = new WeakSet<object>();
+export function traceReplicadBodies(bodies: readonly { kind: string; name: string; shape: unknown }[], label: string): void {
+  if (!nativeBodies() || !trace()) return;
+  for (const b of bodies) {
+    if ((b.kind !== "solid" && b.kind !== "face") || !b.shape || typeof b.shape !== "object" || states.has(b.shape) || tracedReplicad.has(b.shape)) continue;
+    tracedReplicad.add(b.shape);
+    console.warn(`[kernel] replicad body in a native document: "${b.name}" (${label}) ${new Error().stack}`);
+  }
+}
+
 /** The replicad shape of a stand-in, read now if it wasn't (see the top). */
 function realOf(st: State): Shape {
   if (st.real) return st.real;

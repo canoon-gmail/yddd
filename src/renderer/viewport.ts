@@ -20,6 +20,7 @@ import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, ne
 import { imageUrl } from "./picture";
 import { twinView } from "./kernelClient";
 import { isNShape } from "./mainNative";
+import { knownBox } from "./mainNativeOps";
 import { pictureUVs as kernelPictureUVs } from "./kernelApi.gen";
 import { isEdgeRef, isFaceRef, isShapeRef, type ShapeRef } from "./shapeRef";
 
@@ -882,6 +883,12 @@ export class Viewport {
     let ms = 0;
     for (const s of shapes) {
       if (shown.has(s) || rigidSource(s, (x) => shown.has(x))) continue;
+      // (a native body: from its facts — its display mesh is the doc kernel's, made already unless a stand-in)
+      const nat = isNShape(s) ? twinView(s) : null;
+      if (nat) {
+        ms += nat.mesh && !nat.mesh.standIn ? 0 : nat.info.heavy && this.meshLater ? 200 : nat.info.counts.faces * 2;
+        continue;
+      }
       if (this.meshLater && needsBackgroundMesh(s)) {
         ms += 200; // (a stand-in now: see sync)
         continue;
@@ -1192,7 +1199,7 @@ export class Viewport {
       const nat = moved ? null : nativeOf(body);
       const natMesh = nat?.mesh && (!nat.mesh.standIn || this.meshLater) ? (nat.tessellation() as unknown as Tessellation) : null;
       // Heavy to mesh (a thread: ~5 s): a quick stand-in now, the real mesh made in the background, swapped in after
-      const later = !moved && !!this.meshLater && (natMesh ? !!nat!.mesh!.standIn : needsBackgroundMesh(body.shape));
+      const later = !moved && !!this.meshLater && (natMesh ? !!nat!.mesh!.standIn : nat ? nat.info.heavy : needsBackgroundMesh(body.shape));
       if (existing) {
         this.disposeView(existing);
         this.keep(existing);
@@ -4270,9 +4277,12 @@ export class Viewport {
       // box a little lopsided — the gizmo 0.0045 mm off the axis, snapped onto a sphere's centre it stayed that far off
       // and the union then lost the sphere; a mesh body: its triangles' box; a path has no surface: its own bounds)
       const one = new THREE.Box3();
-      if (v.body.kind === "mesh") one.setFromObject(v.mesh);
+      // (a native body: its box from the doc kernel — full facts', or asked for before by main.ts startTransform; not
+      // there yet — never so from main.ts — its triangles', rather than its replicad shape made)
+      const nbox = v.body.kind !== "mesh" && isNShape(v.body.shape) ? knownBox(v.body.shape) : null;
+      if (v.body.kind === "mesh" || (isNShape(v.body.shape) && !nbox)) one.setFromObject(v.mesh);
       else {
-        const [lo, hi] = this.exactOf(v.body, true)!.boundingBox.bounds;
+        const [lo, hi] = nbox ?? this.exactOf(v.body, true)!.boundingBox.bounds;
         one.set(new THREE.Vector3(...lo), new THREE.Vector3(...hi));
       }
       box.union(one);

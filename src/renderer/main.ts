@@ -6964,16 +6964,27 @@ export class App implements ToolHost {
       this.toast(`${mode === "translate" ? "Move" : "Rotate"}: select one or more solids first`, "error");
       return;
     }
-    this.xf = { mode, ids, pivot, frame };
+    const xf = (this.xf = { mode, ids, pivot, frame });
     const turnedHint = (d: V3) => {
       const [x, y, z] = this.viewport.toGizmoAxes(d).map((n) => +n.toFixed(3));
       const steps = this.snap > 0 ? this.viewport.stepTip(`${this.snap} mm steps`) : "free";
       const off = x || y ? ` (off the axis: X ${x}, Y ${y})` : "";
       return `Slide along the dashed axis: drag the blue arrow (${steps}) · moved ${z} mm${off} · Tab: type mm · Enter/Esc: done`;
     };
-    this.viewport.startTransform(mode, ids, this.snap, (r) => this.applyTransform(r), pivot, frame ? (d) => this.hint(turnedHint(d)) : undefined, frame);
-    this.renderToolbarState();
-    this.hint(frame ? turnedHint([0, 0, 0]) : `${mode === "translate" ? "Move" : "Rotate"}: drag the gizmo handles (${this.viewport.snapTip("grid / 5° / points")})${mode === "translate" ? " · click a round or slanted edge: slide along its axis / the edge" : " · Shift: turn finely"} · Tab: type exact values · Enter/Esc: done`);
+    const show = () => {
+      this.viewport.startTransform(mode, ids, this.snap, (r) => this.applyTransform(r), pivot, frame ? (d) => this.hint(turnedHint(d)) : undefined, frame);
+      this.renderToolbarState();
+      this.hint(frame ? turnedHint([0, 0, 0]) : `${mode === "translate" ? "Move" : "Rotate"}: drag the gizmo handles (${this.viewport.snapTip("grid / 5° / points")})${mode === "translate" ? " · click a round or slanted edge: slide along its axis / the edge" : " · Shift: turn finely"} · Tab: type exact values · Enter/Esc: done`);
+    };
+    // (native bodies: their exact boxes from the doc kernel first — the gizmo sits on them; big ones' full facts
+    // aren't asked for, and their replicad shapes aren't made for it — the gizmo shown when they've come)
+    const unboxed = nativeBodies() ? ids.map((id) => this.doc.get(id)).filter((b) => !!b && b.kind !== "mesh" && isNShape(b.shape) && !mn.knownBox(b.shape)) : [];
+    if (unboxed.length) {
+      const version = this.doc.version;
+      void Promise.all(unboxed.map((b) => mn.boundsAsync(b!.shape as Shape))).then(() => this.xf === xf && this.doc.version === version && show(), (e) => this.fail(e));
+      return;
+    }
+    show();
   }
 
   /** G with edges selected: drag them with the gizmo, reshaping their (flat-faced) solids. */
@@ -9482,6 +9493,15 @@ export class App implements ToolHost {
     if (!change && paths.length === 1 && ids.length > 1) return this.opPathArray(ids.filter((id) => id !== paths[0]), paths[0]);
     if (!ids.length && !change) return this.waitForArrayObjects();
     if (!ids.length) return this.toast("Array copy: select objects first (Solid mode, key 1)", "error");
+    // (native bodies: the group's boxes / probe points first — arrayToChange reads them)
+    if (nativeBodies()) {
+      const g = this.doc.get(ids[0])?.group;
+      const shapes = this.doc.bodies.filter((b) => ids.includes(b.id) || (!!g && b.group === g)).map((b) => b.shape);
+      if (!ma.factsReady(shapes)) {
+        const version = this.doc.version;
+        return void ma.prepAsync(shapes).then(() => this.doc.version === version && this.arrayCopy(change), (e) => this.fail(e));
+      }
+    }
     const rec = this.arrayToChange(ids);
     if (change && typeof rec === "string") return this.toast(rec, "error");
     if (change && !rec) return this.toast("Change the array: select an array's whole group (click its name in the Bodies panel)", "error");
@@ -9577,6 +9597,9 @@ export class App implements ToolHost {
     if (rec.copies.length !== slots.length || members.length !== made.size || members.some((id) => !made.has(id))) {
       return why("objects were added to it or taken out");
     }
+    // (native bodies whose boxes / probe points aren't here yet — asked for on each change, onDocChangeNow: not known
+    // for now, rather than their replicad shapes made)
+    if (nativeBodies() && !ma.factsReady(members.map((id) => this.doc.get(id)?.shape))) return null;
     if (rec.circular) return this.circularShift(rec) ? rec : why("an object in it was moved or edited on its own");
     if (!this.copiesInPlace(rec)) {
       const { point } = this.arrayPlacement(rec);
@@ -10275,15 +10298,27 @@ export class App implements ToolHost {
   private onDocChangeNow(): void {
     // (kernel=native: the array / circular copies' boxes and probe points asked for now — the Bodies panel, Cut and
     // linked copies read them synchronously; mainNativeArray)
+    // (until they come, what reads them waits — no replicad shape made for them: an opened file's copies are linked
+    // then, the Bodies panel / properties drawn again)
+    let factsLater = false;
     if (nativeBodies() && this.doc.arrays.length) {
-      void ma.prepAsync(this.doc.arrays.flatMap((r) => [...r.sources, ...r.copies]).flatMap((id) => {
+      const shapes = this.doc.arrays.flatMap((r) => [...r.sources, ...r.copies]).flatMap((id) => {
         const b = this.doc.get(id);
         return b && isNShape(b.shape) ? [b.shape] : [];
-      })).catch((e) => console.warn("array facts:", e));
+      });
+      factsLater = !ma.factsReady(shapes);
+      const version = this.doc.version, link = factsLater && this.justLoaded;
+      void ma.prepAsync(shapes).then(() => {
+        if (!factsLater || this.doc.version !== version) return;
+        if (link) this.linkArrayCopies();
+        this.arrayGroupCache.version = -1;
+        this.renderOutliner();
+        this.renderProps();
+      }).catch((e) => console.warn("array facts:", e));
     }
     if (this.justLoaded) {
       this.justLoaded = false;
-      this.linkArrayCopies();
+      if (!factsLater) this.linkArrayCopies();
       // (other copies — moved, turned, scaled: drawn from one mesh; the history's too, after the model's own: a step
       // undone / redone that only moved a solid draws it from the one on screen)
       // (native bodies aren't: their meshes are the doc kernel's)
@@ -12031,7 +12066,8 @@ export class App implements ToolHost {
   private async meshInBackground(shape: Shape): Promise<Tessellation | null> {
     // (a native body read on open: its replicad shape's mesh, which open's jobs make — else the doc kernel's display
     // mesh of it: mainNativeBg meshLaterNative, no background kernel)
-    if (isNShape(shape)) return mb.meshLaterNative(shape);
+    // (moved / copied while its source's was still being made: the source's moved — mainNativeOps lateMesh)
+    if (isNShape(shape)) return mn.lateMesh(shape, mb.meshLaterNative);
     // (kernel=native, a replicad shape: meshed here — the background kernel isn't started for it)
     if (!this.bgKernel.started) return null;
     for (let k = 0; k < 600 && !this.bgKernel.ready; k++) await new Promise((r) => setTimeout(r, 50));

@@ -32,16 +32,25 @@
  * (background-kernel starts / jobs: kernel=native 0 / 0).
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape, type V3 } from "./kernel";
+import { deserialize, lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape, type V3 } from "./kernel";
 import { measureArea, measureVolume } from "replicad";
 import { isNative, nativeReady } from "./kernelClient";
-import { replicadOf, stats } from "./mainNative";
+import { isNShape, nativeText, placeOf, replicadOf, stats } from "./mainNative";
 import { opStats } from "./mainNativeOps";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const log = (...a: unknown[]) => console.info("[main-selftest]", ...a);
 const Z: Frame = { origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
 const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
+/**
+ * A replicad shape to report / check a body with (both kernel settings read alike): a native body's read afresh from
+ * its BREP text — not its own replicad view (mainNative replicadOf: that would count as one, and the traces must show
+ * none) — others as they are.
+ */
+function replicadCopy(s: unknown): Shape {
+  const t = isNShape(s) ? nativeText(s) : undefined;
+  return (t ? deserialize(t) : replicadOf(s)) as Shape;
+}
 
 export async function mainSelftest(app: any, out: string): Promise<void> {
   await nativeReady();
@@ -145,7 +154,7 @@ async function runMode(app: any, out: string): Promise<void> {
 function report(app: any) {
   return app.doc.bodies.map((b: any) => {
     if (b.kind !== "solid" && b.kind !== "face") return { name: b.name, kind: b.kind };
-    const s = replicadOf(b.shape) as Shape;
+    const s = replicadCopy(b.shape);
     const [lo, hi] = s.boundingBox.bounds;
     return { name: b.name, kind: b.kind, faces: s.faces.length, edges: s.edges.length, volume: b.kind === "solid" ? r6(measureVolume(s as never)) : 0, area: r6(measureArea(s as never)), box: [...lo, ...hi].map((x) => Math.round(x * 1e4) / 1e4) };
   });
@@ -206,7 +215,7 @@ async function bench(app: any): Promise<void> {
   await step("undo", () => app.doc.undo());
   await step("redo", () => app.doc.redo());
   const b2 = app.doc.get(id);
-  const s2 = replicadOf(b2.shape) as Shape;
+  const s2 = replicadCopy(b2.shape);
   log(`BENCH ${JSON.stringify({ mode, body: big.name, faces: faces(big), times, after: { faces: s2.faces.length, volume: r6(measureVolume(s2 as never)) }, views: stats.views, viewMs: Math.round(stats.viewMs), texts: stats.texts, textMs: Math.round(stats.textMs), ops: opStats })}`);
 }
 
@@ -443,7 +452,7 @@ async function editBench(app: any): Promise<void> {
     const es = v2.edges.filter((e: any) => Math.abs(e.startPoint.z - z2) < 1e-6 && Math.abs(e.endPoint.z - z2) < 1e-6 && e.geomType === "LINE").slice(0, 2).map((e: any) => e.hashCode);
     if (es.length) await run("fillet", () => (app.setMode("edge"), app.setSelection(es.map((id: number) => ({ kind: "edge", body: big.id, id })))), "op.fillet", "r", ramp(0.01, 0.025, 10), 0.02);
   }
-  const s2 = replicadOf(app.doc.get(big.id).shape) as Shape;
+  const s2 = replicadCopy(app.doc.get(big.id).shape);
   out.after = { faces: s2.faces.length, volume: r6(measureVolume(s2 as never)) };
   log(`EDITBENCH ${JSON.stringify({ ...out, ops: opStats, views: stats.views, viewMs: Math.round(stats.viewMs) })}`);
   log("done");
@@ -686,7 +695,7 @@ async function holes(app: any, out: string): Promise<void> {
     const t0 = performance.now();
     const got = isNative() ? await textLettersNative(src, 2.5, false) : null;
     times.text_letters = Math.round(performance.now() - t0);
-    const gotV = got?.map((x: any) => [(replicadOf(x) as any).faces.length, r6(measureVolume(replicadOf(x) as never))]);
+    const gotV = got?.map((x: any) => replicadCopy(x)).map((x: any) => [x.faces.length, r6(measureVolume(x as never))]);
     log(`text letters: ${JSON.stringify(want)}${got ? ` native ${JSON.stringify(gotV)} same ${JSON.stringify(gotV) === JSON.stringify(want)}` : ""}`);
   }
   const views = stats.views;
@@ -880,7 +889,7 @@ async function copyBench(app: any): Promise<void> {
     app.doc.setGuides([...app.doc.guides, { a: [lo[0] - 10, y, z], b: [hi[0] + 10, y, z], n: [0, 0, 1] }], "Add guide");
     {
       // (the guide's plane over the row: kernel.ts's against the doc kernel's)
-      const K = await import("./kernel"), gd = app.doc.guides.at(-1), shapes = members.map((id: number) => replicadOf(app.doc.get(id).shape));
+      const K = await import("./kernel"), gd = app.doc.guides.at(-1), shapes = members.map((id: number) => replicadCopy(app.doc.get(id).shape));
       const ta = performance.now();
       K.guidePlaneNormal(shapes as never, gd.a, gd.b, [0, 0, -1], gd.n);
       times.guide_kernel_ts = Math.round(performance.now() - ta);
@@ -1055,14 +1064,42 @@ async function bgSession(app: any, out: string, at_: (where: string) => void): P
     await make(() => app.finish(bolt, "Bolt", "solid"));
     for (let k = 0; k < 6000 && app.viewport.standIns.length; k++) await sleep(10);
     times.heavy_mesh = Math.round(performance.now() - t0);
-    checks.heavy_mesh = { standIns: app.viewport.standIns.length, ...(isNative() ? { doc: mb.heavyMeshStats } : {}) };
+    checks.heavy_mesh = { standIns: app.viewport.standIns.length, ...(isNative() ? { doc: { ...mb.heavyMeshStats } } : {}) };
+    // (moved, then turned: its display mesh moved with it — no stand-in, no heavy mesh made again)
+    const n0 = mb.heavyMeshStats.n, b = app.doc.bodies.at(-1);
+    select([b.id]);
+    app.startTransform("translate");
+    for (let k = 0; k < 200 && !app.viewport.transforming; k++) await sleep(10);
+    const gizmo = app.viewport.transforming;
+    let standIns = 0;
+    const watch = setInterval(() => (standIns = Math.max(standIns, app.viewport.standIns.length)), 5);
+    await step("heavy_move", () => app.applyTransform({ type: "translate", vector: [0, 20, 0] }));
+    await step("heavy_turn", () => app.applyTransform({ type: "rotate", angleDeg: 30, center: [100, 120, 0], axis: [0, 0, 1] }));
+    await sleep(1500);
+    clearInterval(watch);
+    app.endInteractions();
+    checks.heavy_move = { standIns, gizmo, ...(isNative() ? { heavyMeshes: mb.heavyMeshStats.n - n0 } : {}) };
+    // (another bolt moved and duplicated at once, its real mesh still being made: theirs is its, moved — one heavy mesh)
+    const n1 = mb.heavyMeshStats.n;
+    const bolt2 = isNative() ? await nshape(await kc.call("boltSolid", [o.size.name, o.length, o.thread, o.clearance, [140, 100, 0]], bodyWant(0))) : K.boltSolid(o, [140, 100, 0]);
+    const b2 = await make(() => app.finish(bolt2, "Bolt", "solid"));
+    select([b2.id]);
+    app.startTransform("translate");
+    for (let k = 0; k < 200 && !app.viewport.transforming; k++) await sleep(10);
+    await step("heavy_move_early", () => app.applyTransform({ type: "translate", vector: [0, 30, 0] }));
+    app.endInteractions();
+    await step("heavy_dup_early", () => app.run("edit.duplicate", false));
+    app.endInteractions();
+    for (let k = 0; k < 6000 && app.viewport.standIns.length; k++) await sleep(10);
+    checks.heavy_early = { standIns: app.viewport.standIns.length, ...(isNative() ? { heavyMeshes: mb.heavyMeshStats.n - n1 } : {}) };
   }
   const views = stats.views;
   // (the touching plane natively against kernel.ts's on the replicad view — after counting views)
   if (isNative()) {
     const wb = byName(wall.name);
     const got = await mb.tangentFrame(wb.shape, wallFace, [-34, 60, 5]);
-    const want = K.tangentFaceFrame(replicadOf(wb.shape) as Shape, wallFace, [-34, 60, 5]);
+    const rs = replicadCopy(wb.shape), place = placeOf(wb.shape, "face", wallFace);
+    const want = K.tangentFaceFrame(rs, place >= 0 ? rs.faces[place].hashCode : wallFace, [-34, 60, 5]);
     const f6 = (t: any) => t && JSON.stringify({ o: t.frame.origin.map(r6), x: t.frame.x.map(r6), z: t.frame.z.map(r6), at: t.at.map(r6) });
     checks.tangent = { native: f6(got), same: f6(got) === f6(want) };
   }

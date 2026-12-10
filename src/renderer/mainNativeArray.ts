@@ -61,6 +61,13 @@ const probePoints_ = (v: ShapeRef): Promise<V3[]> => call<V3[]>("probePoints", [
 /** Boxes and probe points of the native ones (a copying panel reads both). */
 export const prepAsync = (shapes: Geom[]): Promise<unknown> => Promise.all([boxesAsync(shapes), probesAsync(shapes)]);
 
+/**
+ * Whether boxNow / probesNow have the native ones' box and probe points (prepAsync done): else reading them now would
+ * make their replicad shapes (main.ts waits for prepAsync instead: an opened file's arrays, the Bodies panel).
+ */
+export const factsReady = (shapes: (Geom | undefined)[]): boolean =>
+  shapes.every((s) => !s || !isNShape(s) || (probes.has(s) && !!(nativeView(s)?.info.bbox ?? known.get(s))));
+
 // ---------------------------------------------------------------- copies
 
 /** Stats: the transformCopies calls' time (ms). */

@@ -6,6 +6,7 @@
 import type { PictureRecord } from "./picture";
 import { isMesh, type Geom, type Shape, type TriMesh, type V3, type Wire } from "./kernel";
 import { twinOf } from "./kernelClient";
+import { traceReplicadBodies } from "./mainNative";
 
 /** A construction (guide) line: a snap target only, not geometry. */
 export interface Guide {
@@ -328,6 +329,7 @@ export class Doc {
     if (linked) ({ bodies: next, arrays } = linked);
     next = this.followed(next, label);
     dims = this.relinked(dims, next);
+    traceReplicadBodies(next, label);
     this.undoStack.push(this.entry(label));
     if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift(), this.shifted++;
     this.redoStack = [];
@@ -349,6 +351,7 @@ export class Doc {
     this.dimList = this.relinked(this.dimList, next);
     this.arrayList = liveArrays(arrays, next);
     this.lookMap = liveLooks(this.lookMap, next);
+    traceReplicadBodies(next, "Edit");
     this.snapshot = next;
     this.dirty = true;
     this.version++;
@@ -452,6 +455,7 @@ export class Doc {
     this.counters.clear();
     this.nextId = 1;
     this.snapshot = bodies.map((b) => ({ ...b, id: this.nextId++ }));
+    traceReplicadBodies(this.snapshot, "open");
     const idOf = (i: number) => this.snapshot[i]?.id ?? -1;
     this.dimList = dims.map(({ body, ...d }) => (body !== undefined && this.snapshot[body] ? { ...d, body: this.snapshot[body].id } : d));
     this.arrayList = liveArrays(arrays.map((r) => ({ ...r, sources: r.sources.map(idOf), copies: r.copies.map(idOf) })), this.snapshot);

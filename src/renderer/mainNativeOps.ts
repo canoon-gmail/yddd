@@ -4,12 +4,12 @@
  * kernel — ShapeRefs with their display meshes (a moved copy's moved from its source's in place, no meshing).
  * Callers check `goesNative` first; kernel=wasm they run kernel.ts as before.
  */
-import { isMesh, isWire, type Geom, type Shape, type Tip, type V3 } from "./kernel";
+import { isMesh, isWire, type Geom, type Shape, type Tessellation, type Tip, type V3 } from "./kernel";
 import { call, info } from "./kernelClient";
 import * as kn from "./kernelApi.gen";
 import { FULL_SOON_FACES, bodyWant, drop, idAt, isNShape, movedMesh, nativeBodies, nativeText, nativeView, nshape, nshapeOf, nshapes, placeOf, refFor, rotation } from "./mainNative";
 import { read } from "./kernelClient";
-import type { ShapeRef } from "./shapeRef";
+import { meshTessellation, type ShapeRef } from "./shapeRef";
 import { serializeShape } from "./kernel";
 
 export { replicadOf } from "./mainNative";
@@ -64,9 +64,42 @@ export function transformed(shape: Shape, steps: Step[]): Promise<Shape> {
     if (m) r.mesh = movedMesh(m, R, t);
     const out = await nshape(r);
     inheritTips(shape, out, R, t);
+    // (only moved: its box is the source's moved, if known — as kernel.ts boundsOf's — for the gizmo put back on it)
+    const box = knownBox(shape);
+    if (box && !r.info.bbox && R.every((v, i) => v === (i % 4 === 0 ? 1 : 0))) boxes.set(out, [[box[0][0] + t[0], box[0][1] + t[1], box[0][2] + t[2]], [box[1][0] + t[0], box[1][1] + t[1], box[1][2] + t[2]]]);
+    if (m?.standIn) lateFrom.set(out, { src: shape, R, t });
     return out;
   });
 }
+
+/**
+ * Moved / copied shapes made while their source's display mesh was still a quick stand-in (a heavy one's real mesh
+ * being made: mainNativeBg meshLaterNative): theirs is the source's real one moved, when it comes — not made again.
+ */
+const lateFrom = new WeakMap<object, { src: Shape; R: number[]; t: V3 }>();
+
+/**
+ * The display mesh of a native body shape shown as a stand-in (main.ts meshInBackground): a moved / copied one's from
+ * its source's (lateFrom, through a chain of them), else `own` (the doc kernel's: meshLaterNative).
+ */
+export function lateMesh(shape: Shape, own: (s: Shape) => Promise<Tessellation | null>): Promise<Tessellation | null> {
+  let p = lateDone.get(shape);
+  if (p) return p;
+  const from = lateFrom.get(shape);
+  if (!from) return own(shape);
+  p = (async () => {
+    await lateMesh(from.src, own);
+    lateFrom.delete(shape);
+    const m = nativeView(from.src)?.root.mesh, v = nativeView(shape);
+    if (!m || m.standIn || !v) return own(shape);
+    const mm = movedMesh(m, from.R, from.t);
+    v.root.mesh = mm;
+    return meshTessellation(mm, (pl) => idAt(shape, "face", pl), (pl) => idAt(shape, "edge", pl)) as unknown as Tessellation;
+  })();
+  lateDone.set(shape, p);
+  return p;
+}
+const lateDone = new WeakMap<object, Promise<Tessellation | null>>();
 
 /** A moved / copied shape's tips (main.ts's dots) from its source's, moved — not asked for again (kernel.ts does the same). */
 export function inheritTips(from: Shape, to: Shape, R: number[], t: V3): void {
@@ -84,6 +117,7 @@ export function cloned(shape: Shape): Promise<Shape> {
     if (m) r.mesh = m;
     const out = nativeText(shape) !== undefined ? nshapeOf(r, nativeText(shape)!) : await nshape(r);
     inheritTips(shape, out, [1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 0, 0]);
+    if (m?.standIn) lateFrom.set(out, { src: shape, R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] });
     return out;
   });
 }
@@ -159,6 +193,13 @@ export async function boundsAsync(shape: Shape): Promise<[V3, V3]> {
   const b = await kn.bounds(v);
   boxes.set(shape, b);
   return b;
+}
+
+/** A native body shape's box if it's here now (its full facts', or asked for by boundsAsync / nativeFacts); else null. */
+export function knownBox(shape: unknown): [V3, V3] | null {
+  const v = nativeView(shape);
+  if (!v) return null;
+  return v.info.bbox ?? boxes.get(shape as object) ?? null;
 }
 
 /** kernel.ts isPolyhedral (all faces planes, all edges lines) — a native body's from its facts. */

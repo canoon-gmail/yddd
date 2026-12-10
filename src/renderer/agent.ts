@@ -15,6 +15,7 @@ import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
 import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
 import * as kn from "./kernelApi.gen";
+import { nativeReady } from "./kernelClient";
 import { sendFont } from "./toolsNative";
 import type { ShapeRef } from "./shapeRef";
 import { randomCopiesAsync } from "./randomCopies";
@@ -2373,6 +2374,8 @@ export class Agent {
 
   /** One command (from main.ts): its result, or { error }. */
   async call(req: { tool: string; args?: Args }): Promise<Args> {
+    // (kernel=native: the doc kernel up first — a body made before that would be a replicad one in a native document)
+    await nativeReady();
     await this.host.whenIdle();
     try {
       return await logged(`AI ${req.tool}`, req.args ?? {}, undefined, () => this.run(req.tool, req.args ?? {}));
