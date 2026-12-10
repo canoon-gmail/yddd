@@ -133,7 +133,9 @@ const lateMeshes = new WeakMap<object, Promise<Tessellation | null>>();
 /**
  * A native body's real display mesh (its doc-kernel mesh was the quick stand-in of a heavy shape — kernel.ts
  * needsBackgroundMesh) made by the doc kernel at display quality — not a background kernel's job on its BREP text —,
- * ids by place → the body's ids; kept on its ShapeRef (later views draw it). Asked again: the same promise.
+ * ids by place → the body's ids; kept on its ShapeRef (later views draw it). Asked again: the same promise. The doc
+ * kernel meshes a copy on a thread of its own (rustocc kernel-host main.rs `mesher`), so ops sent meanwhile don't wait
+ * for it; an Esc / crash meanwhile (the kernel restarted, the shape restored from the app's cache) asks again.
  */
 export function meshLaterNative(shape: Shape): Promise<Tessellation | null> {
   let p = lateMeshes.get(shape);
@@ -141,15 +143,20 @@ export function meshLaterNative(shape: Shape): Promise<Tessellation | null> {
     p = (async () => {
       const v = isNShape(shape) ? nativeView(shape) : null;
       if (!v) return null;
-      try {
-        const t0 = performance.now();
-        const m = await docMesh(v.root, "display");
-        heavyMeshStats.n++;
-        heavyMeshStats.ms += performance.now() - t0;
-        return meshTessellation(m, (pl) => idAt(shape, "face", pl), (pl) => idAt(shape, "edge", pl)) as unknown as Tessellation;
-      } catch {
-        lateMeshes.delete(shape);
-        return null;
+      for (let tries = 0; ; tries++) {
+        try {
+          const t0 = performance.now();
+          const m = await docMesh(v.root, "display");
+          heavyMeshStats.n++;
+          heavyMeshStats.ms += performance.now() - t0;
+          return meshTessellation(m, (pl) => idAt(shape, "face", pl), (pl) => idAt(shape, "edge", pl)) as unknown as Tessellation;
+        } catch (e) {
+          // (stopped by an Esc of an op beside it, or the kernel died: again, twice at most)
+          const again = /stopped — nothing changed|the native kernel stopped/.test(String((e as Error)?.message ?? e));
+          if (again && tries < 2 && !v.root.released) continue;
+          lateMeshes.delete(shape);
+          return null;
+        }
       }
     })();
     lateMeshes.set(shape, p);
