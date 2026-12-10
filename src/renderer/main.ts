@@ -233,13 +233,14 @@ import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
 import { lastUnfinished, logged, opBegin, opEnd } from "./oplog";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, relinkDimensionsAsync, swatchStyle, withTextOf, type DimMove } from "./bodies";
-import { brepText, hasReplicad, isNShape, nativeBodies, nshapeOf } from "./mainNative";
+import { brepText, hasReplicad, isNShape, nativeBodies, nativeView, nshapeOf } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import * as mn from "./mainNativeOps";
 import * as nx from "./mainNativeEdit";
 import * as ma from "./mainNativeArray";
 import * as mh from "./mainNativeHoles";
-import { cancel as docCancel, nativeReady, read as docRead, twinOf } from "./kernelClient";
+import * as ms from "./mainNativeSweep";
+import { cancel as docCancel, info as kinfo, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
 import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
 import { HISTORY_BYTES, SAVED_HISTORY, type SavedHistory, type SavedStep } from "./savefile";
@@ -3232,15 +3233,21 @@ export class App implements ToolHost {
       const src = letters[0].text!;
       const why = (await this.useTextFont(src.font)) ? "" : `its font isn't on this computer (${src.font.split(/[\\/]/).pop()})`;
       if (this.doc.version !== version) return; // (changed meanwhile)
-      const place = why ? null : textPlacement(src, letters.map((b) => b.shape as Shape));
+      const place = why ? null : await this.textPlacementOf(src, letters.map((b) => b.shape as Shape));
+      if (this.doc.version !== version) return; // (changed meanwhile)
       if (!place?.push) return this.toast(`Push/Pull: can't find how "${letters[0].group ?? letters[0].name}" was pushed — ${why || "its letters were changed since (cut, filleted...)"}; pick their top faces in Face mode (2)`, "error");
       const D = new THREE.Vector3(...place.frame.z).multiplyScalar(Math.sign(place.push));
       for (const b of letters) {
         let best: { id: number; at: number } | null = null;
-        for (const f of (b.shape as Shape).faces) {
-          if (f.geomType !== "PLANE" || new THREE.Vector3(...(f.normalAt().toTuple() as V3)).normalize().dot(D) < 0.999) continue;
-          const at = new THREE.Vector3(...(f.center.toTuple() as V3)).dot(D);
-          if (!best || at > best.at) best = { id: f.hashCode, at };
+        // (kernel=native: the letter's faces' facts — its full ShapeInfo — not its replicad faces)
+        const v = picked.includes(b) && mn.goesNative(b.shape) ? nativeView(b.shape) : null;
+        const inf = v ? (v.full ? v.info : await kinfo(v)) : null;
+        const fs = inf ? inf.faces.map((f, i) => ({ type: f.type, n: f.normal ?? ([0, 0, 0] as V3), c: f.center ?? ([0, 0, 0] as V3), id: mn.idAt(b.shape as Shape, "face", i) }))
+          : picked.includes(b) ? (b.shape as Shape).faces.map((f) => ({ type: f.geomType, n: f.normalAt().toTuple() as V3, c: f.center.toTuple() as V3, id: f.hashCode })) : [];
+        for (const f of fs) {
+          if (f.type !== "PLANE" || new THREE.Vector3(...f.n).normalize().dot(D) < 0.999) continue;
+          const at = new THREE.Vector3(...f.c).dot(D);
+          if (!best || at > best.at) best = { id: f.id, at };
         }
         if (best && picked.includes(b)) tops.set(b.id, [best.id]);
       }
@@ -3248,7 +3255,10 @@ export class App implements ToolHost {
     }
     if (this.selection.some((s) => !picked.includes(this.doc.get(s.body)!))) return; // (the selection changed meanwhile)
     const first = [...tops][0], firstBody = first && this.doc.get(first[0]);
-    const axis = firstBody && isBrep(firstBody) ? faceAxis(firstBody.shape, first[1][0]) : null;
+    const axis = firstBody && isBrep(firstBody)
+      ? (mn.goesNative(firstBody.shape) ? ((await nx.faceAxisAsync(firstBody.shape, first[1][0])), nx.cachedFaceAxis(firstBody.shape, first[1][0]) ?? null) : faceAxis(firstBody.shape, first[1][0]))
+      : null;
+    if (this.doc.version !== version) return;
     const thick = Math.min(...jobs.map((j) => Math.abs(j.place.push)));
     /** The picked letters made again `d` mm thicker (along the way they were pushed). */
     const remade = (d: number) => {
@@ -4786,6 +4796,10 @@ export class App implements ToolHost {
     return { places, prints };
   }
   private breps = new WeakMap<object, string>();
+  /** Each sketch's plane (kernel=native: objects dragged into it checked against it — mainNativeSweep onPlaneOf). */
+  private sketchFrames = new WeakMap<SketchTool, SketchFrame>();
+  /** kernel=native: Loft's outlines' boxes / edge types (native bodies' faces: mainNativeSweep outlineFacts), by face object. */
+  private outlineFacts = new WeakMap<object, { box: [V3, V3]; types: string[] }>();
 
   /** Revolve: turn a flat face about an axis (a guide line, one of its straight edges or a world axis) into a solid. */
   private opRevolve(): void {
@@ -4839,23 +4853,41 @@ export class App implements ToolHost {
   private openRevolve({ bodyId, faceId }: { bodyId: number; faceId: number }): void {
     const body = this.shapeBody(bodyId, "Revolve");
     if (!body) return;
-    // Axes to pick from: guide lines (nearest the face first), the face's straight edges, the world axes.
-    const c = new THREE.Vector3(...faceAxis(body.shape, faceId)!.center);
     const along = (a: V3, b: V3): Axis => ({ origin: a, dir: [b[0] - a[0], b[1] - a[1], b[2] - a[2]] });
+    const worldAxes = [0, 1, 2].map((k) => ({ origin: [0, 0, 0] as V3, dir: [0, 1, 2].map((j) => (j === k ? 1 : 0)) as V3 }));
+    // (kernel=native: the face's axis, straight edges and each axis' refusal asked for first — mainNativeSweep revolveSetup)
+    let rf: ms.RevolveFacts | null = null;
+    if (mn.goesNative(body.shape)) {
+      const given = [...this.doc.guides.map((g) => along(g.a, g.b)), ...worldAxes];
+      const got = ms.cachedRevolveSetup(body.shape, faceId, given);
+      if (got === undefined) {
+        const op = this.op;
+        void ms.revolveSetupAsync(body.shape, faceId, given).then(() => this.doc.get(bodyId) === body && this.op === op && this.openRevolve({ bodyId, faceId }), (e) => this.fail(e));
+        return;
+      }
+      if (got instanceof Error) return this.fail(got);
+      rf = got;
+    }
+    // Axes to pick from: guide lines (nearest the face first), the face's straight edges, the world axes.
+    const c = new THREE.Vector3(...(rf ? rf.center : faceAxis(body.shape, faceId)!.center));
     const away = (g: Guide) => c.clone().sub(new THREE.Vector3(...g.a)).cross(new THREE.Vector3(...g.b).sub(new THREE.Vector3(...g.a)).normalize()).length();
     const guides = this.doc.guides.map((g, i) => ({ i, d: away(g) })).sort((x, y) => x.d - y.d);
     const axes: { name: string; axis: Axis; guide?: number }[] = [
       ...guides.map(({ i, d }, k) => ({ name: `Guide line ${k + 1} (${fmt(d)} mm away)`, axis: along(this.doc.guides[i].a, this.doc.guides[i].b), guide: i })),
-      ...faceLineEdges(body.shape, faceId).map(([a, b], k) => ({ name: `Face edge ${k + 1}`, axis: along(a, b) })),
-      ...["X", "Y", "Z"].map((n, k) => ({ name: `${n} axis`, axis: { origin: [0, 0, 0] as V3, dir: [0, 1, 2].map((j) => (j === k ? 1 : 0)) as V3 } })),
+      ...(rf ? rf.lines.map((l) => [l.a, l.b] as [V3, V3]) : faceLineEdges(body.shape, faceId)).map(([a, b], k) => ({ name: `Face edge ${k + 1}`, axis: along(a, b) })),
+      ...["X", "Y", "Z"].map((n, k) => ({ name: `${n} axis`, axis: worldAxes[k] })),
     ];
+    // (native: the refusals in axes' order — the guides sorted, then the face's edges, then X / Y / Z)
+    const firstOk = rf
+      ? [...guides.map(({ i }) => rf!.refusals[i]), ...rf.lineRefusals, ...rf.refusals.slice(this.doc.guides.length)].findIndex((x) => !x)
+      : axes.findIndex((a) => !revolveRefusal(body.shape, faceId, a.axis));
     const fields: OpField[] = [
-      { key: "axis", label: "Axis", type: "select", options: axes.map((a) => a.name), value: Math.max(0, axes.findIndex((a) => !revolveRefusal(body.shape, faceId, a.axis))) },
+      { key: "axis", label: "Axis", type: "select", options: axes.map((a) => a.name), value: Math.max(0, firstOk) },
       { key: "angle", label: "Angle (°)", value: this.defaults.revolveAngle, step: 15 },
     ];
     if (body.kind === "solid") fields.push({ key: "newBody", label: "New solid", value: this.defaults.joinNew ? 1 : 0, type: "checkbox" });
     // A click in the viewport picks the axis: a guide line, one of the face's straight edges or a world axis line.
-    const lineEdges = (findFace(body.shape, faceId)?.edges ?? []).filter((e) => e.geomType === "LINE").map((e) => e.hashCode);
+    const lineEdges = rf ? rf.lines.map((l) => l.edge) : (findFace(body.shape, faceId)?.edges ?? []).filter((e) => e.geomType === "LINE").map((e) => e.hashCode);
     const firstEdge = guides.length, firstWorld = guides.length + lineEdges.length;
     const axisAt = (e: PointerEvent): { i: number; edge?: number; at?: THREE.Vector3 } | null => {
       const g = this.viewport.guideAt(e.clientX, e.clientY);
@@ -4943,7 +4975,19 @@ export class App implements ToolHost {
     const body = pb && isBrep(pb) ? pb : null;
     const guide = spine && "guide" in spine ? this.doc.guides[spine.guide] : undefined;
     const pathBody = spine && "path" in spine ? this.doc.get(spine.path) : undefined;
-    const wire = guide ? lineWire(guide.a, guide.b) : pathBody?.kind === "path" ? pathBody.shape : null;
+    const native = !!body && mn.goesNative(body.shape);
+    const wire = guide ? (native ? ms.lineWireOf(guide.a, guide.b, lineWire) : lineWire(guide.a, guide.b)) : pathBody?.kind === "path" ? pathBody.shape : null;
+    // (kernel=native: profileOnPath and the face's centre asked for first — mainNativeSweep sweepSetup)
+    let sf: { onPath: boolean | null; center: V3 | null } | null = null;
+    if (native && wire) {
+      const got = ms.cachedSweepSetup(body!.shape, profile!.faceId, wire as Wire);
+      if (got === undefined) {
+        const op = this.op;
+        void ms.sweepSetupAsync(body!.shape, profile!.faceId, wire as Wire).then(() => this.op === op && this.doc.get(body!.id) === body && this.openSweep(profile, spine, startEnd, carry), (e) => this.fail(e));
+        return;
+      }
+      sf = got instanceof Error ? { onPath: null, center: null } : got;
+    }
     const fields: OpField[] = [{ key: "round", label: "Corners", type: "select", options: ["Sharp", "Round"], value: this.defaults.sweepRound }];
     // A profile away from the path always moves onto it (sweeping it where it is would give a solid off to
     // the side); one already at the path's end stays put unless "Centre" is ticked.
@@ -4954,14 +4998,15 @@ export class App implements ToolHost {
     let begin = 0;
     if (body && wire) {
       try {
-        onPath = profileOnPath(body.shape, profile!.faceId, wire);
+        if (sf && sf.onPath === null) throw new Error("profileOnPath failed");
+        onPath = sf ? !!sf.onPath : profileOnPath(body.shape, profile!.faceId, wire);
         ends = pathEnds(wire).map((e) => e.point);
       } catch {
         // compute reports what is wrong
       }
       if (onPath) fields.push({ key: "toPath", label: "Centre profile on the path", value: carry.toPath ?? 0, type: "checkbox" });
       if (ends.length === 2) {
-        const c = findFace(body.shape, profile!.faceId)?.center.toTuple() as V3 | undefined;
+        const c = sf ? (sf.center ?? undefined) : (findFace(body.shape, profile!.faceId)?.center.toTuple() as V3 | undefined);
         const d = (p: V3) => (c ? Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) : 0);
         begin = startEnd ?? (d(ends[1]) < d(ends[0]) ? 1 : 0);
       }
@@ -5022,6 +5067,11 @@ export class App implements ToolHost {
       computeAsync: async ({ round, toPath, turn, size, twist, endSize, newBody }) => {
         if (!body || !wire) throw new OpWaiting(todo);
         const from = ends.length === 2 ? ends[begin] : undefined, join = body.kind === "solid" && !newBody;
+        // (kernel=native: in the doc kernel — a native body, its BREP text fetched on Apply)
+        if (native) {
+          const o = { toPath: !onPath || !!toPath, round: !!round, turn, scale: size / 100, twist: straight ? twist || 0 : 0, endScale: (endSize ?? 100) / 100, start: from ?? null };
+          return this.nativeProfileOutcome(body, await ms.swept(body.shape as Shape, profile!.faceId, wire as Wire, o, join, false), !!newBody, "Sweep");
+        }
         const res = await this.bgKernel.run({
           op: "sweep", ...this.brepFor(body.shape, profile!.faceId), path: this.brepFor(wire).brep, toPath: !onPath || !!toPath, round: !!round,
           turn, scale: size / 100, twist: straight ? twist || 0 : 0, endScale: (endSize ?? 100) / 100, start: from, join,
@@ -5069,6 +5119,7 @@ export class App implements ToolHost {
   private opLoft(): void {
     type Outline = Wire | Shape["faces"][number];
     const picked: Outline[] = [];
+    const nativeOf = new Map<Outline, ms.Outline>();
     const seen = new Set<number>();
     for (const s of this.selection) {
       const b = this.doc.get(s.body);
@@ -5076,12 +5127,29 @@ export class App implements ToolHost {
       if (b.kind === "path" || b.kind === "face") {
         if (seen.has(b.id)) continue;
         seen.add(b.id);
-        picked.push(b.kind === "path" ? (b.shape as Wire) : (b.shape as Shape).faces[0]);
+        const o = b.kind === "path" ? (b.shape as Wire) : (b.shape as Shape).faces[0];
+        if (b.kind === "face" && mn.goesNative(b.shape)) nativeOf.set(o, { shape: b.shape, faceId: (o as Shape["faces"][number]).hashCode });
+        picked.push(o);
       } else if (s.kind === "face" && isBrep(b)) {
         const f = findFace(b.shape, s.id);
-        if (f?.geomType === "PLANE") picked.push(f);
+        if (f?.geomType === "PLANE") {
+          if (mn.goesNative(b.shape)) nativeOf.set(f, { shape: b.shape, faceId: s.id });
+          picked.push(f);
+        }
       }
     }
+    // (kernel=native: the faces' boxes and edge types asked for first — mainNativeSweep outlineFacts; wires read here)
+    const natives = picked.filter((o) => nativeOf.has(o) && !this.outlineFacts.has(o));
+    if (natives.length && picked.length >= 2) {
+      const sel = this.selection;
+      void ms.outlineFacts(natives.map((o) => nativeOf.get(o)!)).then((fs) => {
+        fs.forEach((f, i) => this.outlineFacts.set(natives[i], f));
+        if (this.selection === sel) this.opLoft();
+      }, (e) => this.fail(e));
+      return;
+    }
+    const box = (o: Outline): [V3, V3] => this.outlineFacts.get(o)?.box ?? (o.boundingBox.bounds as [V3, V3]);
+    const types = (o: Outline): string[] => this.outlineFacts.get(o)?.types ?? o.edges.map((e) => e.geomType);
     if (picked.length < 2) return this.toast("Loft: select two or more closed outlines — paths or flat faces (Shift+click to add), e.g. a circle and a slot above it — or two or more open paths for a face", "error");
     // (open paths — curves, not outlines: a face through them, not a solid)
     const isOpen = (o: Outline) => isWire(o as Geom) && !(o as Wire).isClosed;
@@ -5089,7 +5157,7 @@ export class App implements ToolHost {
     if (openCount && openCount < picked.length) return this.toast("Loft: all open paths (they make a face) or all closed outlines (a solid) — not both", "error");
     // In order: as clicked, or sorted along the way from the first picked to the farthest — whichever runs the shorter
     // way through their middles (a bend picked in turn: as clicked; a stack in a box selection: sorted)
-    const mid = (o: Outline) => { const [lo, hi] = o.boundingBox.bounds; return new THREE.Vector3(lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2]).multiplyScalar(0.5); };
+    const mid = (o: Outline) => { const [lo, hi] = box(o); return new THREE.Vector3(lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2]).multiplyScalar(0.5); };
     const c0 = mid(picked[0]), far = picked.map(mid).reduce((a, c) => (c.distanceTo(c0) > a.distanceTo(c0) ? c : a), c0);
     const along = far.clone().sub(c0).normalize();
     const sorted = picked.map((o) => ({ o, k: mid(o).dot(along) })).sort((a, b) => a.k - b.k).map(({ o }) => o);
@@ -5099,9 +5167,9 @@ export class App implements ToolHost {
     // sections), or all the same make-up with curves in it (cross-sections of one shape: Fit to paths belts — straight,
     // 14 of them drew 13 lines round the loft); not for different ones (a circle under a slot: a pipe adapter stays
     // straight between them) or a stack of all-straight outlines (squares)
-    const makeup = (o: Outline) => o.edges.map((e) => e.geomType).sort().join();
-    const many = outlines.length >= 3, curvy = outlines.every((o) => o.edges.every((e) => e.geomType !== "LINE")) ||
-      (outlines.every((o) => makeup(o) === makeup(outlines[0])) && outlines[0].edges.some((e) => e.geomType !== "LINE"));
+    const makeup = (o: Outline) => [...types(o)].sort().join();
+    const many = outlines.length >= 3, curvy = outlines.every((o) => types(o).every((t) => t !== "LINE")) ||
+      (outlines.every((o) => makeup(o) === makeup(outlines[0])) && types(outlines[0]).some((t) => t !== "LINE"));
     if (openCount) return this.opLoftFace(outlines as Wire[]);
     const outcome = (solid: Solid): OpOutcome => ({
       ghost: new Map([[-1, solid]]),
@@ -5126,7 +5194,21 @@ export class App implements ToolHost {
       ],
       compute: ({ wall, smooth, bulge }) => outcome(loftPipe(outlines, wall, many && !!smooth, many ? 0 : bulge)),
       // (in the background kernel: a loft through detailed outlines can take a while)
-      computeAsync: async ({ wall, smooth, bulge }) => outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth, bulge: many ? 0 : bulge }))),
+      computeAsync: async ({ wall, smooth, bulge }) => {
+        // (kernel=native: in the doc kernel — paths read into it, solids' faces by place; its BREP text fetched on Apply)
+        if (nativeBodies() && outlines.every((o) => nativeOf.has(o) || isWire(o as Geom))) {
+          const made = await ms.lofted(outlines.map((o) => nativeOf.get(o) ?? { shape: o as Wire, faceId: null }), wall, many && !!smooth, many ? 0 : bulge, false);
+          return this.nativeOutcome({
+            ghost: new Map([[-1, made]]),
+            commitAsync: async () => {
+              const nb = this.doc.makeBody(await nx.withText(made), "Loft");
+              this.doc.commit([...this.doc.bodies, nb], "Loft");
+              return { select: [nb.id], solidMode: true };
+            },
+          });
+        }
+        return outcome(solidFrom(await this.bgKernel.run({ op: "loft", outlines: outlines.map((o) => this.brepFor(o).brep), wall, smooth: many && !!smooth, bulge: many ? 0 : bulge })));
+      },
       remember: ({ wall }) => (this.defaults.loftWall = wall),
     });
   }
@@ -5142,6 +5224,18 @@ export class App implements ToolHost {
       label: "Loft face",
       note: `${paths.length} paths — a face through them (Thicken makes it a solid)`,
       fields: many ? [{ key: "smooth", label: "Smooth (one surface through all the paths)", value: 1, type: "checkbox" as const }] : [],
+      // (kernel=native: in the doc kernel, latest values win — its BREP text fetched on Apply)
+      computeAsync: !nativeBodies() ? undefined : async ({ smooth }) => {
+        const face = await ms.loftFaced(paths, many && !!smooth, false);
+        return this.nativeOutcome({
+          ghost: new Map([[-1, face]]),
+          commitAsync: async () => {
+            const nb = this.doc.makeBody(await nx.withText(face), "Loft face", "face");
+            this.doc.commit([...this.doc.bodies, nb], "Loft face");
+            return { select: [nb.id] };
+          },
+        });
+      },
       compute: ({ smooth }) => {
         const face = loftFace(paths, many && !!smooth);
         return {
@@ -5187,6 +5281,7 @@ export class App implements ToolHost {
       if (b.id === bladeId) return this.toast("Scrape: that's the blade — click the other path, the route", "error");
       this.opScrape(bladeId, b.id);
     };
+    const nothingCut = "Scrape: nothing was cut — Scrape only cuts solids that are already there, and the blade only touches or misses them. Put a solid where the blade slides (e.g. a block for a tail), then Scrape it — or move / turn the blade or route so it slides right through one";
     const turnFields = (k: string): OpField[] => ["x", "y", "z", "a"].map((c) => ({ key: k + c, label: "", value: c === "z" ? 1 : 0, type: "hidden" as const }));
     const spec: OpSpec = {
       title: "Scrape",
@@ -5198,6 +5293,43 @@ export class App implements ToolHost {
         { key: "big", label: "Remove the bigger part (keep the smaller)", value: 0, type: "checkbox" },
         ...turnFields("b"), ...turnFields("r"), { key: "draft", label: "", value: 0, type: "hidden" },
       ],
+      // (kernel=native: in the doc kernel — the draft's surface, the cut (calls_main.rs scrapeCut); latest values win)
+      computeAsync: !nativeBodies() ? undefined : async (v) => {
+        if (!route) throw new OpWaiting(todo);
+        const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
+        if (v.draft) {
+          const ghost = new Map<number, Shape>([[-1, await ms.scrapeSurfaced(bw, rw)]]);
+          if (v.ba) ghost.set(blade.id, bw as unknown as Shape);
+          if (v.ra) ghost.set(route.id, rw as unknown as Shape);
+          return this.nativeOutcome({ ghost, commitAsync: async () => (await spec.computeAsync!({ ...v, draft: 0 })).commitAsync!() });
+        }
+        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
+        const got = await ms.scraped(bw, rw, solids.map((b) => b.shape as Shape), !!v.big, false);
+        if (!got.cuts.length) throw new Error(nothingCut);
+        const shapes = new Map<number, Geom>(got.cuts.map((c) => [solids[c.i].id, c.first]));
+        if (v.ba) shapes.set(blade.id, bw);
+        if (v.ra) shapes.set(route.id, rw);
+        const more = got.cuts.flatMap((c) => c.more.map((p) => ({ id: solids[c.i].id, p })));
+        const cutIds = got.cuts.map((c) => solids[c.i].id);
+        let k = -2;
+        return this.nativeOutcome({
+          ghost: new Map<number, Shape>([...[...shapes].filter((e): e is [number, Shape] => !isMesh(e[1])), ...more.map(({ p }) => [k--, p] as [number, Shape])]),
+          ...(got.carried ? { warn: { text: "The ends were carried on straight a little to cut right through" } } : {}),
+          commitAsync: async () => {
+            const before = this.doc.version;
+            const kept = new Map<number, Geom>(await Promise.all([...shapes].map(async ([id, g]) => [id, isWire(g) ? g : await nx.withText(g as Shape)] as [number, Geom])));
+            const keptMore = await Promise.all(more.map(async ({ id, p }) => ({ id, p: await nx.withText(p) })));
+            if (this.doc.version !== before) return null;
+            if (!keptMore.length) {
+              this.doc.replaceShapes(kept, "Scrape");
+              return { select: cutIds, solidMode: true };
+            }
+            const made = keptMore.map(({ id, p }) => inGroupOf(this.doc.makeBody(p, "Solid"), this.doc.get(id)!));
+            this.doc.commit([...this.doc.bodies.map((b) => (kept.has(b.id) ? withShape(b, kept.get(b.id)!) : b)), ...made], "Scrape");
+            return { select: [...cutIds, ...made.map((b) => b.id)], solidMode: true };
+          },
+        });
+      },
       compute: (v) => {
         if (!route) throw new OpWaiting(todo);
         const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
@@ -5233,7 +5365,7 @@ export class App implements ToolHost {
           carried = cut.size > 0;
         }
         // (~/test26: the dome's own outline slid off its flat side — it only touched the dome, no solid there to cut)
-        if (!cut.size) throw new Error("Scrape: nothing was cut — Scrape only cuts solids that are already there, and the blade only touches or misses them. Put a solid where the blade slides (e.g. a block for a tail), then Scrape it — or move / turn the blade or route so it slides right through one");
+        if (!cut.size) throw new Error(nothingCut);
         const shapes = new Map<number, Geom>(cut);
         if (v.ba) shapes.set(blade.id, bw);
         if (v.ra) shapes.set(route.id, rw);
@@ -5997,6 +6129,7 @@ export class App implements ToolHost {
 
   /** Split the faces where the guide's plane crosses them (one undo step); the pieces are selected. */
   private opSplitFace(perBody: Map<number, number[]>, guideIndex: number): void {
+    if ([...perBody.keys()].some((id) => mn.goesNative(this.doc.get(id)?.shape))) return void this.splitFaceNative(perBody, guideIndex);
     const shapes = new Map<number, Shape>();
     const pieces: SelItem[] = [];
     try {
@@ -6010,6 +6143,31 @@ export class App implements ToolHost {
       this.toast(errorMessage(e), "error");
       return;
     }
+    this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Split face");
+    this.setMode("face");
+    this.setSelection(pieces);
+    this.toast(`Split into ${pieces.length} faces — they are selected (Push/Pull moves just one part)`);
+  }
+
+  /** opSplitFace in the doc kernel (kernel=native: the guide's plane, then mainNativeSweep splitFaces), one undo step. */
+  private async splitFaceNative(perBody: Map<number, number[]>, guideIndex: number): Promise<void> {
+    const shapes = new Map<number, Shape>();
+    const pieces: SelItem[] = [];
+    const version = this.doc.version;
+    try {
+      const { point, normal } = await this.cutPlaneAsync(guideIndex, [...perBody.keys()]);
+      await this.whileBusy("Splitting…", async () => {
+        for (const [id, faces] of perBody) {
+          const r = await ms.splitFaces(this.solidOf(id, "Split face") as Shape, faces, point, normal);
+          shapes.set(id, r.shape);
+          for (const f of r.faces) pieces.push({ kind: "face", body: id, id: f });
+        }
+      });
+    } catch (e) {
+      this.toast(errorMessage(e), "error");
+      return;
+    }
+    if (this.doc.version !== version) return;
     this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Split face");
     this.setMode("face");
     this.setSelection(pieces);
@@ -7131,6 +7289,18 @@ export class App implements ToolHost {
     })();
   }
 
+  /** kernel.ts textPlacement — kernel=native with native letters: in the doc kernel (mainNativeSweep textPlacementNative). */
+  private async textPlacementOf(src: TextRecord, letters: Shape[]): Promise<TextPlacement | null> {
+    if (letters.length && letters.every((l) => mn.goesNative(l) && isNShape(l))) {
+      try {
+        return await ms.textPlacementNative(src, letters);
+      } catch {
+        return null;
+      }
+    }
+    return textPlacement(src, letters);
+  }
+
   private async useTextFont(file: string): Promise<boolean> {
     try {
       if (!textFontReady()) await loadTextFont();
@@ -7163,7 +7333,7 @@ export class App implements ToolHost {
       let why: string | null = null;
       if (letters.some((b) => JSON.stringify(b.text) !== JSON.stringify(src))) why = "This group holds letters of more than one text";
       else if (!(await this.useTextFont(src.font))) why = `Its font isn't on this computer (${src.font.split(/[\\/]/).pop()}) — the text can't be edited`;
-      else if (!textPlacement(src, letters.map((b) => b.shape as Shape))) why = "Its letters were changed since (cut, filleted, some deleted...) — the text can't be edited";
+      else if (!(await this.textPlacementOf(src, letters.map((b) => b.shape as Shape)))) why = "Its letters were changed since (cut, filleted, some deleted...) — the text can't be edited";
       if (this.textChecks.get(group) !== entry) return;
       entry.why = why;
       if (why) this.renderOutliner();
@@ -7220,7 +7390,7 @@ export class App implements ToolHost {
     if (edit) {
       const src = edit.src;
       if (!(await useFont(src.font))) return this.toast(`Edit text: its font isn't on this computer (${src.font.split(/[\\/]/).pop()}) — the text can't be made again`, "error");
-      place = textPlacement(src, edit.letters.map((b) => b.shape as Shape));
+      place = await this.textPlacementOf(src, edit.letters.map((b) => b.shape as Shape));
       if (!place) return this.toast("Edit text: its letters were changed since (cut, filleted, some deleted...) — it can't be edited", "error");
       const k = place.scale, mm = (v: number) => +(v * k).toFixed(4);
       TextTool.settings = { text: src.text, font: src.font, height: mm(src.height), align: src.align, letterSpacing: mm(src.letterSpacing), lineSpacing: src.lineSpacing };
@@ -7417,7 +7587,16 @@ export class App implements ToolHost {
       viewRadius = mf.radius;
     } else if (b && faceId !== null) {
       if (!isBrep(b)) return this.toast("Sketch: select a flat face — or nothing, to sketch on the ground", "error");
-      let f = planarFaceFrame(b.shape, faceId), at: V3 | undefined;
+      // (kernel=native: the face's frame, centre and box asked for first — mainNativeSweep faceSketch; a curved face's
+      // touching plane still read from its replicad view)
+      const native = mn.goesNative(b.shape), nf = native ? ms.cachedFaceSketch(b.shape, faceId) : undefined;
+      if (native && nf === undefined) {
+        const sel = this.selection;
+        void ms.faceSketchAsync(b.shape, faceId).then(() => this.selection === sel && !(this.tool instanceof SketchTool) && this.startSketch(), (e) => this.fail(e));
+        return;
+      }
+      const flat = nf && !(nf instanceof Error) && nf.frame ? nf : null;
+      let f = flat ? flat.frame : planarFaceFrame(b.shape, faceId), at: V3 | undefined;
       if (!f) {
         // A curved face: the flat plane touching it where the cursor is on it (else at its middle).
         const hit = this.viewport.pick(this.pointer.x, this.pointer.y, "face");
@@ -7430,10 +7609,10 @@ export class App implements ToolHost {
       frame = { origin: v(f.origin), x: v(f.x), y: v(f.y), z: v(f.z) };
       // A side face's frame has x up the wall: turn it a quarter so y is up (the view stays upright, width runs along)
       if (Math.abs(frame.z.z) <= 0.9) frame = { ...frame, x: frame.y.clone().negate(), y: frame.x };
-      center = v(at ?? faceAxis(b.shape, faceId)?.center ?? f.origin);
+      center = v(at ?? (flat ? flat.center : faceAxis(b.shape, faceId)?.center) ?? f.origin);
       what = b.kind === "face" ? `"${b.name}"` : `a ${curved ? "curved " : ""}face of "${b.name}"`;
       // (the view shows the face and a little round it — not every body: in a city, the face was a speck far away)
-      const fb = findFace(b.shape, faceId)?.boundingBox.bounds;
+      const fb = flat ? flat.box : findFace(b.shape, faceId)?.boundingBox.bounds;
       if (fb) viewRadius = Math.hypot(fb[1][0] - fb[0][0], fb[1][1] - fb[0][1], fb[1][2] - fb[0][2]) / 2 + center.distanceTo(v(fb[0]).add(v(fb[1])).multiplyScalar(0.5));
     }
     this.endInteractions();
@@ -7461,6 +7640,7 @@ export class App implements ToolHost {
       this.toast("Sketch cancelled");
     });
     tool.viewRadius = viewRadius * 1.25;
+    this.sketchFrames.set(tool, frame);
     this.openSketch(tool.loadGuides(this.doc.guides));
     if (curved) this.toast("Curved face: the sketch is on the flat plane touching it at that point — what you draw stays flat, it doesn't follow the curve");
   }
@@ -7470,17 +7650,30 @@ export class App implements ToolHost {
    * (however they were moved / rotated since). Done replaces them (one undo step); Cancel keeps them.
    */
   private editInSketch(bodies: Body[]): void {
+    // (kernel=native: face objects' edge points, outlines and frame asked for first — mainNativeSweep sketchFacts)
+    const ask = bodies.filter((b) => mn.goesNative(b.shape) && !ms.cachedSketchFacts(b.shape));
+    if (ask.length) {
+      const version = this.doc.version;
+      void Promise.all(ask.map((b) => ms.sketchFactsAsync(b.shape as Shape, b.name, b.kind === "face")))
+        .then(() => this.doc.version === version && !(this.tool instanceof SketchTool) && this.editInSketch(bodies), (e) => this.fail(e));
+      return;
+    }
+    const facts = (b: Body) => (mn.goesNative(b.shape) ? ms.cachedSketchFacts(b.shape) : undefined);
     const names = bodies.map((b) => `"${b.name}"`).join(", ");
     // Points along every edge: the plane they share, and the middle to look at.
     const pts: THREE.Vector3[] = [];
-    for (const b of bodies) for (const e of (b.shape as Shape | Wire).edges) for (const t of [0, 0.25, 0.5, 0.75, 1]) pts.push(new THREE.Vector3(...(e.pointAt(t).toTuple() as V3)));
+    for (const b of bodies) {
+      const nf = facts(b);
+      if (nf) for (const p of nf.pts) pts.push(new THREE.Vector3(...p));
+      else for (const e of (b.shape as Shape | Wire).edges) for (const t of [0, 0.25, 0.5, 0.75, 1]) pts.push(new THREE.Vector3(...(e.pointAt(t).toTuple() as V3)));
+    }
     const box = new THREE.Box3().setFromPoints(pts), size = box.getSize(new THREE.Vector3()).length();
     const tol = 1e-6 * Math.max(1, size);
     const v = (t: V3) => new THREE.Vector3(...t);
     let frame: SketchFrame | null = null;
     const face = bodies.find((b) => b.kind === "face") as ShapeBody | undefined;
     if (face) {
-      const f = planarFaceFrame(face.shape, face.shape.faces[0].hashCode);
+      const f = facts(face) ? facts(face)!.frame : planarFaceFrame(face.shape, face.shape.faces[0].hashCode);
       if (!f) return this.toast(`Sketch: "${face.name}" isn't flat — it can't be edited in the sketch`, "error");
       frame = { origin: v(f.origin), x: v(f.x), y: v(f.y), z: v(f.z) };
       // A side face's frame has x up the wall: turned a quarter so y is up (as K on a side face)
@@ -7502,7 +7695,11 @@ export class App implements ToolHost {
     }
     const parts: { id: number; loops: SketchLoop[]; opens: SketchSeg[][] }[] = [];
     try {
-      for (const b of bodies) parts.push({ id: b.id, ...sketchOfShape(b.shape as Shape | Wire, b.name) });
+      for (const b of bodies) {
+        const got = facts(b)?.got;
+        if (got instanceof Error) throw got;
+        parts.push({ id: b.id, ...(got ?? sketchOfShape(b.shape as Shape | Wire, b.name)) });
+      }
     } catch (e) {
       return this.toast(errorMessage(e), "error");
     }
@@ -7533,6 +7730,7 @@ export class App implements ToolHost {
     tool.viewRadius = box.getBoundingSphere(new THREE.Sphere()).radius * 1.25; // (the outlines and a little round them)
     tool.taken = [...ids];
     for (const p of parts) tool.load(p.loops, p.opens, p.id); // (each object's own: see giveBack)
+    this.sketchFrames.set(tool, frame);
     this.openSketch(tool.loadGuides(this.doc.guides));
   }
 
@@ -7918,6 +8116,14 @@ export class App implements ToolHost {
   private dropIntoSketch(ids: number[]): void {
     const tool = this.tool;
     if (!(tool instanceof SketchTool)) return;
+    // (kernel=native: face objects' points / outlines asked for first — mainNativeSweep sketchFacts)
+    const ask = ids.map((id) => this.doc.get(id)).filter((b): b is Body => !!b && b.kind === "face" && mn.goesNative(b.shape) && !ms.cachedSketchFacts(b.shape));
+    if (ask.length) {
+      void Promise.all(ask.map((b) => ms.sketchFactsAsync(b.shape as Shape, b.name, true))).then(() => this.tool === tool && this.dropIntoSketch(ids), (e) => this.fail(e));
+      return;
+    }
+    const facts = (b: Body) => (mn.goesNative(b.shape) ? ms.cachedSketchFacts(b.shape) : undefined);
+    const sf = this.sketchFrames.get(tool), o = sf?.origin.toArray() as V3, z = sf?.z.toArray() as V3;
     const took: string[] = [], refused: string[] = [];
     for (const id of ids) {
       const b = this.doc.get(id);
@@ -7930,12 +8136,14 @@ export class App implements ToolHost {
         this.toast(`Sketch: "${b.name}" is a picture — it stays as it is (draw over it)`, "error");
         continue;
       }
-      if (!tool.onPlane(b.shape as Shape | Wire)) {
+      const nf = facts(b);
+      if (!(nf && sf ? ms.onPlaneOf(nf, o, z) : tool.onPlane(b.shape as Shape | Wire))) {
         refused.push(b.name);
         continue;
       }
       try {
-        const got = sketchOfShape(b.shape as Shape | Wire, b.name);
+        if (nf?.got instanceof Error) throw nf.got;
+        const got = nf ? (nf.got as Exclude<ms.SketchFacts["got"], Error>) : sketchOfShape(b.shape as Shape | Wire, b.name);
         tool.takeIn(id, got.loops, got.opens);
         took.push(b.name);
       } catch (e) {

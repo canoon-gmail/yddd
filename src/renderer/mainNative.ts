@@ -19,7 +19,7 @@
  */
 import { Compound, CompSolid, Edge, Face, Shape as OcShape, Shell, Solid, Vertex, Wire } from "replicad";
 import { deserialize, serializeShape, takeMesh, type Geom, type Shape, type Tessellation } from "./kernel";
-import { info, isNative, read, release, setNative, twinOf, twinView, write, type Want } from "./kernelClient";
+import { infoSoon, isNative, read, release, setNative, twinOf, twinView, write, type Want } from "./kernelClient";
 import { meshTessellation, ShapeRef, type MeshView } from "./shapeRef";
 
 /** The native kernel is running (setting kernel=native, the Tauri build): bodies made natively. */
@@ -177,7 +177,7 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
   giveMesh(proxy, ref);
   // (its full facts — centres, areas, box — asked for now if it's not big: the viewport's gizmo, snapping and the
   // agent read them; until they come those read the replicad shape. Big ones' take seconds in the doc kernel)
-  if (fullSoon && !ref.full && ref.info.counts.faces <= FULL_SOON_FACES) void info(ref).catch(() => {});
+  if (fullSoon && !ref.full && ref.info.counts.faces <= FULL_SOON_FACES) infoSoon(ref);
   return proxy as Shape;
 }
 

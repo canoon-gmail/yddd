@@ -133,12 +133,19 @@ const traceDoc = (): boolean => {
   }
 };
 
+let inFlight = 0;
+
 async function request<T>(req: Record<string, unknown>): Promise<T> {
   const a = api();
   if (!a || !(await nativeReady())) throw new Error("the native kernel isn't running");
-  const t0 = performance.now();
-  const r = decode<{ error?: string } & Record<string, unknown>>(await a.kernelDoc(encode({ doc: req })));
-  if (traceDoc()) console.info(`[kernel] ${String(req.op)}${req.f ? " " + String(req.f) : ""}: ${(performance.now() - t0).toFixed(1)} ms`);
+  const t0 = performance.now(), others = inFlight++;
+  const r = decode<{ error?: string } & Record<string, unknown>>(await a.kernelDoc(encode({ doc: req })).finally(() => inFlight--));
+  if (traceDoc()) {
+    // (sent at t0 with `others` in flight; total = waiting behind them + the kernel's own time (`ms`) + the trip)
+    // (`waitMs`: of that, waiting in the doc kernel — an op for reads to end, a read for a reader)
+    const total = performance.now() - t0, ms = typeof r.ms === "number" ? r.ms : NaN, wait = typeof r.waitMs === "number" ? r.waitMs : 0;
+    console.info(`[kernel] ${String(req.op)}${req.f ? " " + String(req.f) : ""}${req.level ? " " + String(req.level) : ""}${req.bg ? " (bg)" : ""}: ${total.toFixed(1)} ms (kernel ${ms.toFixed(1)}, waited there ${wait.toFixed(1)}, else ${(total - ms - wait).toFixed(1)}; ${others} ahead) at ${t0.toFixed(0)}`);
+  }
   if (r.error !== undefined) throw new Error(r.error);
   return r as T;
 }
@@ -170,24 +177,40 @@ export async function write(ref: ShapeRef): Promise<string> {
 }
 
 const fetching = new WeakMap<ShapeRef, Promise<ShapeInfo>>();
+/** Full facts being fetched in the background (asked with `background`, no one waiting for them yet). */
+const fetchingBg = new WeakSet<ShapeRef>();
 
-/** Its ShapeInfo at `level` (full: the centres, areas, box…), kept on the ref; asked once at a time. */
-export function info(ref: ShapeRef, level: "fast" | "full" = "full"): Promise<ShapeInfo> {
-  const root = ref.root;
+/**
+ * Its ShapeInfo at `level` (full: the centres, areas, box…), kept on the ref; asked once at a time. `background`:
+ * asked ahead, no one waits for it now (a new shape's full facts, mainNative nshapeOf; twinView) — the doc kernel
+ * does it when no op or other read waits, and stops it for an op that comes (rustocc kernel-host main.rs serve_doc);
+ * a later ask that waits for it (no `background`) moves it up.
+ */
+export function info(ref: ShapeRef, level: "fast" | "full" = "full", opts: { background?: boolean } = {}): Promise<ShapeInfo> {
+  const root = ref.root, bg = !!opts.background;
   if (level === "full" && root.full) return Promise.resolve(root.info);
   let p = level === "full" ? fetching.get(root) : undefined;
+  // (asked in the background, now waited for: asked again without — the doc kernel merges the two, answers both)
+  if (p && !bg && fetchingBg.has(root)) {
+    fetchingBg.delete(root);
+    void request({ op: "info", id: arg(root), level }).catch(() => {});
+  }
   if (!p) {
-    p = request<{ info: ShapeInfo }>({ op: "info", id: arg(root), level }).then((r) => {
+    p = request<{ info: ShapeInfo }>({ op: "info", id: arg(root), level, ...(bg ? { bg: true } : {}) }).then((r) => {
       if (level === "full" || !root.full) root.info = r.info;
       return r.info;
     });
     if (level === "full") {
       fetching.set(root, p);
-      void p.finally(() => fetching.delete(root)).catch(() => {});
+      if (bg) fetchingBg.add(root);
+      void p.finally(() => (fetching.delete(root), fetchingBg.delete(root))).catch(() => {});
     }
   }
   return p;
 }
+
+/** Its full facts asked ahead, in the background (see `info`): nothing waits for them now. */
+export const infoSoon = (ref: ShapeRef): void => void info(ref, "full", { background: true }).catch(() => {});
 
 /** Its display mesh (quality: display / preview / standIn), kept on the ref. */
 export async function mesh(ref: ShapeRef, quality: "display" | "preview" | "standIn" = "display"): Promise<MeshView> {
@@ -289,14 +312,14 @@ export function twinOf(shape: unknown): ShapeRef | null {
 export function twinView(shape: unknown, full = false): ShapeRef | null {
   if (!twinsOn && !(shape instanceof ShapeRef)) return null;
   if (shape instanceof ShapeRef) {
-    if (full && !shape.full) void info(shape).catch(() => {});
+    if (full && !shape.full) infoSoon(shape);
     return shape;
   }
   const nat = shape && typeof shape === "object" ? natives.get(shape) : undefined;
   if (nat) {
     // (as a twin: its full facts asked for, the replicad shape read meanwhile — mainNative.ts asks for them early)
     if (full && !nat.full) {
-      if (!noFull.has(shape as object)) void info(nat).catch(() => {});
+      if (!noFull.has(shape as object)) infoSoon(nat);
       return null;
     }
     return nat;
@@ -304,7 +327,7 @@ export function twinView(shape: unknown, full = false): ShapeRef | null {
   const t = twinOf(shape);
   if (!t) return null;
   if (full && !t.full) {
-    void info(t).catch(() => {});
+    infoSoon(t);
     return null;
   }
   let v = views.get(shape as object);

@@ -18,6 +18,11 @@
  * `holes<stem>` (batch 3's leftovers): Resize hole / pin (rims selected, S), Delete with rims selected, a square
  * pocket resized and filled, Bump out / in, Punch, Fillet with faces selected, Cut by a guide lying on a face, and the
  * text letters made again (textLetters natively against kernel.ts's) — then the bodies' report.
+ *
+ * `sweep<stem>` (batch 4): Sweep (turn / size / twist / end size, a solid's face joined, a field dragged: latest wins),
+ * Loft (wall + bulge, smooth through three, from a solid's face), Loft face (smooth), Scrape, Split face along a guide,
+ * text placement (natively against kernel.ts's), Edit in sketch (a face object, a path) and Sketch on a solid's face
+ * opened and closed — then the bodies' report and how many replicad views of native bodies were made on the way.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape } from "./kernel";
@@ -40,6 +45,7 @@ export async function mainSelftest(app: any, out: string): Promise<void> {
   if (out === "copybench") return copyBench(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("copy")) return copies(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("holes")) return holes(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("sweep")) return sweeps(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`start (${mode})`);
@@ -669,6 +675,136 @@ async function holes(app: any, out: string): Promise<void> {
   const rep = report(app);
   log(JSON.stringify({ mode, times, ops: opStats, replicadViews: views }));
   rep.forEach((b: unknown, i: number) => log(`HOLES bodies ${i} ${JSON.stringify(b)}`));
+  await app.saveTo(`${out.slice(5)}-${mode}.yddd`);
+  log("done");
+}
+
+async function sweeps(app: any, out: string): Promise<void> {
+  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  log(`sweep start (${mode})`);
+  const K = await import("./kernel");
+  const times: Record<string, number> = {};
+  const byName = (n: string) => app.doc.bodies.find((b: any) => b.name === n);
+  const settle = async (v: number) => {
+    for (let k = 0; k < 3000 && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+  };
+  const make = async (f: () => unknown): Promise<string> => {
+    const v = app.doc.version;
+    await f();
+    await settle(v);
+    return app.doc.bodies.at(-1).name;
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (!i) throw new Error(`no field ${key}`);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const select = (items: [string, string, number][]) => {
+    app.setMode(items.some(([k]) => k === "face") ? "face" : "body");
+    app.setSelection(items.map(([kind, n, id]) => ({ kind, body: byName(n).id, id })));
+  };
+  /** Timed till the model changed; `set`: the panel's fields (each list: values one per frame — a drag), then Apply. */
+  const step = async (name: string, start: () => unknown, set?: Record<string, number | number[]>) => {
+    const v = app.doc.version, t0 = performance.now();
+    await start();
+    if (set) {
+      for (let k = 0; k < 1000 && !app.op; k++) await sleep(10);
+      if (!app.op) throw new Error(`${name}: the panel didn't open`);
+      for (const [k, x] of Object.entries(set)) {
+        for (const y of Array.isArray(x) ? x : [x]) {
+          setField(k, y);
+          app.previewOp();
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+      }
+      await sleep(150);
+      await app.applyOpWhenReady();
+    }
+    await settle(v);
+    times[name] = Math.round(performance.now() - t0);
+    if (app.doc.version === v) log(`step ${name}: no change ${app.op ? `(panel: ${app.opPanel?.querySelector(".op-error")?.textContent})` : ""}`);
+    app.endInteractions?.();
+  };
+  const path = (segs: any[]) => make(() => app.finish(K.sketchPath(segs) as never, "Path", "path"));
+  const at = (z: number): Frame => ({ ...Z, origin: [0, 0, z] });
+  // Sweep: a rectangle along a bend (turned, smaller, ending smaller; the turn dragged), a box's top along a path, joined
+  const s7 = Math.SQRT1_2 * 10;
+  const bend = await path([{ kind: "line", a: [0, 0, 0], b: [0, 0, 20] }, { kind: "arc", a: [0, 0, 20], m: [10 - s7, 0, 20 + s7], b: [10, 0, 30] }]);
+  const rect = await make(() => app.finish(makeRectFace(Z, [0, 0, 0], 6, 3), "Rectangle", "face"));
+  await step("sweep_options", () => (select([["body", rect, 0], ["body", bend, 0]]), app.run("op.sweep", false)), { round: 1, size: 80, endSize: 50, turn: [0, 5, 10, 15, 20, 25, 30] });
+  const box1 = await make(() => app.finish(makeBox(Z, [60, 0, 10], 20, 20, 20), "Box", "solid"));
+  const onBox = await path([{ kind: "line", a: [60, 0, 30], b: [60, 0, 45] }, { kind: "arc", a: [60, 0, 45], m: [63, 0, 48], b: [68, 0, 49] }]);
+  await step("sweep_join", async () => (select([["face", box1, await faceToward(byName(box1), [0, 0, 1])], ["body", onBox, 0]]), app.run("op.sweep", false)), { round: 1, size: 50 });
+  const up = await path([{ kind: "line", a: [-40, 0, 0], b: [-40, 0, 30] }]);
+  const rect2 = await make(() => app.finish(makeRectFace(Z, [-40, 0, 0], 6, 3), "Rectangle", "face"));
+  await step("sweep_twist", () => (select([["body", rect2, 0], ["body", up, 0]]), app.run("op.sweep", false)), { twist: 90, endSize: 70 });
+  // Loft: circle to rectangle (wall, bulge), three circles smooth, a box's top to a circle
+  const c0 = await make(() => app.finish(makeCircleFace(at(0), [0, 60, 0], 5), "Circle", "face"));
+  const r15 = await make(() => app.finish(makeRectFace(at(15), [0, 60, 15], 8, 4), "Rectangle", "face"));
+  await step("loft_wall_bulge", () => (select([["body", c0, 0], ["body", r15, 0]]), app.run("op.loft", false)), { wall: 1, bulge: [5, 10, 15, 20] });
+  const ca = await make(() => app.finish(makeCircleFace(at(0), [40, 60, 0], 5), "Circle", "face"));
+  const cb = await make(() => app.finish(makeCircleFace(at(10), [40, 60, 10], 7), "Circle", "face"));
+  const cc = await make(() => app.finish(makeCircleFace(at(20), [40, 60, 20], 4), "Circle", "face"));
+  await step("loft_smooth3", () => (select([["body", ca, 0], ["body", cb, 0], ["body", cc, 0]]), app.run("op.loft", false)), { wall: 0, smooth: 1 });
+  const box2 = await make(() => app.finish(makeBox(Z, [100, 0, 10], 20, 20, 20), "Box", "solid"));
+  const c45 = await make(() => app.finish(makeCircleFace(at(45), [100, 0, 45], 4), "Circle", "face"));
+  await step("loft_from_face", async () => {
+    app.setMode("face");
+    app.setSelection([{ kind: "face", body: byName(box2).id, id: await faceToward(byName(box2), [0, 0, 1]) }, { kind: "body", body: byName(c45).id, id: 0 }]);
+    app.run("op.loft", false);
+  }, { wall: 0 });
+  // Loft face through three open paths, smooth
+  const p1 = await path([{ kind: "line", a: [0, 100, 0], b: [20, 100, 0] }]);
+  const p2 = await path([{ kind: "arc", a: [0, 110, 5], m: [10, 112, 5], b: [20, 110, 5] }]);
+  const p3 = await path([{ kind: "line", a: [20, 120, 0], b: [10, 121, 2] }, { kind: "line", a: [10, 121, 2], b: [0, 120, 0] }]);
+  await step("loft_face", () => (select([["body", p1, 0], ["body", p2, 0], ["body", p3, 0]]), app.run("op.loft", false)), { smooth: 1 });
+  // Scrape: an arc slid along a line across a box's top
+  const box3 = await make(() => app.finish(makeBox(Z, [0, -60, 10], 20, 20, 20), "Box", "solid"));
+  const blade = await path([{ kind: "arc", a: [-15, -75, 25], m: [0, -75, 18], b: [15, -75, 25] }]);
+  const route = await path([{ kind: "line", a: [0, -75, 18], b: [0, -45, 18] }]);
+  void box3;
+  await step("scrape", () => (select([["body", blade, 0], ["body", route, 0]]), app.run("op.scrape", false)), { big: 0 });
+  // Split face: a box's top and front split by a guide's plane (x = 143)
+  const box4 = await make(() => app.finish(makeBox(Z, [140, 0, 10], 20, 20, 20), "Box", "solid"));
+  app.doc.setGuides([...app.doc.guides, { a: [143, -20, 30], b: [143, 20, 30] }], "Add guide");
+  await step("split_face", async () => {
+    const b = byName(box4);
+    app.opSplitFace(new Map([[b.id, [await faceToward(b, [0, 0, 1]), await faceToward(b, [0, -1, 0])]]]), app.doc.guides.length - 1);
+  });
+  // Text placement: letters made, moved — found again natively and by kernel.ts
+  {
+    const src = { text: "Hi 8", font: "", height: 10, align: "left", letterSpacing: 0, lineSpacing: 1, frame: { origin: [1, 2, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] } } as any;
+    if (!K.textFontReady()) await K.loadTextFont();
+    const letters = K.makeTextFaces(src.frame, src.frame.origin, src.text, src).map((f: any) => K.rotateShape(K.translateShape(f, [5, -3, 7]), 40, [0, 0, 0], [1, 1, 0]));
+    const want = K.textPlacement(src, letters as never);
+    const t0 = performance.now();
+    const got = isNative() ? await app.textPlacementOf(src, await (await import("./mainNativeOps")).nativizedAll(letters as never)) : null;
+    times.text_placement = Math.round(performance.now() - t0);
+    const f6 = (p: any) => p && JSON.stringify({ o: p.frame.origin.map(r6), z: p.frame.z.map(r6), s: r6(p.scale), push: p.push, flip: p.flip });
+    log(`text placement: ${f6(want)}${isNative() ? ` native ${f6(got)} same ${f6(got) === f6(want)}` : ""}`);
+  }
+  // Edit in sketch (a face object and a path), Sketch on a solid's face: opened, then closed
+  const sketchOpen = async (name: string, start: () => unknown) => {
+    const t0 = performance.now();
+    await start();
+    for (let k = 0; k < 500 && app.tool?.name !== "Sketch"; k++) await sleep(10);
+    times[name] = Math.round(performance.now() - t0);
+    log(`${name}: ${app.tool?.name === "Sketch" ? `open, taken ${JSON.stringify(app.tool.taken ?? [])}` : "NOT OPEN"}`);
+    app.endSketch();
+  };
+  const circ = await make(() => app.finish(makeCircleFace(Z, [200, 0, 0], 6), "Circle", "face"));
+  const line = await path([{ kind: "line", a: [190, 10, 0], b: [210, 12, 0] }]);
+  await sketchOpen("edit_in_sketch", () => (select([["body", circ, 0], ["body", line, 0]]), app.startSketch()));
+  await sketchOpen("sketch_on_face", async () => (select([["face", box2, await faceToward(byName(box2), [1, 0, 0])]]), app.startSketch()));
+  const views = stats.views;
+  const rep = report(app);
+  log(JSON.stringify({ mode, times, ops: opStats, replicadViews: views }));
+  rep.forEach((b: unknown, i: number) => log(`SWEEP bodies ${i} ${JSON.stringify(b)}`));
   await app.saveTo(`${out.slice(5)}-${mode}.yddd`);
   log("done");
 }

@@ -67,14 +67,14 @@ export const extruded = (shape: Shape, faceId: number, d: number, endScale: numb
 
 type Moves = { moves: Map<number, V3>; prism: boolean } | Error;
 const facts = new WeakMap<object, Map<string, unknown>>();
-const factOf = (s: Shape, k: string): unknown => facts.get(s)?.get(k);
+export const factOf = (s: Shape, k: string): unknown => facts.get(s)?.get(k);
 function keepFact(s: Shape, k: string, v: unknown): void {
   let m = facts.get(s);
   if (!m) facts.set(s, (m = new Map()));
   m.set(k, v);
 }
 /** Ask once (the answer — or the error — kept). */
-async function fact<T>(s: Shape, k: string, ask: (ref: ShapeRef) => Promise<T>): Promise<T> {
+export async function fact<T>(s: Shape, k: string, ask: (ref: ShapeRef) => Promise<T>): Promise<T> {
   if (facts.get(s)?.has(k)) return factOf(s, k) as T;
   let v: unknown;
   try {

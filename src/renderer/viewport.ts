@@ -19,6 +19,8 @@ import { faceTessellation, meshHasFaces, type MeshTessellation } from "./meshops
 import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
 import { twinView } from "./kernelClient";
+import { isNShape } from "./mainNative";
+import { pictureUVs as kernelPictureUVs } from "./kernelApi.gen";
 import { isEdgeRef, isFaceRef, isShapeRef, type ShapeRef } from "./shapeRef";
 
 /**
@@ -52,6 +54,27 @@ interface Exact {
  * centres, areas, the box are needed — a twin without them yet is read with replicad meanwhile (they're asked for).
  */
 const nativeOf = (body: Body, full = false): ShapeRef | null => (body.kind === "solid" || body.kind === "face" ? twinView(body.shape, full) : null);
+
+/**
+ * A picture's texture coordinates from its face's 4 outline corners (kernel.ts pointCenter): each point of P's place
+ * across the edge corner → corner + dir (u) and up corner → corner − dir (v). Null: not 4 corners, or squashed.
+ */
+function uvsOf(cs: V3[], corner: number, dir: number, P: ArrayLike<number>): Float32Array | null {
+  if (cs.length !== 4) return null;
+  const o = new THREE.Vector3(...cs[corner]);
+  const a = new THREE.Vector3(...cs[(corner + dir + 4) % 4]).sub(o), b = new THREE.Vector3(...cs[(corner - dir + 4) % 4]).sub(o);
+  // p − o = u a + v b: solved with the dot products (a and b need not be square to each other)
+  const aa = a.dot(a), bb = b.dot(b), ab = a.dot(b), det = aa * bb - ab * ab;
+  if (det <= 1e-12) return null;
+  const out = new Float32Array((P.length / 3) * 2), d = new THREE.Vector3();
+  for (let i = 0, j = 0; i < P.length; i += 3, j += 2) {
+    d.set(P[i] - o.x, P[i + 1] - o.y, P[i + 2] - o.z);
+    const da = d.dot(a), db = d.dot(b);
+    out[j] = (bb * da - ab * db) / det;
+    out[j + 1] = (aa * db - ab * da) / det;
+  }
+  return out;
+}
 
 /** A dimension on screen: a panel's measurement may say more than its length ("2 squares · 83.5"). */
 export type ShownDimension = Dimension & { readonly text?: string };
@@ -323,8 +346,9 @@ export class Viewport {
     pathEdge: new LineMaterial({ color: 0xff69b4, linewidth: 2.4 }),
     /** The world X line in the Front / Back view (Num1), Y in the Right / Left view (Num3): thicker, full red / green — the
      * ground seen edge on, it's the line to read. */
-    axisFront: new LineMaterial({ color: 0xff2020, linewidth: 3 }),
-    axisSide: new LineMaterial({ color: 0x20e040, linewidth: 3 }),
+    // (drawn after the grid — see makeGrid's bold)
+    axisFront: new LineMaterial({ color: 0xff2020, linewidth: 3, transparent: true }),
+    axisSide: new LineMaterial({ color: 0x20e040, linewidth: 3, transparent: true }),
     edgeHover: new LineMaterial({ color: 0xe2e5e8, linewidth: 3.5 }),
     edgeSelected: new LineMaterial({ color: 0xffe08a, linewidth: 3.5 }),
     outlineHover: new LineMaterial({ color: 0x7cc4ff, linewidth: 2 }),
@@ -534,6 +558,10 @@ export class Viewport {
       const l = new LineSegments2(geo, mat);
       l.visible = false;
       l.raycast = () => {};
+      // (seen straight on the grid is edge-on: its lines in front of the axis, see-through and drawn after the opaque
+      // axis, covered it — wholly or not depending on the GPU's depth precision (Tauri / WebKitGTK: a grey line). So the
+      // axis is drawn after the grid's lines instead: transparent, later in the order; bodies still hide it)
+      l.renderOrder = 1;
       g.add(l);
       return l;
     };
@@ -991,23 +1019,45 @@ export class Viewport {
   private pictureUVs(body: Body, P: ArrayLike<number>): Float32Array | null {
     const pic = body.picture;
     if (!pic || body.kind !== "face") return null;
-    const nat = nativeOf(body, true);
+    const nat = nativeOf(body);
     if ((nat ?? body.shape).faces.length !== 1) return null;
-    const cs = nat ? nat.faces[0].pointCenter?.corners : pointCenter(body.shape, body.shape.faces[0].hashCode)?.corners;
-    if (!cs || cs.length !== 4) return null;
-    const o = new THREE.Vector3(...cs[pic.corner]);
-    const a = new THREE.Vector3(...cs[(pic.corner + pic.dir + 4) % 4]).sub(o), b = new THREE.Vector3(...cs[(pic.corner - pic.dir + 4) % 4]).sub(o);
-    // p − o = u a + v b: solved with the dot products (a and b need not be square to each other)
-    const aa = a.dot(a), bb = b.dot(b), ab = a.dot(b), det = aa * bb - ab * ab;
-    if (det <= 1e-12) return null;
-    const out = new Float32Array((P.length / 3) * 2), d = new THREE.Vector3();
-    for (let i = 0, j = 0; i < P.length; i += 3, j += 2) {
-      d.set(P[i] - o.x, P[i + 1] - o.y, P[i + 2] - o.z);
-      const da = d.dot(a), db = d.dot(b);
-      out[j] = (bb * da - ab * db) / det;
-      out[j + 1] = (aa * db - ab * da) / det;
+    // (native, its full facts not here yet: the doc kernel works them out — drawn as a picture when they come)
+    if (nat && !nat.full) {
+      this.pictureUVsLater(body, nat);
+      return null;
     }
-    return out;
+    const cs = nat ? nat.faces[0].pointCenter?.corners : pointCenter(body.shape, body.shape.faces[0].hashCode)?.corners;
+    return cs ? uvsOf(cs, pic.corner, pic.dir, P) : null;
+  }
+
+  /** The doc kernel's pictureUVs by shape (asked once per shape and corner / dir). */
+  private picUVs = new WeakMap<object, { key: string; job: Promise<{ corners: V3[]; uv: number[] } | null> }>();
+
+  /**
+   * A native picture body's texture coordinates from the doc kernel (kernelApi pictureUVs: kernel.ts pointCenter's
+   * corners, the sums above — the same numbers); its view (drawn as a plain face meanwhile) becomes a picture then.
+   */
+  private pictureUVsLater(body: Body, nat: ShapeRef): void {
+    const pic = body.picture!, key = `${pic.corner}:${pic.dir}`;
+    let asked = this.picUVs.get(body.shape);
+    if (!asked || asked.key !== key) {
+      asked = { key, job: kernelPictureUVs(nat, pic.corner, pic.dir).catch(() => null) };
+      this.picUVs.set(body.shape, asked);
+    }
+    void asked.job.then((r) => {
+      const v = this.views.get(body.id);
+      if (!r || !v || v.body !== body || this.isPicture(v)) return;
+      const P = v.mesh.geometry.getAttribute("position").array;
+      // (its uv are for the doc kernel's display mesh: another mesh — moved from a kept one — from the corners)
+      const uv = r.uv.length === (P.length / 3) * 2 ? Float32Array.from(r.uv) : uvsOf(r.corners, pic.corner, pic.dir, P);
+      if (!uv) return;
+      v.mesh.geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      v.mesh.material = this.pictureMats(pic.img, this.opacityOf(body.id));
+      this.placeView(v);
+      this.markDirty(body.id);
+      this.stamp++;
+      this.requestRender();
+    });
   }
 
   /** A picture's materials (normal, hover, selected: tinted), by image id and opacity; the texture drawn once it has loaded. */
@@ -1882,7 +1932,10 @@ export class Viewport {
     // Exact (double precision) B-rep geometry, so snapped values match the model exactly;
     // the float32 display mesh is only the fallback.
     if (v.body.kind === "mesh") return (v.snaps = { pts: new Float64Array(), kinds: new Uint8Array(), inner: new Uint8Array(), curved: new Uint8Array(), proj: null, projStamp: -1 }); // no edges / faces to snap to
-    const ex = this.exactOf(v.body, true)!;
+    // (a native body whose full facts — face centres — aren't here yet: its edges' facts now, face centres from the mesh
+    // meanwhile, not kept — worked out again once they come; no replicad shape read for it)
+    const early = isNShape(v.body.shape) && !nativeOf(v.body, true) ? nativeOf(v.body) : null;
+    const ex = (early as unknown as Exact | null) ?? this.exactOf(v.body, true)!;
     const exactEdges = new Map<number, ExactEdge>(ex.edges.map((ed) => [ed.hashCode, ed]));
     const exactFaces = new Map<number, ExactFace>(ex.faces.map((fc) => [fc.hashCode, fc]));
     for (let e = 0; e < v.edgeIds.length; e++) {
@@ -2014,8 +2067,9 @@ export class Viewport {
       }
       if (A > 0) add(cx / A, cy / A, cz / A, 1);
     }
-    v.snaps = { pts: Float64Array.from(pts), kinds: Uint8Array.from(kinds), inner: Uint8Array.from(inner), curved: Uint8Array.from(curved), proj: null, projStamp: -1 };
-    return v.snaps;
+    const snaps = { pts: Float64Array.from(pts), kinds: Uint8Array.from(kinds), inner: Uint8Array.from(inner), curved: Uint8Array.from(curved), proj: null, projStamp: -1 };
+    if (!early) v.snaps = snaps;
+    return snaps;
   }
 
   /** A body's straight edges, start and end (exact B-rep), worked out once (see BodyView.lines). */
@@ -2247,6 +2301,16 @@ export class Viewport {
         if (exact?.geomType === "LINE") {
           const a = new THREE.Vector3(...(exact.startPoint.toTuple() as V3)), b = new THREE.Vector3(...(exact.endPoint.toTuple() as V3));
           this.ray(cx, cy).distanceSqToSegment(a, b, undefined, ed.point);
+        } else if (exact && isEdgeRef(exact) && isNShape(body.shape)) {
+          // (native facts: a circle's nearest point worked out here — kernel.ts nearestOnEdge would read the body's
+          // replicad shape; another curve keeps the display mesh's point, as a ShapeRef body does)
+          const ci = exact.circle;
+          if (ci) {
+            const c = new THREE.Vector3(...ci.center), n = new THREE.Vector3(...ci.normal).normalize();
+            const d = ed.point.clone().sub(c);
+            d.addScaledVector(n, -d.dot(n));
+            if (d.lengthSq() > 1e-18) ed.point.copy(c).addScaledVector(d.normalize(), ci.radius);
+          }
         } else if (exact && !isShapeRef(body.shape)) {
           // (a body that is only a ShapeRef keeps the display mesh's point — the exact one is an async call)
           const q = body.kind === "mesh" ? null : nearestOnEdge(body.shape, ed.edgeId, ed.point.toArray() as V3);
