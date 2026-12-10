@@ -1421,6 +1421,8 @@ function sketchSegsOfEdge(e: Edge, name: string): SketchSeg[] {
   const keep = <T>(o: T): T => (tmp.push(o as unknown as { delete(): void }), o);
   try {
     const c = oc.BRep_Tool.Curve(e.wrapped, 0, 0);
+    // (an edge with no 3D curve — test11's "Face 2": the WASM call below crashed on the null curve)
+    if (!c.returnValue) throw new Error(`Sketch: "${name}" has an edge with no curve the sketch can't edit`);
     let bs = keep(oc.GeomConvert.CurveToBSplineCurve(keep(new oc.Geom_TrimmedCurve(c.returnValue, c.First, c.Last, true, true)) as never));
     if (bs.IsPeriodic()) bs.SetNotPeriodic();
     const pole = (i: number): V3 => {

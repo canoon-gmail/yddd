@@ -282,8 +282,28 @@ export class Doc {
    */
   relinkDims: ((dims: readonly Dimension[], prev: Snapshot, next: Snapshot) => readonly Dimension[]) | null = null;
 
+  /**
+   * The same in the native kernel (set by the app, kernel=native): a promise of the relinked dimensions, or null (then
+   * relinkDims). The step is made with the dimensions as they were; they're changed in place when the answer comes, if
+   * that step is still the current one (undone meanwhile: dropped).
+   */
+  relinkDimsAsync: ((dims: readonly Dimension[], prev: Snapshot, next: Snapshot) => Promise<readonly Dimension[]> | null) | null = null;
+
   private relinked(dims: readonly Dimension[], next: Snapshot): readonly Dimension[] {
-    return this.relinkDims && next !== this.snapshot && dims.some((d) => d.body !== undefined) ? this.relinkDims(dims, this.snapshot, next) : dims;
+    if (next === this.snapshot || !dims.some((d) => d.body !== undefined)) return dims;
+    const later = this.relinkDimsAsync?.(dims, this.snapshot, next);
+    if (later) {
+      void later
+        .then((r) => {
+          if (r === dims || this.snapshot !== next || this.dimList !== dims) return;
+          this.dimList = r;
+          this.version++;
+          this.emit();
+        })
+        .catch((e) => console.warn("relinking dimensions:", e));
+      return dims;
+    }
+    return this.relinkDims ? this.relinkDims(dims, this.snapshot, next) : dims;
   }
 
   /**

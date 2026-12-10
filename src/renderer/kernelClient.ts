@@ -118,10 +118,21 @@ function arg(v: unknown): unknown {
 /** Ids of the ShapeRefs this page made and hasn't released. */
 const live = new Set<number>();
 
+/** Setting yddd.docTrace = 1: each doc-kernel request's time on the console. */
+const traceDoc = (): boolean => {
+  try {
+    return localStorage.getItem("yddd.docTrace") === "1";
+  } catch {
+    return false;
+  }
+};
+
 async function request<T>(req: Record<string, unknown>): Promise<T> {
   const a = api();
   if (!a || !(await nativeReady())) throw new Error("the native kernel isn't running");
+  const t0 = performance.now();
   const r = decode<{ error?: string } & Record<string, unknown>>(await a.kernelDoc(encode({ doc: req })));
+  if (traceDoc()) console.info(`[kernel] ${String(req.op)}${req.f ? " " + String(req.f) : ""}: ${(performance.now() - t0).toFixed(1)} ms`);
   if (r.error !== undefined) throw new Error(r.error);
   return r as T;
 }
@@ -235,10 +246,24 @@ export function setTwin(shape: object, ref: ShapeRef): void {
   gone.register(shape, ref.root);
 }
 
+/**
+ * Native bodies (mainNative.ts, kernel=native): a body's shape held by the doc kernel — a replicad-shaped stand-in whose
+ * replicad shape is only made when something asks for it — with its ShapeRef view (ids: `base` + place).
+ */
+const natives = new WeakMap<object, ShapeRef>();
+/** Natives whose full facts aren't asked for by twinView (big: seconds in the doc kernel — the replicad shape is read instead). */
+const noFull = new WeakSet<object>();
+/** `shape` (mainNative.ts's stand-in) is the doc kernel's shape `view` (a ShapeRef view with the ids the app uses). */
+export function setNative(shape: object, view: ShapeRef, askFull = true): void {
+  natives.set(shape, view);
+  if (!askFull) noFull.add(shape);
+}
+
 /** The ShapeRef twin of a replicad shape, if it has one (ids: places). A ShapeRef: itself. */
 export function twinOf(shape: unknown): ShapeRef | null {
   if (shape instanceof ShapeRef) return shape;
-  return (shape && typeof shape === "object" ? twins.get(shape) : undefined) ?? null;
+  if (!shape || typeof shape !== "object") return null;
+  return natives.get(shape)?.root ?? twins.get(shape) ?? null;
 }
 
 /**
@@ -252,6 +277,15 @@ export function twinView(shape: unknown, full = false): ShapeRef | null {
   if (shape instanceof ShapeRef) {
     if (full && !shape.full) void info(shape).catch(() => {});
     return shape;
+  }
+  const nat = shape && typeof shape === "object" ? natives.get(shape) : undefined;
+  if (nat) {
+    // (as a twin: its full facts asked for, the replicad shape read meanwhile — mainNative.ts asks for them early)
+    if (full && !nat.full) {
+      if (!noFull.has(shape as object)) void info(nat).catch(() => {});
+      return null;
+    }
+    return nat;
   }
   const t = twinOf(shape);
   if (!t) return null;

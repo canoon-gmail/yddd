@@ -263,8 +263,11 @@ export class ShapeRef {
     id: number,
     info: ShapeInfo,
     mesh: MeshView | null,
-    /** hashCodes to hand out instead of places (a twin's view: the replicad shape's ids, by place) */
-    readonly ids: { faces: ArrayLike<number>; edges: ArrayLike<number> } | null = null,
+    /**
+     * hashCodes to hand out instead of places (a twin's view: the replicad shape's ids, by place; a native body's:
+     * `base` + place — mainNative.ts — then looked up without a search)
+     */
+    readonly ids: { faces: ArrayLike<number>; edges: ArrayLike<number>; base?: number } | null = null,
     /** the ShapeRef this one is a view of */
     readonly of: ShapeRef | null = null,
   ) {
@@ -317,10 +320,12 @@ export class ShapeRef {
   /** A face / edge by its hashCode (a place, or the twin's id). */
   face(hash: number): FaceRef | undefined {
     if (!this.ids) return this.faces[hash];
+    if (this.ids.base !== undefined) return this.faces[hash - this.ids.base];
     return this.faces.find((f) => f.hashCode === hash);
   }
   edge(hash: number): EdgeRef | undefined {
     if (!this.ids) return this.edges[hash];
+    if (this.ids.base !== undefined) return this.edges[hash - this.ids.base];
     return this.edges.find((e) => e.hashCode === hash);
   }
   /** The places of seamEdgeIds / nearSmoothEdgeIds, as hashCodes. */
@@ -337,7 +342,7 @@ export class ShapeRef {
     return ids ? meshTessellation(this.mesh, (p) => ids.faces[p] ?? -1, (p) => ids.edges[p] ?? -1) : meshTessellation(this.mesh);
   }
   /** A view handing out other hashCodes (a twin's: the replicad shape's ids by place). Same id, info, mesh. */
-  withIds(ids: { faces: ArrayLike<number>; edges: ArrayLike<number> }): ShapeRef {
+  withIds(ids: { faces: ArrayLike<number>; edges: ArrayLike<number>; base?: number }): ShapeRef {
     return new ShapeRef(this.id, this.info, this.mesh, ids, this.of ?? this);
   }
   /** The ShapeRef itself (not a view). */
