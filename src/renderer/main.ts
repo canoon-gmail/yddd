@@ -241,6 +241,7 @@ import * as ma from "./mainNativeArray";
 import * as mh from "./mainNativeHoles";
 import * as ms from "./mainNativeSweep";
 import * as mb from "./mainNativeBg";
+import { exportsNatively, exportStepNative, exportStlNative, meshForExportNative, solidToMeshNative, stlTriangleCountNative } from "./agentNative";
 import { cancel as docCancel, info as kinfo, kernelMode, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
 import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
@@ -6713,13 +6714,13 @@ export class App implements ToolHost {
    */
   private async applyMeshBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): Promise<number[] | null> {
     if (!manifoldReady()) throw new Error(`${label}: the mesh tools are still loading — try again in a moment`);
-    const asMesh = (b: Body): TriMesh => {
+    const asMesh = async (b: Body): Promise<TriMesh> => {
       if (b.kind === "mesh") return b.shape;
       if (b.kind !== "solid") throw new Error(notEditable(label, b));
-      return meshOfSolid(b.shape as Solid);
+      return meshOfSolidAsync(b.shape as Solid);
     };
     // (rustmesh's exact booleans first — see rustmesh.ts; else Manifold)
-    const a = asMesh(target), bs = tools.map(asMesh);
+    const a = await asMesh(target), bs = await Promise.all(tools.map(asMesh));
     const fast = await rustBoolean(op, a, bs);
     const res = fast ? (fast.faceIds.length ? fast : null) : meshBoolean(op, a, bs, [target, ...tools].map((b) => `"${b.name}"`));
     if (!res) throw new Error(op === "intersect" ? "result is empty (they don't overlap)" : "result is empty");
@@ -10602,7 +10603,8 @@ export class App implements ToolHost {
   /** The quality asked first (Draft / Normal / Fine — curves keep it for good), then converted behind the busy dialog. */
   private async convertToMeshAsk(ids: number[]): Promise<void> {
     const solids = ids.map((id) => this.doc.get(id)!.shape as Solid);
-    const big = solids.reduce((n, s) => n + s.faces.length, 0) > 150 || solids.some((s) => !isPolyhedral(s) && s.faces.some((f) => f.geomType === "BSPLINE_SURFACE"));
+    // (kernel=native: from the native facts — no replicad views)
+    const big = nativeBodies() ? mb.bigToMesh(solids) : solids.reduce((n, s) => n + s.faces.length, 0) > 150 || solids.some((s) => !isPolyhedral(s) && s.faces.some((f) => f.geomType === "BSPLINE_SURFACE"));
     const q = await this.stlQualityDialog(solids, "mesh", {
       title: `Convert to mesh solid — quality`,
       button: "Convert",
@@ -10616,12 +10618,12 @@ export class App implements ToolHost {
     this.runBusy(true, `Converting ${ids.length > 1 ? `${ids.length} solids` : `"${this.doc.get(ids[0])?.name ?? ""}"`} to a mesh…`, () => this.convertToMeshNow(ids, q));
   }
 
-  private convertToMeshNow(ids: number[], q: StlQuality): void {
+  private async convertToMeshNow(ids: number[], q: StlQuality): Promise<void> {
     if (ids.some((id) => this.doc.get(id)?.kind !== "solid")) return; // (changed meanwhile)
     const made = new Map<number, Body>();
     for (const id of ids) {
       const b = this.doc.get(id)!;
-      made.set(id, { ...this.doc.makeBody(meshOfSolid(b.shape as Solid, q), "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) });
+      made.set(id, { ...this.doc.makeBody(await meshOfSolidAsync(b.shape as Solid, q), "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) });
     }
     this.doc.commit(this.doc.bodies.map((b) => made.get(b.id) ?? b), "Convert to mesh");
     this.setMode("body");
@@ -12543,16 +12545,19 @@ export class App implements ToolHost {
         est.textContent = "…";
         timer = window.setTimeout(count, 250);
       };
-      const count = () => {
+      let asked = 0; // (kernel=native: the count comes later — a reply to an older quality is dropped)
+      const count = async () => {
         const q = read();
         if (!q) return void (est.textContent = "Accuracy ≥ 0.0005 mm, angle 0.5–60°");
+        const mine = ++asked;
         try {
-          const n = stlTriangleCount(solids, q);
+          const n = exportsNatively() ? await stlTriangleCountNative(solids, q) : stlTriangleCount(solids, q);
+          if (mine !== asked) return;
           // (a mesh in the .yddd file: 36 bytes a triangle + its face number, as base64 text)
           const mb = opts ? (n * 40 * 4) / 3 / 1e6 : (84 + 50 * n) / 1e6, size = mb < 0.1 ? `${Math.max(1, Math.round(mb * 1000))} KB` : `${mb.toFixed(1)} MB`;
           est.textContent = `≈ ${n.toLocaleString()} triangles · ${opts ? `about ${size} in the file` : size}`;
         } catch (e) {
-          est.textContent = errorMessage(e);
+          if (mine === asked) est.textContent = errorMessage(e);
         }
       };
       const show = (q: StlQuality) => {
@@ -12589,12 +12594,17 @@ export class App implements ToolHost {
   }
 
   /** Bodies that would print badly: a solid that isn't closed or that OpenCascade finds broken, a mesh with gaps. */
-  private printProblems(bodies: Body[]): { body: Body; why: string }[] {
+  private async printProblems(bodies: Body[]): Promise<{ body: Body; why: string }[]> {
     const out: { body: Body; why: string }[] = [];
     for (const b of bodies) {
       if (b.kind === "mesh") {
         const open = openEdgeCount(meshForExport(b.shape, { tolerance: 0.02, angle: 8 }));
         if (open) out.push({ body: b, why: `not closed — ${open} open edge${open === 1 ? "" : "s"} (gaps in the mesh)` });
+      } else if (b.kind === "solid" && exportsNatively() && isNShape(b.shape)) {
+        // (kernel=native: the doc kernel's solidPieces / isValid)
+        const p = await mb.solidProblem(b.shape as Shape);
+        if (p === "open") out.push({ body: b, why: "not a closed solid (an open surface)" });
+        else if (p === "broken") out.push({ body: b, why: "not a valid solid (OpenCascade finds it broken)" });
       } else if (b.kind === "solid") {
         if (!solidPieces(b.shape).length) out.push({ body: b, why: "not a closed solid (an open surface)" });
         else if (!isValidShape(b.shape)) out.push({ body: b, why: "not a valid solid (OpenCascade finds it broken)" });
@@ -12638,7 +12648,7 @@ export class App implements ToolHost {
       return;
     }
     // Solids OpenCascade finds broken or open, meshes with gaps: say so first (Cancel selects them).
-    const problems = this.printProblems(bodies);
+    const problems = await this.printProblems(bodies);
     if (problems.length) {
       const one = problems.length === 1;
       const choice = await window.yddd.ask({
@@ -12661,7 +12671,14 @@ export class App implements ToolHost {
     }
     try {
       let buf: ArrayBuffer | Uint8Array;
-      if (this.bgKernel.ready) {
+      if (exportsNatively()) {
+        // (kernel=native: written in the doc kernel — the app stays live; 3MF's ZIP made here, as kernel.ts does)
+        this.toast(`Exporting ${kind.toUpperCase()}…`);
+        buf =
+          kind === "step" ? await exportStepNative(bodies.map((b) => ({ shape: b.shape as Shape, name: b.name })))
+          : kind === "3mf" ? await write3mf(await Promise.all(bodies.map(async (b) => ({ name: b.name, mesh: await meshForExportNative(b.shape as Solid | TriMesh, quality!) }))))
+          : await exportStlNative(shapes as (Solid | TriMesh)[], quality!);
+      } else if (this.bgKernel.ready) {
         // Written in the background kernel: the app stays live meanwhile (a fine STL of a big model takes a while)
         const item = (b: Body): JobShape => (b.kind === "mesh" ? { mesh: b.shape.positions } : { brep: serializeShape(b.shape as Shape) });
         const job: KernelJob =
@@ -12726,8 +12743,9 @@ export class App implements ToolHost {
  * mesh can't be made finer later), its faces kept, and the gaps a tolerant solid leaves (B-spline faces meeting up to ~0.5 mm apart, each
  * meshed from its own surface) zipped shut — the mesh tools need a closed mesh.
  */
-function meshOfSolid(shape: Solid, quality: StlQuality = { tolerance: 0.005, angle: 3 }): TriMesh {
-  const m = solidToMesh(shape, quality), closed = closeGaps(m);
+async function meshOfSolidAsync(shape: Solid, quality: StlQuality = { tolerance: 0.005, angle: 3 }): Promise<TriMesh> {
+  // (kernel=native: meshed in the doc kernel — the same triangles as kernel.ts solidToMesh's counts / faces)
+  const m = exportsNatively() ? await solidToMeshNative(shape, quality) : solidToMesh(shape, quality), closed = closeGaps(m);
   return closed ? new TriMesh(closed.positions, closed.faceIds) : m;
 }
 

@@ -381,7 +381,8 @@ export function openNutBolt(app: App): void {
     app.runBusy(true, `Making the ${o.size.name} nut and bolt…`, async () => {
       let solids: Solid[];
       try {
-        if (!app.bgKernel.ready && !textFontReady()) await loadTextFont(); // (the thread cutter's size label)
+        // (the thread cutter's size label, made here: not when the doc kernel makes the parts — it has its own fonts)
+        if (!makesNatively("nutBoltParts") && !app.bgKernel.ready && !textFontReady()) await loadTextFont();
         const at = places(o);
         // (kernel=native: in the doc kernel — native bodies)
         if (makesNatively("nutBoltParts")) solids = (await nativeMadeAll("nutBoltParts", [o, at.slice(0, 4), null])) as Solid[];
