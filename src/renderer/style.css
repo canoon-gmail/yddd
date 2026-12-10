@@ -69,6 +69,11 @@ html, body { margin: 0; height: 100%; overflow: hidden; user-select: none; }
   min-width: 48px; padding: 5px 10px 3px 6px; background: transparent; color: var(--text);
   border: 1px solid transparent; border-radius: 6px; font: inherit; font-size: calc(10.5px * var(--tb-text, 1)); cursor: pointer; white-space: nowrap;
 }
+/* Modify / Boolean / Transform: a faint colour of their own (hover / open / active still show over it) */
+.tb-drawer[data-group="Modify"] { --tb-tint: rgba(40, 190, 170, 0.14); }
+.tb-drawer[data-group="Boolean"] { --tb-tint: rgba(230, 90, 140, 0.14); }
+.tb-drawer[data-group="Transform"] { --tb-tint: rgba(90, 140, 255, 0.14); }
+.tb-drawer .tb-main { background: var(--tb-tint, transparent); }
 .tb-main:hover, .tb-drawer.open .tb-main { background: var(--panel-2); border-color: var(--border); }
 .tb-main.active { background: #3d342a; border-color: var(--accent); color: var(--accent-2); }
 .tb-caret { position: absolute; right: 2px; bottom: 1px; font-size: 8px; font-style: normal; color: var(--muted); }
@@ -119,7 +124,11 @@ body.pro .op-help, body.pro #measure-panel .tip, body.pro #measure-panel .intro 
 .panel h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
 
 /* ---------------------------------------------------------------- outliner */
-.ol-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; cursor: pointer; }
+.ol-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; cursor: pointer; background: var(--tint, none); }
+/* Paths, Pictures and Kept: a faint colour of their own (the header and its rows) */
+.ol-tint-paths { --tint: rgba(180, 120, 255, 0.10); }
+.ol-tint-pics { --tint: rgba(30, 136, 255, 0.10); }
+.ol-kept { --tint: rgba(80, 200, 120, 0.10); }
 .ol-row:hover { background: var(--panel-2); }
 .ol-row.selected { background: #3d342a; color: var(--accent-2); }
 .ol-row.hidden .ol-name { opacity: 0.45; }
@@ -160,7 +169,7 @@ body.pro .op-help, body.pro #measure-panel .tip, body.pro #measure-panel .intro 
 .ol-dup:hover { color: var(--accent); }
 .ol-dup svg { width: 14px; height: 14px; }
 .ol-row.in-group { padding-left: 24px; }
-.ol-group { display: flex; align-items: center; gap: 4px; padding: 3px 6px 3px 2px; border-radius: 5px; cursor: pointer; font-weight: 600; }
+.ol-group { display: flex; align-items: center; gap: 4px; padding: 3px 6px 3px 2px; border-radius: 5px; cursor: pointer; font-weight: 600; background: var(--tint, none); }
 .ol-group:hover { background: var(--panel-2); }
 .ol-group.selected { background: #3d342a; color: var(--accent-2); }
 .ol-group.hidden .ol-name { opacity: 0.45; }

@@ -2,6 +2,8 @@
 import { isMesh, matchCircleEdge, matchStraightEdge, type Geom, type Shape, type V3 } from "./kernel";
 import { isBrep, type Body, type Dimension, type Look } from "./document";
 import * as THREE from "three";
+import { twinView } from "./kernelClient";
+import * as kn from "./kernelApi.gen";
 
 /** Linked dimensions follow their edge / circle into the bodies' new shapes (unlinked if it can't be found). */
 export function relinkDimensions(dims: readonly Dimension[], prev: readonly Body[], next: readonly Body[]): readonly Dimension[] {
@@ -18,6 +20,31 @@ export function relinkDimensions(dims: readonly Dimension[], prev: readonly Body
       return unlinked;
     }
   });
+}
+
+/**
+ * relinkDimensions in the native kernel (setting kernel=native: both shapes ShapeRefs or replicad shapes with native
+ * twins — rustocc matchStraightEdge / matchCircleEdge, the same rules), else as relinkDimensions. For when the bodies
+ * hold ShapeRefs (main.ts's migration): the relink is async then.
+ */
+export function relinkDimensionsAsync(dims: readonly Dimension[], prev: readonly Body[], next: readonly Body[]): Promise<readonly Dimension[]> {
+  return Promise.all(
+    dims.map(async (d) => {
+      if (d.body === undefined) return d;
+      const before = prev.find((b) => b.id === d.body), after = next.find((b) => b.id === d.body);
+      if (before && after && before.shape === after.shape) return d;
+      const { body: _, ...unlinked } = d;
+      if (!before || !after || !isBrep(before) || !isBrep(after)) return unlinked;
+      const s = twinView(after.shape), old = twinView(before.shape);
+      if (!s || !old) return relinkDimensions([d], prev, next)[0];
+      try {
+        const e = d.kind === "radius" ? await kn.matchCircleEdge(s, old, d.a, d.b, d.n!) : await kn.matchStraightEdge(s, old, d.a, d.b);
+        return e ? { ...d, a: e[0], b: e[1] } : unlinked;
+      } catch {
+        return unlinked;
+      }
+    }),
+  );
 }
 
 /**

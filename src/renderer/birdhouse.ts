@@ -14,6 +14,7 @@ import {
   type Solid,
 } from "./kernel";
 import type { Body, Doc } from "./document";
+import { edgeEnds } from "./macrosNative";
 import { GROUND, addSolid, faceWith, replaceShape as replace, roleBody as body, type TutCtx, type Tutorial } from "./tutorials";
 
 /** The house's front face (looking from the front view, Num 1): outward normal −Y, its "up" is +Z. */
@@ -56,7 +57,7 @@ export const BIRD_HOUSE: Tutorial = {
       how: "<kbd>3</kbd> (Edge mode), click one top edge of the base, <kbd>Shift</kbd>-click the other three, <kbd>Shift</kbd>+<kbd>F</kbd> (Chamfer) <b>3</b> → Enter.",
       run(doc, ctx, label) {
         const base = body(doc, ctx, "base");
-        const top = new Set(base.shape.edges.filter((e) => near(e.startPoint.z, BASE_H) && near(e.endPoint.z, BASE_H)).map((e) => e.hashCode));
+        const top = new Set(edgeEnds(base.shape).filter((e) => near(e.startPoint.z, BASE_H) && near(e.endPoint.z, BASE_H)).map((e) => e.hashCode));
         replace(doc, base.id, chamferEdges(base.shape as Solid, top, BEVEL), label);
       },
     },

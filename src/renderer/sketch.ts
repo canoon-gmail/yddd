@@ -24,7 +24,8 @@
 import { PICTURE_TYPES } from "./picture";
 import * as THREE from "three";
 import type { Tool, ToolHost } from "./tools";
-import { flatFaceBoolean, joinFlatFaces, sketchFaces, sketchOfShape, sketchPath, tessellate, type Shape, type SketchLoop, type SketchSeg, type V3, type Wire } from "./kernel";
+import { sketchFaces, sketchOfShape, sketchPath, type Shape, type SketchLoop, type SketchSeg, type V3, type Wire } from "./kernel";
+import { nativeOnPlane, nativeRegionLoops, nativeRegionMesh, nativeRegions, regionFaces, regionMesh, type RegionMesh, type SketchRegion } from "./sketchNative";
 import { circleSize, num, parseLen, typedUnit } from "./format";
 import { FILLET_CURSOR, ICONS, SCAN_CURSOR, TAPE_CURSOR } from "./icons";
 import { scanGrid, type GP, type ScanOptions } from "./scan";
@@ -760,6 +761,9 @@ interface State {
   taken?: number[];
 }
 
+/** Fillet's bridge worked out: its outlines (and the ones it replaces), why not, or still coming from the native kernel. */
+type BridgeRes = { loops: Loop[]; members: number[] } | { err: string } | { wait: true };
+
 export class SketchTool implements Tool {
   readonly name = "Sketch";
   private mode: Mode = "line";
@@ -840,7 +844,9 @@ export class SketchTool implements Tool {
   /** Fillet's bridge: the circles (or arcs of outlines: their circles) picked, at most 2; the side it goes on (+1: left of the first → the second). */
   private bridge: { item: Item; c: P; r: number }[] = [];
   private bridgeSide = 1;
-  private bridgeCache: { key: string; res: { loops: Loop[]; members: number[] } | { err: string } } | null = null;
+  private bridgeCache: { key: string; res: BridgeRes } | null = null;
+  /** Disposed: native kernel results coming in after it are dropped. */
+  private gone = false;
   /** Fillet: the radius handle — under the cursor, being dragged. */
   private roundGrip = { hover: false, drag: false };
   /** Radius typed for the next arc (the mouse then picks where it ends). */
@@ -1373,6 +1379,9 @@ export class SketchTool implements Tool {
   /** Whether a shape lies in the sketch's plane (each edge's points). */
   onPlane(shape: Shape | Wire): boolean {
     const z = this.frame.z, o = this.frame.origin;
+    // (natively: from the body's twin's facts where they decide it — sketchNative.ts)
+    const nat = nativeOnPlane(shape, o.toArray() as V3, z.toArray() as V3);
+    if (nat !== undefined) return nat;
     return shape.edges.every((e) => [0, 0.25, 0.5, 0.75, 1].every((t) => {
       const p = new THREE.Vector3(...(e.pointAt(t).toTuple() as V3));
       return Math.abs(p.sub(o).dot(z)) < 1e-6 * Math.max(1, p.length());
@@ -1459,6 +1468,7 @@ export class SketchTool implements Tool {
   }
 
   dispose(): void {
+    this.gone = true;
     const vp = this.host.viewport;
     vp.viewLocked = false;
     vp.setZAxisVisible(true);
@@ -2027,20 +2037,19 @@ export class SketchTool implements Tool {
     const ring: number[] = [];
     for (let i = next.keys().next().value!; !ring.includes(i) && next.has(i); i = next.get(i)!.j) ring.push(i);
     if (ring.length < 2 || ring.some((i) => !next.has(i)) || next.get(ring[ring.length - 1])!.j !== ring[0]) return false;
-    const n = this.frame.z.toArray() as V3, face = (l: Loop) => sketchFaces(this.kernelLoop(l), [], n)[0];
+    const face = (l: Loop) => this.kernelLoop(l);
     const quad = (a: P, [p, q]: [P, P], b: P): Loop => ({ kind: "path", segs: [{ kind: "line", a, b: p }, { kind: "line", a: p, b: q }, { kind: "line", a: q, b }, { kind: "line", a: b, b: a }] });
     const parts = ring.flatMap((i) => [face(cs[i]), face(quad(cs[i].c, next.get(i)!.t, cs[next.get(i)!.j].c))]);
     // (the middle, between the outer circles' centres)
     const mid = ring.map((i) => cs[i].c);
     if (mid.length >= 3 && Math.abs(mid.reduce((t, p, k) => t + cross(p, mid[(k + 1) % mid.length]), 0)) > 1e-9)
       parts.push(face({ kind: "path", segs: mid.map((p, k) => ({ kind: "line", a: p, b: mid[(k + 1) % mid.length] })) }));
-    let loops: Loop[];
-    try {
-      loops = joinFlatFaces(parts, n).flatMap((f) => sketchOfShape(f as unknown as Shape, "Belt").loops.map((l) => this.fromKernelLoop(l)));
-    } catch (e) {
-      this.host.toast(`Join: ${e instanceof Error ? e.message : String(e)}`, "error");
-      return true;
-    }
+    this.regionLoops({ join: parts }, "Belt", (loops) => this.beltAllPut(idx, cs, ring, loops), (e) => this.host.toast(`Join: ${e}`, "error"));
+    return true;
+  }
+
+  /** beltAll's outline come back: put in with the circles inside it (one undo step). */
+  private beltAllPut(idx: number[], cs: Extract<Loop, { kind: "circle" }>[], ring: number[], loops: Loop[]): void {
     const inner = cs.filter((_, i) => !ring.includes(i));
     this.pushUndo(JSON.stringify(this.state()));
     this.version++;
@@ -2051,7 +2060,29 @@ export class SketchTool implements Tool {
     this.hoverItem = null;
     this.host.toast(`Joined: a belt round ${ring.length} circles${inner.length ? ` — ${inner.length} inside it kept for ${inner.length > 1 ? "their centres" : "its centre"}` : ""} · F on a straight side curves it in`);
     this.update();
-    return true;
+  }
+
+  /**
+   * A region's outlines (sketchOfShape's, as the sketch's own), then `put` with them: natively (async — dropped if the
+   * sketch changed or closed meanwhile) or with kernel.ts (at once). `fail`: the kernel's words.
+   */
+  private regionLoops(r: SketchRegion, name: string, put: (loops: Loop[]) => void, fail: (err: string) => void): void {
+    const n = this.frame.z.toArray() as V3, v0 = this.version, words = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    if (nativeRegions()) {
+      const still = () => !this.gone && this.version === v0;
+      void nativeRegionLoops(r, n, name).then(
+        (ls) => still() && put(ls.map((l) => this.fromKernelLoop(l))),
+        (e) => still() && fail(words(e)),
+      );
+      return;
+    }
+    let loops: Loop[];
+    try {
+      loops = regionFaces(r, n).flatMap((f) => sketchOfShape(f, name).loops.map((l) => this.fromKernelLoop(l)));
+    } catch (e) {
+      return fail(words(e));
+    }
+    put(loops);
   }
 
   /** J on two separate circles: the belt round them (see join) in their place, selected; one undo step. */
@@ -2059,15 +2090,13 @@ export class SketchTool implements Tool {
     const a = this.loops[i] as Extract<Loop, { kind: "circle" }>, b = this.loops[j] as Extract<Loop, { kind: "circle" }>;
     const top = outerTangent(a.c, a.r, b.c, b.r, 1), bottom = outerTangent(a.c, a.r, b.c, b.r, -1);
     if (!top || !bottom) return this.host.hint("Join: one circle is inside the other");
-    const n = this.frame.z.toArray() as V3, face = (l: Loop) => sketchFaces(this.kernelLoop(l), [], n)[0];
+    const face = (l: Loop) => this.kernelLoop(l);
     const quad = ([p, q]: [P, P]): Loop => ({ kind: "path", segs: [{ kind: "line", a: a.c, b: p }, { kind: "line", a: p, b: q }, { kind: "line", a: q, b: b.c }, { kind: "line", a: b.c, b: a.c }] });
-    let loops: Loop[];
-    try {
-      const faces = joinFlatFaces([face(a), face(b), face(quad(top)), face(quad(bottom))], n);
-      loops = faces.flatMap((f) => sketchOfShape(f as unknown as Shape, "Belt").loops.map((l) => this.fromKernelLoop(l)));
-    } catch (e) {
-      return this.host.toast(`Join: ${e instanceof Error ? e.message : String(e)}`, "error");
-    }
+    this.regionLoops({ join: [face(a), face(b), face(quad(top)), face(quad(bottom))] }, "Belt", (loops) => this.beltPut(i, j, a, b, loops), (e) => this.host.toast(`Join: ${e}`, "error"));
+  }
+
+  /** belt's outline come back: put in place of the two circles (one undo step). */
+  private beltPut(i: number, j: number, a: Extract<Loop, { kind: "circle" }>, b: Extract<Loop, { kind: "circle" }>, loops: Loop[]): void {
     this.pushUndo(JSON.stringify(this.state()));
     this.version++;
     this.loops = [...this.loops.filter((_, k) => k !== i && k !== j), ...loops];
@@ -2737,35 +2766,48 @@ export class SketchTool implements Tool {
    * (J), with the web between the circles (the triangle from each centre to the bridge circle's centre) added and the
    * bridge circle cut out — one outline (or more, if it comes apart). `members`: the outlines it replaces.
    */
-  private bridgeResult(): { loops: Loop[]; members: number[] } | { err: string } {
+  private bridgeResult(now = false): BridgeRes {
     const [p1, p2] = this.bridge;
     const line = this.bridgeFixed ? this.bridgeLine : null;
     const key = `${this.version}:${p1.item.i}:${p1.c}:${p1.r}:${p2.item.i}:${p2.c}:${p2.r}:${this.bridgeSide}:${roundR}:${line}`;
     if (this.bridgeCache?.key === key) return this.bridgeCache.res;
-    const res = ((): { loops: Loop[]; members: number[] } | { err: string } => {
+    const res = ((): BridgeRes => {
       const bc = bridgeCircle(p1.c, p1.r, p2.c, p2.r, roundR, this.bridgeSide);
       if (!bc) return { err: "one circle is inside the other — nothing to bridge" };
       if ("min" in bc) return { err: `R ${num(roundR)} can't reach both circles — at least R ${num(Math.ceil(bc.min * 1000 + 1e-6) / 1000)}` };
       const groups = new Set([this.loops[p1.item.i].g, this.loops[p2.item.i].g].filter((g) => g !== undefined));
       const members = this.loops.flatMap((l, i) => (i === p1.item.i || i === p2.item.i || (l.g !== undefined && groups.has(l.g)) ? [i] : []));
       const n = this.frame.z.toArray() as V3;
+      // The circles (with the outlines joined to them) and the web between them joined, the bridge's circle cut out
+      const face = (l: Loop) => this.kernelLoop(l);
+      const web: Loop = { kind: "path", segs: [{ kind: "line", a: p1.c, b: bc.p }, { kind: "line", a: bc.p, b: p2.c }, { kind: "line", a: p2.c, b: p1.c }] };
+      const cuts: SketchRegion[] = [face({ kind: "circle", c: bc.p, r: roundR })];
+      if (line) {
+        // A straight side curved in: the strip between it and the new arc goes too (outside the two circles — a
+        // rounded corner's circle reaches past the outline)
+        const t1 = add(p1.c, mul(sub(bc.p, p1.c), p1.r / (p1.r + roundR))), t2 = add(p2.c, mul(sub(bc.p, p2.c), p2.r / (p2.r + roundR)));
+        const strip = face({ kind: "path", segs: [{ kind: "line", a: line[0], b: line[1] }, { kind: "line", a: line[1], b: t2 }, { kind: "line", a: t2, b: t1 }, { kind: "line", a: t1, b: line[0] }] });
+        cuts.push({ cut: strip, by: [p1, p2].map((x) => face({ kind: "circle", c: x.c, r: x.r })) });
+      }
+      const region: SketchRegion = { cut: { join: [...members.map((i) => face(this.loops[i])), face(web)] }, by: cuts };
+      const got = (loops: Loop[]): BridgeRes => (loops.length ? { loops, members } : { err: "nothing left — the bridge circle covers it all" });
+      const words = (e: unknown) => (e instanceof Error ? e.message : String(e));
+      if (nativeRegions() && !now) {
+        // (natively: worked out in the background — drawn when it has come, if still the bridge asked for)
+        void nativeRegionLoops(region, n, "Bridge")
+          .then((ls) => got(ls.map((l) => this.fromKernelLoop(l))), (e): BridgeRes => ({ err: words(e) }))
+          .then((r) => {
+            if (this.gone || this.bridgeCache?.key !== key || !("wait" in this.bridgeCache.res)) return;
+            this.bridgeCache = { key, res: r };
+            this.update();
+          })
+          .catch((e) => console.warn(`[sketch] bridge: ${words(e)}`));
+        return { wait: true };
+      }
       try {
-        const face = (l: Loop) => sketchFaces(this.kernelLoop(l), [], n)[0];
-        const web: Loop = { kind: "path", segs: [{ kind: "line", a: p1.c, b: bc.p }, { kind: "line", a: bc.p, b: p2.c }, { kind: "line", a: p2.c, b: p1.c }] };
-        const joined = joinFlatFaces([...members.map((i) => face(this.loops[i])), face(web)], n);
-        const cuts: Shape[] = [face({ kind: "circle", c: bc.p, r: roundR }) as unknown as Shape];
-        if (line) {
-          // A straight side curved in: the strip between it and the new arc goes too (outside the two circles — a
-          // rounded corner's circle reaches past the outline)
-          const t1 = add(p1.c, mul(sub(bc.p, p1.c), p1.r / (p1.r + roundR))), t2 = add(p2.c, mul(sub(bc.p, p2.c), p2.r / (p2.r + roundR)));
-          const strip = face({ kind: "path", segs: [{ kind: "line", a: line[0], b: line[1] }, { kind: "line", a: line[1], b: t2 }, { kind: "line", a: t2, b: t1 }, { kind: "line", a: t1, b: line[0] }] });
-          cuts.push(...(flatFaceBoolean("subtract", strip as unknown as Shape, [p1, p2].map((x) => face({ kind: "circle", c: x.c, r: x.r }) as unknown as Shape)) as unknown as Shape[]));
-        }
-        const faces = joined.flatMap((f) => flatFaceBoolean("subtract", f as unknown as Shape, cuts));
-        const loops = faces.flatMap((f) => sketchOfShape(f as unknown as Shape, "Bridge").loops.map((l) => this.fromKernelLoop(l)));
-        return loops.length ? { loops, members } : { err: "nothing left — the bridge circle covers it all" };
+        return got(regionFaces(region, n).flatMap((f) => sketchOfShape(f, "Bridge").loops.map((l) => this.fromKernelLoop(l))));
       } catch (e) {
-        return { err: e instanceof Error ? e.message : String(e) };
+        return { err: words(e) };
       }
     })();
     this.bridgeCache = { key, res };
@@ -2774,7 +2816,13 @@ export class SketchTool implements Tool {
 
   /** Done with two circles picked: the bridge put in (one undo step); Fillet stays on for more. */
   private bridgeDone(undoStep = true): void {
-    const res = this.bridgeResult();
+    let res = this.bridgeResult();
+    // (still coming from the native kernel: worked out here now — Done / leaving Fillet can't wait)
+    if ("wait" in res) {
+      this.bridgeCache = null;
+      res = this.bridgeResult(true);
+    }
+    if ("wait" in res) return;
     if ("err" in res) return this.host.toast(`Bridge: ${res.err}`, "error");
     if (undoStep) this.pushUndo(JSON.stringify(this.state()));
     this.version++;
@@ -3902,12 +3950,13 @@ export class SketchTool implements Tool {
   private nestCache: { loops: Loop[]; groups: { outer: number; holes: number[] }[] } | null = null;
 
   private groupFaces(g: number, groups = this.nested()): Shape[] {
-    const n = this.frame.z.toArray() as V3;
-    // The outlines joined first, then their holes cut out of that: a hole may lie across two of them (see nest)
+    return regionFaces(this.groupRegion(g, groups), this.frame.z.toArray() as V3);
+  }
+
+  /** Group g as a region: the outlines joined first, then their holes cut out of that — a hole may lie across two of them (see nest). */
+  private groupRegion(g: number, groups = this.nested()): SketchRegion {
     const mine = groups.filter((x) => this.loops[x.outer].g === g);
-    const joined = joinFlatFaces(mine.flatMap((x) => sketchFaces(this.kernelLoop(this.loops[x.outer]), [], n)), n);
-    const holes = mine.flatMap((x) => x.holes).map((h) => sketchFaces(this.kernelLoop(this.loops[h]), [], n)[0]);
-    return holes.length ? joined.flatMap((f) => flatFaceBoolean("subtract", f as unknown as Shape, holes as unknown as Shape[])) : joined;
+    return { cut: { join: mine.map((x) => ({ outer: this.kernelLoop(this.loops[x.outer]), holes: [] })) }, by: mine.flatMap((x) => x.holes).map((h) => this.kernelLoop(this.loops[h])) };
   }
 
   /** Joined outlines on screen: their merged shape (fill + outline), worked out again only when the sketch changes. */
@@ -3915,23 +3964,32 @@ export class SketchTool implements Tool {
     if (this.groupCache?.version !== this.version) this.groupCache = { version: this.version, views: new Map() };
     const views = this.groupCache.views;
     if (!views.has(g)) {
-      try {
-        const pos: number[] = [], idx: number[] = [], seg: number[] = [];
-        for (const f of this.groupFaces(g)) {
-          const t = tessellate(f);
-          const o = pos.length / 3;
-          pos.push(...t.faces.vertices);
-          idx.push(...t.faces.triangles.map((k) => k + o));
-          seg.push(...t.edges.lines);
-        }
+      const view = (m: RegionMesh) => {
         const tris = new THREE.BufferGeometry();
-        tris.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-        tris.setIndex(idx);
+        tris.setAttribute("position", new THREE.Float32BufferAttribute(m.pos, 3));
+        tris.setIndex(Array.isArray(m.idx) ? m.idx : new THREE.Uint32BufferAttribute(m.idx, 1));
         const lines = new THREE.BufferGeometry();
-        lines.setAttribute("position", new THREE.Float32BufferAttribute(seg, 3));
-        views.set(g, { tris, lines });
-      } catch {
-        views.set(g, null); // (can't be merged: shown outline by outline)
+        lines.setAttribute("position", new THREE.Float32BufferAttribute(m.seg, 3));
+        return { tris, lines };
+      };
+      if (nativeRegions()) {
+        // (natively: shown outline by outline until the merged mesh has come; can't be merged: stays so)
+        const cache = this.groupCache;
+        views.set(g, null);
+        void nativeRegionMesh(this.groupRegion(g), this.frame.z.toArray() as V3).then(
+          (m) => {
+            if (this.gone || this.groupCache !== cache) return;
+            views.set(g, view(m));
+            this.update();
+          },
+          () => {},
+        );
+      } else {
+        try {
+          views.set(g, view(regionMesh(this.groupFaces(g))));
+        } catch {
+          views.set(g, null); // (can't be merged: shown outline by outline)
+        }
       }
     }
     return views.get(g) ?? null;
@@ -4146,13 +4204,13 @@ export class SketchTool implements Tool {
     };
     // (a bridge being previewed: the outlines it replaces left out — its result is drawn in their place)
     const bp = this.mode === "round" && this.bridge.length === 2 ? this.bridgeResult() : null;
-    const dropped = new Set(bp && !("err" in bp) ? bp.members.map((i) => this.loops[i]) : []);
+    const dropped = new Set(bp && "loops" in bp ? bp.members.map((i) => this.loops[i]) : []);
     const merged = new Set<number>();
     for (const g of new Set(this.loops.filter((l) => !dropped.has(l)).map((l) => l.g).filter((x): x is number => x !== undefined))) if (groupObj(g, this.mats.fill, this.mats.line)) merged.add(g);
     const shown = (l: Loop) => !dropped.has(l) && (l.g === undefined || !merged.has(l.g));
     // Closed outlines: filled (holes left open) and outlined.
     const nested = this.nested();
-    if (bp && !("err" in bp))
+    if (bp && "loops" in bp)
       for (const l of bp.loops) {
         const shape = new THREE.Shape(loopPolygon(l).map(([u, v]) => new THREE.Vector2(u, v)));
         for (const { outer, holes } of nested) if (dropped.has(this.loops[outer])) for (const h of holes) shape.holes.push(new THREE.Path(loopPolygon(this.loops[h]).map(([u, v]) => new THREE.Vector2(u, v))));
@@ -4361,9 +4419,9 @@ export class SketchTool implements Tool {
       // Bridge: the picked circles lit, the circle under the cursor too; both picked: the outline it would make
       const ring = (c: P, r: number) => lines(Array.from({ length: 72 }, (_, i) => [c[0] + r * Math.cos((i * TAU) / 72), c[1] + r * Math.sin((i * TAU) / 72)] as P), this.mats.sel, true);
       const res = this.bridge.length === 2 ? this.bridgeResult() : null;
-      if (!res || "err" in res) for (const b of this.bridge) ring(b.c, b.r); // (a bridge shown: its outline instead)
+      if (!res || !("loops" in res)) for (const b of this.bridge) ring(b.c, b.r); // (a bridge shown: its outline instead)
       if (rh?.circ && this.bridge.length < 2) ring(rh.circ.c, rh.circ.r);
-      if (res) {
+      if (res && !("wait" in res)) {
         if ("err" in res) hud = `Bridge: ${res.err}`;
         else {
           for (const l of res.loops) lines(l.kind === "circle" ? Array.from({ length: 72 }, (_, i) => [l.c[0] + l.r * Math.cos((i * TAU) / 72), l.c[1] + l.r * Math.sin((i * TAU) / 72)] as P) : l.segs.flatMap(segPoints), this.mats.sel, true);

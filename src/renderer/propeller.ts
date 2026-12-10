@@ -5,6 +5,7 @@
  */
 import { booleanOp, makeCylinder, rotateShape, sketchFaces, sketchPath, sweepFace, type Solid, type V3 } from "./kernel";
 import type { Body } from "./document";
+import { firstFace } from "./macrosNative";
 import { GROUND, roleBody as body, type Tutorial } from "./tutorials";
 
 // Sizes (mm). The hub is centred on the origin (half above, half below the grid), the blades leave it along X.
@@ -63,7 +64,7 @@ export const PROPELLER: Tutorial = {
       run(doc, ctx, label) {
         const prof = body(doc, ctx, "blade"), path = doc.get(ctx.get("path") ?? -1);
         if (!path || path.kind !== "path") throw new Error("The path is missing — go Back or start again");
-        const blade = sweepFace(prof.shape, prof.shape.faces[0].hashCode, path.shape, true, false, PITCH, 1, TWIST, TIP_SIZE / 100);
+        const blade = sweepFace(prof.shape, firstFace(prof.shape)!.hashCode, path.shape, true, false, PITCH, 1, TWIST, TIP_SIZE / 100);
         doc.commit(doc.bodies.map((b) => (b.id === prof.id ? ({ ...b, kind: "solid", name: "Blade", shape: blade } as Body) : b)), label);
       },
     },

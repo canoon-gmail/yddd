@@ -5,6 +5,7 @@
  */
 import type { PictureRecord } from "./picture";
 import { isMesh, type Geom, type Shape, type TriMesh, type V3, type Wire } from "./kernel";
+import { twinOf } from "./kernelClient";
 
 /** A construction (guide) line: a snap target only, not geometry. */
 export interface Guide {
@@ -490,11 +491,14 @@ function liveLooks(looks: GroupLooks, bodies: Snapshot): GroupLooks {
   return names.every((g) => used.has(g)) ? looks : Object.fromEntries(names.filter((g) => used.has(g)).map((g) => [g, looks[g]]));
 }
 
+/** A shape's edge count: its native twin's (kernel=native, no replicad list made), else replicad's. */
+const edgeCount = (s: Shape): number => twinOf(s)?.info.counts.edges ?? s.edges.length;
+
 /** `b` with new geometry (same id / name). A face body may become a solid (push/pull); a mesh stays a mesh. */
 export function withShape(b: Body, shape: Geom): Body {
   if ((b.kind === "mesh") !== isMesh(shape)) throw new Error(`${b.name}: a mesh and a solid cannot replace each other`);
   // (its soft edges, by place: kept while the shape keeps its edges — moved, turned, scaled —, else dropped)
-  if (b.soft && (isMesh(shape) || isMesh(b.shape) || (shape as Shape).edges.length !== (b.shape as Shape).edges.length)) {
+  if (b.soft && (isMesh(shape) || isMesh(b.shape) || edgeCount(shape as Shape) !== edgeCount(b.shape as Shape))) {
     const { soft: _s, ...rest } = b;
     return { ...rest, shape } as Body;
   }

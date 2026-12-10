@@ -10,9 +10,14 @@
  *   holes          the rims of holes in flat faces (their inner outlines)
  *   sharp          edges where two faces meet at over 30° (not where they run on smoothly, e.g. a fillet's sides)
  * Seams (hidden, not pickable) are never given. Ids are hashCodes, as a click picks them.
+ * With the native kernel (setting kernel=native) the `…Async` ones run in it (rustocc kernel::select, the same rules) for
+ * a ShapeRef or a replicad shape with a native twin — ids still the shape's hashCodes; else these here.
  */
 import type { Face } from "replicad";
 import { edgesAlong, isFaceShape, normalAtUV, seamEdgeIds, shellSharpEdges, type Shape, type V3 } from "./kernel";
+import { twinView } from "./kernelClient";
+import * as kn from "./kernelApi.gen";
+import type { ShapeRef } from "./shapeRef";
 
 export const FACE_NAMES = ["top", "bottom", "sides"] as const;
 export const EDGE_NAMES = ["top_rim", "bottom_rim", "vertical", "holes", "sharp"] as const;
@@ -79,4 +84,30 @@ export function selectByName(shape: Shape, name: string): { kind: "face" | "edge
   if ((FACE_NAMES as readonly string[]).includes(name)) return { kind: "face", ids: selectFaces(shape, name as FaceName) };
   if ((EDGE_NAMES as readonly string[]).includes(name)) return { kind: "edge", ids: selectEdges(shape, name as EdgeName) };
   throw new Error(`No such name "${name}" — faces: ${FACE_NAMES.join(", ")}; edges: ${EDGE_NAMES.join(", ")}`);
+}
+
+/** Places the native kernel gave → the hashCodes of `n`'s faces / edges (a twin's view: the replicad shape's ids). */
+const hashes = (n: ShapeRef, kind: "face" | "edge", places: number[]) => {
+  const list = kind === "face" ? n.faces : n.edges;
+  return places.map((p) => list[p].hashCode);
+};
+
+/** selectFaces, in the native kernel when the shape has one (see the top). */
+export async function selectFacesAsync(shape: Shape | ShapeRef, name: FaceName): Promise<number[]> {
+  const n = twinView(shape);
+  return n ? hashes(n, "face", await kn.selectFaces(n, name)) : selectFaces(shape as Shape, name);
+}
+
+/** selectEdges, in the native kernel when the shape has one (see the top). */
+export async function selectEdgesAsync(shape: Shape | ShapeRef, name: EdgeName): Promise<number[]> {
+  const n = twinView(shape);
+  return n ? hashes(n, "edge", await kn.selectEdges(n, name)) : selectEdges(shape as Shape, name);
+}
+
+/** selectByName, in the native kernel when the shape has one (see the top). */
+export async function selectByNameAsync(shape: Shape | ShapeRef, name: string): Promise<{ kind: "face" | "edge"; ids: number[] }> {
+  const n = twinView(shape);
+  if (!n) return selectByName(shape as Shape, name);
+  const r = await kn.selectByName(n, name);
+  return { kind: r.kind, ids: hashes(n, r.kind, r.ids) };
 }

@@ -1,0 +1,115 @@
+/**
+ * What macros.ts and the example builders read off bodies' shapes, through the native doc kernel when a shape has a twin
+ * there (kernelClient.ts twinView / twinOf; setting `kernel=native`), else with replicad as before (the Electron build,
+ * `kernel=wasm`, a shape with no twin). The ids handed round stay the replicad shape's hashCodes either way.
+ *
+ * Sync readers (hover, a panel's checks) use the facade's facts (face types, edge ends) where they're enough; the
+ * kernel queries are asked natively once per shape / face and kept: hasBoxRim (asked as Box Lid / Dividers open —
+ * replicad answers a hover until it's come), faceSegments (Random waits for it before it uses the face), gearPlace.
+ */
+import { faceSegments, findFace, gearPlace, hasBoxRim, type Gear, type GearPlace, type Shape, type Solid, type V3 } from "./kernel";
+import { twinOf, twinView } from "./kernelClient";
+import * as kernelApi from "./kernelApi.gen";
+import type { ShapeRef } from "./shapeRef";
+
+/** A face's geomType ("PLANE", …) by its id; undefined if the shape hasn't that face. */
+export function faceType(shape: Shape, faceId: number): string | undefined {
+  const v = twinView(shape);
+  return v ? v.face(faceId)?.geomType : findFace(shape, faceId)?.geomType;
+}
+
+/** A shape's first face (a face object's only one): its id and geomType. */
+export function firstFace(shape: Shape): { hashCode: number; geomType: string } | undefined {
+  return (twinView(shape) ?? shape).faces[0];
+}
+
+/** Its edges' ids and ends (the facade's when it has a twin). */
+export function edgeEnds(shape: Shape): { hashCode: number; startPoint: { x: number; y: number; z: number }; endPoint: { x: number; y: number; z: number } }[] {
+  return (twinView(shape) ?? shape).edges;
+}
+
+/** Its box (the native one when its full facts are here). */
+export function boundsOf(shape: Shape): [V3, V3] {
+  return (twinView(shape, true) ?? shape).boundingBox.bounds as [V3, V3];
+}
+
+// ---------------------------------------------------------------- kernel queries, asked natively once
+
+/** Answers per twin (its root ShapeRef): done, or on the way. */
+type Kept<T> = { done: true; value: T } | { done: false; p: Promise<T> };
+
+const rims = new WeakMap<ShapeRef, Kept<boolean>>();
+
+/** kernel.ts hasBoxRim (an open-top box: Box Lid, Dividers), natively for a twin. */
+export function boxRim(shape: Solid): boolean {
+  const t = twinOf(shape)?.root;
+  if (!t) return hasBoxRim(shape);
+  const k = rims.get(t);
+  if (k?.done) return k.value;
+  if (!k) {
+    const p = kernelApi.hasBoxRim(t).then(
+      (value) => (rims.set(t, { done: true, value }), value),
+      (e) => (rims.delete(t), console.warn(`[kernel] hasBoxRim natively: ${String(e)}`), hasBoxRim(shape)),
+    );
+    rims.set(t, { done: false, p });
+  }
+  return hasBoxRim(shape); // (meanwhile)
+}
+
+/** Ask the native kernel now, for later hovers (a panel opening: the solids it may be pointed at). */
+export function boxRimsSoon(shapes: Solid[]): void {
+  for (const s of shapes) {
+    const t = twinOf(s)?.root;
+    if (t && !rims.has(t)) void boxRim(s);
+  }
+}
+
+export type FaceSegments = { normal: V3; point: V3; segs: [V3, V3][] };
+const segments = new WeakMap<ShapeRef, Map<number, Kept<FaceSegments | null>>>();
+
+/** Whether a face is flat (what faceSegments needs), cheaply: the facade's face type for a twin. */
+export function isFlatFace(shape: Shape, faceId: number): boolean {
+  const v = twinView(shape);
+  return v ? v.face(faceId)?.geomType === "PLANE" : faceSegments(shape, faceId) !== null;
+}
+
+/** kernel.ts faceSegments (Random's face to scatter on): natively for a twin once it's been asked (faceSegmentsSoon). */
+export function faceSegmentsOf(shape: Shape, faceId: number): FaceSegments | null {
+  const v = twinView(shape);
+  const face = v?.face(faceId);
+  if (!v || !face) return faceSegments(shape, faceId);
+  if (face.geomType !== "PLANE") return null;
+  const k = segments.get(v.root)?.get(face.place);
+  return k?.done ? k.value : faceSegments(shape, faceId); // (not asked yet / on the way: replicad's)
+}
+
+/**
+ * Ask the native kernel for a face's faceSegments (a twin's): a promise to wait for before faceSegmentsOf, or null —
+ * nothing to wait for (no twin, not flat, already here).
+ */
+export function faceSegmentsSoon(shape: Shape, faceId: number): Promise<unknown> | null {
+  const v = twinView(shape);
+  const face = v?.face(faceId);
+  if (!v || !face || face.geomType !== "PLANE") return null;
+  let m = segments.get(v.root);
+  if (!m) segments.set(v.root, (m = new Map()));
+  const k = m.get(face.place);
+  if (k) return k.done ? null : k.p;
+  const kept = m;
+  const p = kernelApi.faceSegments(v.root, face).then(
+    (value) => (kept.set(face.place, { done: true, value }), value),
+    (e) => (kept.delete(face.place), console.warn(`[kernel] faceSegments natively: ${String(e)}`), null),
+  );
+  m.set(face.place, { done: false, p });
+  return p;
+}
+
+/** kernel.ts gearPlace (Gear → Mate with …): natively for a twin (a promise), else replicad's now. */
+export function gearPlaceOf(shape: Shape, g: Gear): GearPlace | null | Promise<GearPlace | null> {
+  const t = twinOf(shape)?.root;
+  if (!t) return gearPlace(shape, g);
+  return kernelApi.gearPlace(t, g).catch((e) => {
+    console.warn(`[kernel] gearPlace natively: ${String(e)}`);
+    return gearPlace(shape, g);
+  });
+}

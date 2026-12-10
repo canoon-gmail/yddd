@@ -17,6 +17,17 @@ import type { Dimension } from "./document";
 import { axisLockPoint, type Tool, type ToolHost } from "./tools";
 import type { SelItem, SnapKind } from "./viewport";
 import { deg, num } from "./format";
+import { twinView } from "./kernelClient";
+import * as kn from "./kernelApi.gen";
+import type { EdgeRef, FaceRef, ShapeRef } from "./shapeRef";
+
+/** A body's B-rep as Measure gets it: a replicad shape, or (setting kernel=native) a ShapeRef. */
+type BodyShape = Shape | ShapeRef;
+/**
+ * The native facade to read it through (a ShapeRef, or a replicad shape's twin with its hashCodes: kernelClient.ts
+ * twinView), else null — read with replicad then (kernel=wasm, or no twin). Queries that aren't facts are async calls.
+ */
+const nat = (s: BodyShape): ShapeRef | null => twinView(s);
 
 
 const POINT_NAMES: Partial<Record<SnapKind, string>> = { vertex: "Corner", midpoint: "Midpoint", center: "Centre" };
@@ -66,7 +77,7 @@ export class MeasureTool implements Tool {
   /** The straight edge under the cursor (for Tab → dimension). */
   private hoverEdge: { a: V3; b: V3; body: number } | null = null;
   /** The circle / arc under the cursor (for Tab → radius dimension). */
-  private hoverCircle: { shape: Shape; edgeId: number; body: number; center: V3; normal: V3; radius: number } | null = null;
+  private hoverCircle: { shape: BodyShape; edgeId: number; body: number; center: V3; normal: V3; radius: number } | null = null;
   /** The circle / arc of the radius dimension being placed. */
   private placingCircle: MeasureTool["hoverCircle"] = null;
   /** A dimension being placed (after Tab): its ends and the current offset. */
@@ -80,11 +91,19 @@ export class MeasureTool implements Tool {
   private press: { x: number; y: number; edge: MeasureTool["hoverEdge"]; circle: MeasureTool["hoverCircle"] } | null = null;
   /** The dimension being placed came from such a drag: letting go places it. */
   private dragged = false;
+  /** Where the hover HUD is (for an async readout coming back). */
+  private hudAt: THREE.Vector3 | null = null;
+  /** Native answers by key (undefined: asked, not back yet) — queries the cursor makes, asked once each. */
+  private answers = new Map<string, unknown>();
+  /** A radius dimension's rim point asked natively: the newest point waiting, one call at a time. */
+  private rimWant: V3 | null = null;
+  private rimBusy = false;
+  private disposed = false;
 
   constructor(
     private host: ToolHost,
     /** The B-rep of a body (null for meshes / missing). */
-    private shapeOf: (bodyId: number) => Shape | null,
+    private shapeOf: (bodyId: number) => BodyShape | null,
     /** Highlight the hovered edge / face (null clears). */
     private highlight: (item: SelItem | null) => void,
     /** Leave the tool (Cancel / Esc before a result). */
@@ -156,7 +175,13 @@ export class MeasureTool implements Tool {
   private onEdge(e: PointerEvent, from: THREE.Vector3, k: number): { point: THREE.Vector3; k: number } | null {
     const hit = this.host.viewport.pick(e.clientX, e.clientY, "edge");
     const shape = hit && hit.kind === "edge" ? this.shapeOf(hit.body) : null;
-    const q = shape ? axisCrossEdge(shape, hit!.id, from.toArray() as V3, k) : null;
+    const n = shape && nat(shape), o = from.toArray() as V3;
+    let q: V3 | null | undefined = null;
+    if (n) {
+      // (natively async: none until it's back, then the move is done again)
+      const ed = n.edge(hit!.id);
+      q = ed ? this.answer(`x:${n.id}:${ed.place}:${o.join()}:${k}`, () => kn.axisCrossEdge(n, ed, o, k)) : null;
+    } else if (shape) q = axisCrossEdge(shape as Shape, hit!.id, o, k);
     return q && new THREE.Vector3(...q).distanceTo(from) > 1e-9 ? { point: new THREE.Vector3(...q), k } : null;
   }
 
@@ -170,8 +195,14 @@ export class MeasureTool implements Tool {
       if (!shape) continue;
       const item: SelItem = { kind: mode, body: hit.body, id: hit.id };
       this.noteEdge(mode === "edge" ? shape : null, mode === "edge" ? hit.id : null, hit.body);
-      const text = () => {
-        const info = mode === "edge" ? edgeInfo(shape, hit.id) : faceInfo(shape, hit.id);
+      const text = (): string | null | Promise<string> => {
+        const n = nat(shape);
+        if (n) {
+          const x = mode === "edge" ? n.edge(hit.id) : n.face(hit.id);
+          if (!x) return null;
+          return mode === "edge" ? kn.edgeInfo(n, x as EdgeRef).then(edgeText) : kn.faceInfo(n, x as FaceRef).then(faceText);
+        }
+        const info = mode === "edge" ? edgeInfo(shape as Shape, hit.id) : faceInfo(shape as Shape, hit.id);
         return info ? (mode === "edge" ? edgeText(info as EdgeInfo) : faceText(info as FaceInfo)) : null;
       };
       this.show(`${mode}:${hit.body}:${hit.id}`, item, text, hit.point);
@@ -182,16 +213,22 @@ export class MeasureTool implements Tool {
   }
 
   /** Remember the straight edge / circle under the cursor, for Tab. */
-  private noteEdge(shape: Shape | null, edgeId: number | null, body = -1): void {
-    const e = shape && edgeId !== null ? shape.edges.find((x) => x.hashCode === edgeId) : undefined;
+  private noteEdge(shape: BodyShape | null, edgeId: number | null, body = -1): void {
+    const n = shape && nat(shape);
+    const e = shape && edgeId !== null ? (n ? n.edge(edgeId) : (shape as Shape).edges.find((x) => x.hashCode === edgeId)) : undefined;
     this.hoverEdge = e && e.geomType === "LINE" ? { a: e.startPoint.toTuple() as V3, b: e.endPoint.toTuple() as V3, body } : null;
     if (this.hoverCircle?.shape === shape && this.hoverCircle?.edgeId === edgeId) return;
     let c: ReturnType<typeof circleOf> = null;
-    try {
-      c = e && e.geomType !== "LINE" ? circleOf(shape!, edgeId!) : null; // (a curve that is a circle too: see circleOf)
-    } catch {
-      c = null;
-    }
+    if (n && e && e.geomType !== "LINE") {
+      // (its facts for a circle; a curve that is a circle too: async, the move done again when it's back)
+      const ed = e as EdgeRef;
+      c = ed.circle ?? (ed.geomType === "DEGENERATED" ? null : (this.answer(`c:${n.id}:${ed.place}`, () => kn.circleOf(n, ed)) ?? null));
+    } else
+      try {
+        c = e && e.geomType !== "LINE" ? circleOf(shape as Shape, edgeId!) : null; // (a curve that is a circle too: see circleOf)
+      } catch {
+        c = null;
+      }
     this.hoverCircle = c ? { shape: shape!, edgeId: edgeId!, body, ...c } : null;
   }
 
@@ -213,7 +250,8 @@ export class MeasureTool implements Tool {
     } else if (this.hoverCircle) {
       const c = (this.placingCircle = this.hoverCircle);
       // Until the mouse moves: the circle's start point.
-      const rim = (c.shape.edges.find((x) => x.hashCode === c.edgeId)?.startPoint.toTuple() ?? c.center) as V3;
+      const n = nat(c.shape);
+      const rim = ((n ? n.edge(c.edgeId) : (c.shape as Shape).edges.find((x) => x.hashCode === c.edgeId))?.startPoint.toTuple() ?? c.center) as V3;
       this.placing = { kind: "radius", a: c.center, b: rim, o: [0, 0, 0], n: c.normal, body: c.body };
     } else {
       this.host.hint("Dimension: click two points, or hover a straight edge, circle or arc, then press Tab");
@@ -255,9 +293,11 @@ export class MeasureTool implements Tool {
       const q = vp.ray(e.clientX, e.clientY).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(new THREE.Vector3(...circle.normal), c), new THREE.Vector3());
       if (!q || q.distanceTo(c) < 1e-9) return;
       const p = q.sub(c).setLength(circle.radius).add(c).toArray() as V3;
+      const n = nat(circle.shape);
+      if (n) return this.rimTo(n, circle, p);
       let rim: V3 | null = null;
       try {
-        rim = nearestOnEdge(circle.shape, circle.edgeId, p);
+        rim = nearestOnEdge(circle.shape as Shape, circle.edgeId, p);
       } catch {
         rim = null;
       }
@@ -277,6 +317,54 @@ export class MeasureTool implements Tool {
     this.dims.preview(this.placing);
   }
 
+  /**
+   * The radius dimension's rim natively: the point of its circle / arc nearest `p` (async — the newest point asked
+   * once the last call is back; the dimension follows when it is).
+   */
+  private rimTo(n: ShapeRef, circle: NonNullable<MeasureTool["placingCircle"]>, p: V3): void {
+    const ed = n.edge(circle.edgeId);
+    if (!ed) {
+      this.placing = { ...this.placing!, b: p };
+      return this.dims.preview(this.placing);
+    }
+    this.rimWant = p;
+    if (this.rimBusy) return;
+    const go = (): void => {
+      const at = this.rimWant!;
+      this.rimWant = null;
+      this.rimBusy = true;
+      kn.nearestOnEdge(n, ed, at)
+        .catch(() => null)
+        .then((rim) => {
+          this.rimBusy = false;
+          if (this.disposed || this.placingCircle !== circle || !this.placing) return void (this.rimWant = null);
+          this.placing = { ...this.placing, b: rim ?? at };
+          this.dims.preview(this.placing);
+          if (this.rimWant) go();
+        });
+    };
+    go();
+  }
+
+  /**
+   * A native answer asked once per key: the value if it's back, else undefined (asked now; the last move is done
+   * again when it comes, so the hover / lock catches up).
+   */
+  private answer<T>(key: string, ask: () => Promise<T>): T | undefined {
+    if (this.answers.has(key)) return this.answers.get(key) as T | undefined;
+    if (this.answers.size >= 256) this.answers.delete(this.answers.keys().next().value!);
+    this.answers.set(key, undefined);
+    ask()
+      .catch(() => null)
+      .then((v) => {
+        this.answers.set(key, v ?? null);
+        if (!this.disposed && this.last && !this.placing && !this.press) {
+          this.move(this.last);
+        }
+      });
+    return undefined;
+  }
+
   private placeDimension(): void {
     const d = this.placing!;
     this.placing = null;
@@ -288,16 +376,27 @@ export class MeasureTool implements Tool {
   }
 
   /** Show `text()` at `at` (worked out once per hovered thing; the HUD follows the cursor point). */
-  private show(key: string, item: SelItem | null, text: () => string | null, at: THREE.Vector3 | null): void {
+  private show(key: string, item: SelItem | null, text: () => string | null | Promise<string | null>, at: THREE.Vector3 | null): void {
     if (key !== this.hoverKey) {
       this.hoverKey = key;
       this.highlight(item);
+      let t: string | null | Promise<string | null>;
       try {
-        this.text = text();
+        t = text();
       } catch {
-        this.text = null;
+        t = null;
       }
+      if (t instanceof Promise) {
+        // (a native readout: shown when it's back, if the cursor is still on the same thing)
+        this.text = null;
+        t.catch(() => null).then((s) => {
+          if (this.disposed || this.hoverKey !== key || this.placing) return;
+          this.text = s;
+          this.host.hud(s, this.hudAt ?? undefined);
+        });
+      } else this.text = t;
     }
+    this.hudAt = at;
     this.host.hud(this.text, at ?? undefined);
   }
 
@@ -435,6 +534,7 @@ export class MeasureTool implements Tool {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.placing) this.dims.preview(null);
     const vp = this.host.viewport;
     vp.showSnapMarker(null);

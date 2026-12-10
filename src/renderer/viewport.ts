@@ -18,6 +18,40 @@ import { ICONS } from "./icons";
 import { faceTessellation, meshHasFaces, type MeshTessellation } from "./meshops";
 import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
+import { twinView } from "./kernelClient";
+import { isEdgeRef, isFaceRef, isShapeRef, type ShapeRef } from "./shapeRef";
+
+/**
+ * A body's exact geometry as the viewport reads it (snap points, straight edges, arcs, boxes): its replicad shape, or —
+ * the native kernel on (kernelClient.ts, setting `kernel=native`) — the doc kernel's facts about it (shapeRef.ts: its
+ * ShapeRef, or a replicad shape's twin, with the replicad shape's face / edge ids). The same few reads either way.
+ */
+interface ExactPoint {
+  toTuple(): number[];
+}
+interface ExactEdge {
+  hashCode: number;
+  geomType: string;
+  startPoint: ExactPoint;
+  endPoint: ExactPoint;
+  pointAt(t: number): ExactPoint;
+}
+interface ExactFace {
+  hashCode: number;
+  geomType: string;
+  center: ExactPoint;
+}
+interface Exact {
+  edges: ExactEdge[];
+  faces: ExactFace[];
+  boundingBox: { bounds: [number, number, number][] | number[][] };
+}
+
+/**
+ * The native facts of a body's shape (a ShapeRef, or a replicad shape's twin), else null (read with replicad). `full`:
+ * centres, areas, the box are needed — a twin without them yet is read with replicad meanwhile (they're asked for).
+ */
+const nativeOf = (body: Body, full = false): ShapeRef | null => (body.kind === "solid" || body.kind === "face" ? twinView(body.shape, full) : null);
 
 /** A dimension on screen: a panel's measurement may say more than its length ("2 squares · 83.5"). */
 export type ShownDimension = Dimension & { readonly text?: string };
@@ -835,8 +869,9 @@ export class Viewport {
    */
   private softSplit(body: Body, edgePos: Float32Array, groups: readonly { start: number; count: number; edgeId: number }[]): { drawPos: Float32Array; softPos: Float32Array | null } {
     if (body.kind !== "solid" || isMesh(body.shape)) return { drawPos: edgePos, softPos: null };
-    const all = (body.shape as Shape).edges;
-    const ids = new Set(nearSmoothEdgeIds(body.shape as Shape));
+    const nat = nativeOf(body);
+    const all: { hashCode: number }[] = nat ? nat.edges : (body.shape as Shape).edges;
+    const ids = new Set(nat ? nat.nearSmoothEdgeIds : nearSmoothEdgeIds(body.shape as Shape));
     for (const i of body.soft ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
     if (!ids.size) return { drawPos: edgePos, softPos: null };
     const draw: number[] = [], soft: number[] = [];
@@ -867,9 +902,11 @@ export class Viewport {
     const { faces, edges } = given ?? (body.kind === "mesh" ? meshTessellation(body.shape) : tessellate(body.shape, preview));
     if (!given && !preview) this.meshMs.set(body.shape, performance.now() - t0);
     const geom = new THREE.BufferGeometry();
-    geom.setAttribute("position", new THREE.BufferAttribute(Float32Array.from(faces.vertices), 3));
-    geom.setAttribute("normal", new THREE.BufferAttribute(Float32Array.from(faces.normals), 3));
-    geom.setIndex(new THREE.BufferAttribute(Uint32Array.from(faces.triangles), 1));
+    // (the native kernel's mesh comes as typed arrays already: used as they are)
+    const f32 = (a: ArrayLike<number>) => (a instanceof Float32Array ? a : Float32Array.from(a));
+    geom.setAttribute("position", new THREE.BufferAttribute(f32(faces.vertices), 3));
+    geom.setAttribute("normal", new THREE.BufferAttribute(f32(faces.normals), 3));
+    geom.setIndex(new THREE.BufferAttribute(faces.triangles instanceof Uint32Array ? faces.triangles : Uint32Array.from(faces.triangles), 1));
     const faceIds: number[] = [];
     const faceStarts: number[] = [];
     const faceIndex = new Map<number, number>();
@@ -906,7 +943,7 @@ export class Viewport {
     if (uv) geom.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
     const mesh = new THREE.Mesh(geom, uv && body.picture ? this.pictureMats(body.picture.img, this.opacityOf(body.id)) : this.viewMats(body));
 
-    const edgePos = Float32Array.from(edges.lines);
+    const edgePos = f32(edges.lines);
     const { drawPos, softPos } = this.softSplit(body, edgePos, edges.edgeGroups);
     let lines: LineSegments2 | null = null;
     if (drawPos.length >= 6) {
@@ -953,8 +990,10 @@ export class Viewport {
    */
   private pictureUVs(body: Body, P: ArrayLike<number>): Float32Array | null {
     const pic = body.picture;
-    if (!pic || body.kind !== "face" || body.shape.faces.length !== 1) return null;
-    const cs = pointCenter(body.shape, body.shape.faces[0].hashCode)?.corners;
+    if (!pic || body.kind !== "face") return null;
+    const nat = nativeOf(body, true);
+    if ((nat ?? body.shape).faces.length !== 1) return null;
+    const cs = nat ? nat.faces[0].pointCenter?.corners : pointCenter(body.shape, body.shape.faces[0].hashCode)?.corners;
     if (!cs || cs.length !== 4) return null;
     const o = new THREE.Vector3(...cs[pic.corner]);
     const a = new THREE.Vector3(...cs[(pic.corner + pic.dir + 4) % 4]).sub(o), b = new THREE.Vector3(...cs[(pic.corner - pic.dir + 4) % 4]).sub(o);
@@ -1098,13 +1137,17 @@ export class Viewport {
       const existing = this.views.get(body.id);
       const chunk = existing?.chunk ?? this.chunkWithRoom();
       const moved = this.movedTessellation(body, shown);
+      // The native kernel's mesh, if it made one (heavy: its quick stand-in — used only if the real one can be made
+      // in the background, see meshLater)
+      const nat = moved ? null : nativeOf(body);
+      const natMesh = nat?.mesh && (!nat.mesh.standIn || this.meshLater) ? (nat.tessellation() as unknown as Tessellation) : null;
       // Heavy to mesh (a thread: ~5 s): a quick stand-in now, the real mesh made in the background, swapped in after
-      const later = !moved && !!this.meshLater && needsBackgroundMesh(body.shape);
+      const later = !moved && !!this.meshLater && (natMesh ? !!nat!.mesh!.standIn : needsBackgroundMesh(body.shape));
       if (existing) {
         this.disposeView(existing);
         this.keep(existing);
       }
-      const view = this.buildView(body, false, moved ?? (later ? standInTessellation(body.shape as Shape) : undefined));
+      const view = this.buildView(body, false, moved ?? natMesh ?? (later ? standInTessellation(body.shape as Shape) : undefined));
       this.views.set(body.id, view);
       view.chunk = chunk;
       chunk.ids.add(body.id);
@@ -1801,6 +1844,21 @@ export class Viewport {
   // ------------------------------------------------------------ object snapping
 
   /**
+   * A body's exact geometry (see Exact): its native facts if it has them (`full`: with face centres and its box), else
+   * its replicad shape; null for a mesh.
+   */
+  private exactOf(body: Body, full = false): Exact | null {
+    if (body.kind === "mesh") return null;
+    return (nativeOf(body, full) ?? body.shape) as unknown as Exact;
+  }
+
+  /** A circle edge's circle (kernel.ts circleOf): natively from its facts. */
+  private circleOfEdge(body: Body, ed: ExactEdge): { center: V3; normal: V3; radius: number } | null {
+    if (isEdgeRef(ed)) return ed.circle ?? null;
+    return circleOf(body.shape as Shape, ed.hashCode);
+  }
+
+  /**
    * Snap points of a body: edge end points (vertices), edge midpoints, centres
    * of closed (circular) edges and centres of planar faces. Built on first use.
    */
@@ -1824,8 +1882,9 @@ export class Viewport {
     // Exact (double precision) B-rep geometry, so snapped values match the model exactly;
     // the float32 display mesh is only the fallback.
     if (v.body.kind === "mesh") return (v.snaps = { pts: new Float64Array(), kinds: new Uint8Array(), inner: new Uint8Array(), curved: new Uint8Array(), proj: null, projStamp: -1 }); // no edges / faces to snap to
-    const exactEdges = new Map(v.body.shape.edges.map((ed) => [ed.hashCode, ed]));
-    const exactFaces = new Map(v.body.shape.faces.map((fc) => [fc.hashCode, fc]));
+    const ex = this.exactOf(v.body, true)!;
+    const exactEdges = new Map<number, ExactEdge>(ex.edges.map((ed) => [ed.hashCode, ed]));
+    const exactFaces = new Map<number, ExactFace>(ex.faces.map((fc) => [fc.hashCode, fc]));
     for (let e = 0; e < v.edgeIds.length; e++) {
       const s = v.edgeStarts[e], n = v.edgeCounts[e];
       if (n < 2) continue;
@@ -1834,18 +1893,22 @@ export class Viewport {
         try {
           const p0 = ed.startPoint.toTuple(), p1 = ed.endPoint.toTuple();
           if (Math.hypot(p0[0] - p1[0], p0[1] - p1[1], p0[2] - p1[2]) < 1e-9) {
-            // Circle / closed curve: centre = mean of evenly spaced points (exact for circles).
-            let cx = 0, cy = 0, cz = 0;
-            for (let k = 0; k < 16; k++) {
-              const q = ed.pointAt(k / 16).toTuple();
-              cx += q[0];
-              cy += q[1];
-              cz += q[2];
+            // Circle / closed curve: centre = mean of evenly spaced points (exact for circles; natively: worked out there).
+            const lc = isEdgeRef(ed) ? ed.loopCenter : null;
+            if (lc) add(lc[0], lc[1], lc[2], 1);
+            else {
+              let cx = 0, cy = 0, cz = 0;
+              for (let k = 0; k < 16; k++) {
+                const q = ed.pointAt(k / 16).toTuple();
+                cx += q[0];
+                cy += q[1];
+                cz += q[2];
+              }
+              add(cx / 16, cy / 16, cz / 16, 1);
             }
-            add(cx / 16, cy / 16, cz / 16, 1);
             // A circle: its 4 quarter points too, square to the world's X / Y / Z as far as its plane allows (a circular
             // face's edge, a half sphere's rim) — like an arc's middle
-            const ci = ed.geomType === "CIRCLE" ? circleOf(v.body.shape as Shape, ed.hashCode) : null;
+            const ci = ed.geomType === "CIRCLE" ? this.circleOfEdge(v.body, ed) : null;
             if (ci) {
               const n = new THREE.Vector3(...ci.normal).normalize();
               const u = new THREE.Vector3(1, 0, 0).projectOnPlane(n);
@@ -1861,7 +1924,7 @@ export class Viewport {
             add(m[0], m[1], m[2], 2, 0, ed.geomType === "LINE" ? 0 : 1);
             // An arc: its circle's centre too (a capsule / belt's ends, a rounded corner) — once for arcs sharing it
             if (ed.geomType === "CIRCLE") {
-              const ci = circleOf(v.body.shape as Shape, ed.hashCode);
+              const ci = this.circleOfEdge(v.body, ed);
               if (ci) add(ci.center[0], ci.center[1], ci.center[2], 1);
             }
           }
@@ -1901,7 +1964,7 @@ export class Viewport {
     }
     // A cone's tip: a circle of radius 0 (not drawn, so not among the edges above) — a corner.
     const drawn = new Set(v.edgeIds);
-    for (const ed of v.body.shape.edges) {
+    for (const ed of ex.edges) {
       if (drawn.has(ed.hashCode)) continue;
       try {
         const a = ed.pointAt(0).toTuple(), b = ed.pointAt(0.5).toTuple();
@@ -1923,7 +1986,7 @@ export class Viewport {
       if (!planar) {
         // Sphere / torus: its centre (inside the body).
         const fc = exactFaces.get(v.faceIds[f]);
-        const c = fc && curvedFaceCenter(fc);
+        const c = fc && (isFaceRef(fc) ? fc.curvedCenter : curvedFaceCenter(fc as unknown as Parameters<typeof curvedFaceCenter>[0]));
         if (c) add(c[0], c[1], c[2], 1, 1);
         continue;
       }
@@ -1960,7 +2023,7 @@ export class Viewport {
     if (v.lines) return v.lines;
     const out: number[] = [];
     if (v.body.kind !== "mesh")
-      for (const ed of v.body.shape.edges) {
+      for (const ed of this.exactOf(v.body)!.edges) {
         if (ed.geomType !== "LINE") continue;
         try {
           out.push(...ed.startPoint.toTuple(), ...ed.endPoint.toTuple());
@@ -1976,10 +2039,10 @@ export class Viewport {
     if (v.arcs) return v.arcs;
     const out: Arc[] = [];
     if (v.body.kind !== "mesh")
-      for (const ed of v.body.shape.edges) {
+      for (const ed of this.exactOf(v.body)!.edges) {
         if (ed.geomType !== "CIRCLE") continue;
         try {
-          const ci = circleOf(v.body.shape as Shape, ed.hashCode);
+          const ci = this.circleOfEdge(v.body, ed);
           if (!ci) continue;
           const c = new THREE.Vector3(...ci.center), n = new THREE.Vector3(...ci.normal).normalize();
           const S = new THREE.Vector3(...ed.startPoint.toTuple()), E = new THREE.Vector3(...ed.endPoint.toTuple()), M = new THREE.Vector3(...ed.pointAt(0.5).toTuple());
@@ -2180,11 +2243,12 @@ export class Viewport {
         // Redo the point on the exact B-rep edge (the display mesh is float32: a push/pull snapped to
         // a circle's mesh would end ~1e-6 mm off — e.g. not level with another cylinder's top).
         const body = ed.view.body;
-        const exact = body.kind === "mesh" ? undefined : body.shape.edges.find((x) => x.hashCode === ed.edgeId);
+        const exact = body.kind === "mesh" ? undefined : this.exactOf(body)?.edges.find((x) => x.hashCode === ed.edgeId);
         if (exact?.geomType === "LINE") {
-          const a = new THREE.Vector3(...exact.startPoint.toTuple()), b = new THREE.Vector3(...exact.endPoint.toTuple());
+          const a = new THREE.Vector3(...(exact.startPoint.toTuple() as V3)), b = new THREE.Vector3(...(exact.endPoint.toTuple() as V3));
           this.ray(cx, cy).distanceSqToSegment(a, b, undefined, ed.point);
-        } else if (exact) {
+        } else if (exact && !isShapeRef(body.shape)) {
+          // (a body that is only a ShapeRef keeps the display mesh's point — the exact one is an async call)
           const q = body.kind === "mesh" ? null : nearestOnEdge(body.shape, ed.edgeId, ed.point.toArray() as V3);
           if (q) ed.point.set(...q);
         }
@@ -4144,7 +4208,7 @@ export class Viewport {
       const one = new THREE.Box3();
       if (v.body.kind === "mesh") one.setFromObject(v.mesh);
       else {
-        const [lo, hi] = v.body.shape.boundingBox.bounds;
+        const [lo, hi] = this.exactOf(v.body, true)!.boundingBox.bounds;
         one.set(new THREE.Vector3(...lo), new THREE.Vector3(...hi));
       }
       box.union(one);

@@ -556,7 +556,8 @@ function displayOpts(shape: Shape | Wire, preview: boolean): { tolerance: number
 const heavyShapes = new WeakMap<object, boolean>();
 
 /**
- * Whether drawing `shape` is best left to the background kernel: it has B-spline faces heavy to mesh (a thread's: ~5 s)
+ * Whether drawing `shape` is best left to the background kernel: it has B-spline faces heavy to mesh (a thread's: ~5 s;
+ * a wavy one, see heavyToMesh)
  * and no display mesh yet (see standInTessellation) — remembered.
  */
 export function needsBackgroundMesh(shape: Geom): boolean {
@@ -564,7 +565,8 @@ export function needsBackgroundMesh(shape: Geom): boolean {
   let known = heavyShapes.get(shape);
   if (known === undefined) {
     try {
-      known = (shape as Shape).faces.some(heavySpline);
+      const opts = displayOpts(shape as Shape, false);
+      known = (shape as Shape).faces.some((f) => heavyToMesh(f, opts));
     } catch {
       known = false;
     }
@@ -580,7 +582,7 @@ export function needsBackgroundMesh(shape: Geom): boolean {
  */
 export function standInTessellation(shape: Shape): Tessellation {
   const opts = displayOpts(shape, false), faces = shape.faces;
-  const heavy = faces.map(heavySpline), light = faces.filter((_, i) => !heavy[i]);
+  const heavy = faces.map((f) => heavyToMesh(f, opts)), light = faces.filter((_, i) => !heavy[i]);
   const out: ShapeMesh = { vertices: [], normals: [], triangles: [], faceGroups: [] };
   const append = (m: ShapeMesh, id?: number) => {
     const v0 = out.vertices.length / 3, t0 = out.triangles.length;
@@ -675,10 +677,62 @@ export function takeMesh(shape: Shape, byPlace: Tessellation): void {
  */
 /** A B-spline face with more control points than this is heavy to mesh (see heavyMeshOpts). */
 const HEAVY_POLES = 400;
+/**
+ * A B-spline face estimated at more triangles than this (splineCost) is heavy to mesh too, whatever its control points:
+ * a wavy loft face (248 poles, estimated 3 M) meshed to 1.1 M triangles in 90 s, the window frozen — the most of any
+ * other face in the test models 47 k.
+ */
+const HEAVY_COST = 5e5;
+
+/**
+ * About how many triangles OpenCascade makes of a B-spline face at these display settings: its parameter range sampled
+ * on a grid (a point a pole span each way, 4 to 100), each cell's area × curvature turned into the triangles a chord
+ * (s²κ/8 = tolerance) and an angle (sκ = angle) limit need. 0 if not a B-spline. (The native kernel has the same sums:
+ * rustocc occt-sys tess.cpp splineCost.)
+ */
+function splineCost(f: Face, opts: { tolerance: number; angularTolerance: number }): number {
+  if (f.geomType !== "BSPLINE_SURFACE") return 0;
+  const ad = new oc.BRepAdaptor_Surface(f.wrapped, true);
+  try {
+    const bs = ad.BSpline();
+    const nu = Math.min(100, Math.max(4, bs.NbUPoles())), nv = Math.min(100, Math.max(4, bs.NbVPoles()));
+    bs.delete();
+    const u0 = ad.FirstUParameter(), v0 = ad.FirstVParameter();
+    const du = (ad.LastUParameter() - u0) / nu, dv = (ad.LastVParameter() - v0) / nv;
+    const xyz = (v: { X(): number; Y(): number; Z(): number }): V3 => [v.X(), v.Y(), v.Z()];
+    let n = 0;
+    for (let i = 0; i < nu; i++) {
+      for (let j = 0; j < nv; j++) {
+        const r = ad.EvalD2(u0 + (i + 0.5) * du, v0 + (j + 0.5) * dv);
+        const su = xyz(r.D1U), sv = xyz(r.D1V), suu = xyz(r.D2U), svv = xyz(r.D2V), suv = xyz(r.D2UV);
+        for (const v of [r.Point, r.D1U, r.D1V, r.D2U, r.D2V, r.D2UV]) v.delete();
+        // (principal curvatures from the fundamental forms)
+        const e = dot3(su, su), ff = dot3(su, sv), g = dot3(sv, sv), w = e * g - ff * ff;
+        if (!(w > 1e-24)) continue;
+        const nn = cross3(su, sv).map((x) => x / Math.sqrt(w)) as V3;
+        const l = dot3(suu, nn), m = dot3(suv, nn), q = dot3(svv, nn);
+        const h = (e * q - 2 * ff * m + g * l) / (2 * w), k = (l * q - m * m) / w;
+        const kmax = Math.abs(h) + Math.sqrt(Math.max(0, h * h - k));
+        n += Math.sqrt(w) * du * dv * Math.max(kmax / (4 * opts.tolerance), (2 * kmax * kmax) / (opts.angularTolerance * opts.angularTolerance));
+      }
+    }
+    return n;
+  } catch {
+    return 0;
+  } finally {
+    ad.delete();
+  }
+}
+
+/** Heavy to mesh at these display settings: many control points (heavySpline), or wavy (splineCost). */
+function heavyToMesh(f: Face, opts: { tolerance: number; angularTolerance: number }): boolean {
+  return heavySpline(f) || splineCost(f, opts) > HEAVY_COST;
+}
 
 /**
  * Coarser display-mesh settings for a heavy B-spline face — e.g. a profile swept along a long freeform path
- * (degree 6 × 9, 217 × 6 control points: 410 000 triangles, 6 s, at the usual settings for a 3 × 25 mm tube) —
+ * (degree 6 × 9, 217 × 6 control points: 410 000 triangles, 6 s, at the usual settings for a 3 × 25 mm tube), or a
+ * wavy one (splineCost) —
  * to 0.3% of its size; null for any other face. Only what is drawn: the
  * solid, STEP and the STL / 3MF quality stay as they are.
  */
@@ -695,7 +749,7 @@ function heavyMeshOpts(f: Face, opts: { tolerance: number; angularTolerance: num
   } finally {
     ad.delete();
   }
-  if (poles <= HEAVY_POLES) return null;
+  if (poles <= HEAVY_POLES && !(splineCost(f, opts) > HEAVY_COST)) return null;
   const ends = f.edges.flatMap((e) => [0, 0.5, 1].map((t) => e.pointAt(t).toTuple() as V3));
   const span = (k: number) => Math.max(...ends.map((p) => p[k])) - Math.min(...ends.map((p) => p[k]));
   const size = Math.hypot(span(0), span(1), span(2)) || 1;
@@ -2902,9 +2956,11 @@ export function listHoles(shape: Shape): { diameter: number; axis: V3; center: V
     ad.delete();
     const k = roundKey(w), g = groups.get(k) ?? { w, turn: 0, lo: Infinity, hi: -Infinity };
     g.turn += turn;
+    // (along the group's own axis line from its first piece's origin: each piece's own origin mixed the ranges up — two
+    // half-round arches on one axis came out a 25 mm hole where neither was)
     for (const e of f.edges)
       for (const t of [0, 0.5, 1]) {
-        const h = dot3(sub3(e.pointAt(t).toTuple() as V3, w.origin), w.axis);
+        const h = dot3(sub3(e.pointAt(t).toTuple() as V3, g.w.origin), g.w.axis);
         g.lo = Math.min(g.lo, h), g.hi = Math.max(g.hi, h);
       }
     groups.set(k, g);
@@ -8187,19 +8243,33 @@ export function loftOutlines(outlines: (Wire | Face)[], smooth = false): Solid {
 export function loftFace(paths: Wire[], smooth = false): Face {
   if (paths.length < 2) throw new Error("Loft: pick two or more paths (open lines) — or closed outlines for a solid");
   if (paths.some((w) => w.isClosed)) throw new Error("Loft: all open paths (a face) or all closed outlines (a solid) — not both");
-  /** The path's points in order along it (each piece walked the way the chain runs). */
-  const pointsOf = (w: Wire): V3[] => {
+  /** The path's points in order along it (each piece walked the way the chain runs) — about `per` of them. */
+  const pointsOf = (w: Wire, per = 60): V3[] => {
     const edges = w.edges.length > 1 ? chainEdges(w.edges) : w.edges;
     const total = edges.reduce((n, e) => n + e.length, 0) || 1, out: V3[] = [];
     let last: V3 | null = null;
     for (const e of edges) {
       const a = e.startPoint.toTuple() as V3, b = e.endPoint.toTuple() as V3;
       const flip = last !== null && dist3(last, b) < dist3(last, a);
-      const n = Math.max(4, Math.round((60 * e.length) / total));
+      const n = Math.max(4, Math.round((per * e.length) / total));
       for (let k = out.length ? 1 : 0; k <= n; k++) out.push(e.pointAt(flip ? 1 - k / n : k / n).toTuple() as V3);
       last = out[out.length - 1];
     }
     return out;
+  };
+  // The one curve through a path's points, checked: fitted to 1e-3 through ~60 points, a path of arcs (81 mm) came back
+  // a 271 mm curve swinging between the points — its face meshed to 1.1 M triangles in 90 s, the window frozen. Longer
+  // than the path by over 1%: fitted again looser (1e-2: fewer poles, a light face), then through 4x the points.
+  const fitted = (w: Wire, pts: V3[], flipped: boolean, tolerance: number): Edge => {
+    const length = w.edges.reduce((n, e) => n + e.length, 0);
+    let last: Edge | null = null;
+    for (const [per, tol] of [[0, tolerance], [0, tolerance * 10], [240, tolerance], [240, tolerance * 10]]) {
+      const p = per ? (flipped ? pointsOf(w, per).reverse() : pointsOf(w, per)) : pts;
+      const c = makeBSplineApproximation(p, { tolerance: tol, degMin: 3, degMax: 3 });
+      if (c.length <= length * 1.01 + 1e-6) return c;
+      last = c;
+    }
+    return last!;
   };
   // One curve each (a single piece kept exact), all running the same way
   let prev: V3[] | null = null;
@@ -8209,8 +8279,7 @@ export function loftFace(paths: Wire[], smooth = false): Face {
     if (flipped) pts = pts.reverse();
     prev = pts;
     if (w.edges.length === 1 && !flipped) return w;
-    if (w.edges.length === 1) return assembleWire([makeBSplineApproximation(pts, { tolerance: 1e-4, degMin: 3, degMax: 3 })]);
-    return assembleWire([makeBSplineApproximation(pts, { tolerance: 1e-3, degMin: 3, degMax: 3 })]);
+    return assembleWire([fitted(w, pts, flipped, w.edges.length === 1 ? 1e-4 : 1e-3)]);
   });
   const builder = new oc.BRepOffsetAPI_ThruSections(false, !smooth, 1e-6);
   let shape: AnyShape;

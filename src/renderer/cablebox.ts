@@ -4,6 +4,7 @@
  */
 import { booleanOp, boxFromFace, boxLid, extrudeFace, makeBox, makeRectFace, makeTextFaces, translateShape, type Solid } from "./kernel";
 import type { Body, TextRecord } from "./document";
+import { boundsOf, firstFace } from "./macrosNative";
 import { GROUND, addSolid, replaceShape, roleBody, type Tutorial } from "./tutorials";
 
 // Sizes (mm). The box is centred on the origin, standing on the ground, long side along X.
@@ -38,7 +39,7 @@ export const CABLE_STORAGE_BOX: Tutorial = {
       how: `With the rectangle selected: <b>Macro → Box from Face…</b>, Wall <b>${WALL}</b>, Bottom <b>${WALL}</b>, Inside depth <b>${IN_H}</b>, tick <b>Round vertical edges</b>, Inside radius <b>${IN_R}</b> → Enter. A ${L} × ${W} box with ${WALL} mm walls; the outside corners are R ${CORNER}.`,
       run(doc, ctx, label) {
         const face = roleBody(doc, ctx, "box");
-        const box = boxFromFace(face.shape, face.shape.faces[0].hashCode, { wall: WALL, bottom: WALL, height: IN_H, radius: IN_R });
+        const box = boxFromFace(face.shape, firstFace(face.shape)!.hashCode, { wall: WALL, bottom: WALL, height: IN_H, radius: IN_R });
         doc.commit(doc.bodies.map((b) => (b.id === face.id ? ({ ...b, kind: "solid", name: "Box", shape: box } as Body) : b)), label);
       },
     },
@@ -88,7 +89,7 @@ export const CABLE_STORAGE_BOX: Tutorial = {
       how: `<kbd>T</kbd> (Text), click the lid's top a little <b>below its middle</b>, type <b>${LABEL}</b>, Font <b>Noto Sans (built in)</b> Style <b>Bold</b>, Height <b>${LABEL_H}</b>, Align <b>Center</b> → Enter. Then <kbd>P</kbd> (Push/Pull), <kbd>Tab</kbd>: <b>${LABEL_UP}</b> → Enter: raised letters.`,
       run(doc, ctx, label) {
         const lid = roleBody(doc, ctx, "lid");
-        const top = lid.shape.boundingBox.bounds[1][2];
+        const top = boundsOf(lid.shape)[1][2];
         const text: TextRecord = { text: LABEL, font: LABEL_FONT, height: LABEL_H, align: "center", letterSpacing: 0, lineSpacing: 1, frame: { ...GROUND, origin: [0, -LABEL_H / 2, top] } };
         const letters = makeTextFaces(text.frame, text.frame.origin, LABEL, text).map((f) => ({ ...doc.makeBody(extrudeFace(f, f.faces[0].hashCode, LABEL_UP), "Text"), group: `Text "${LABEL}"`, text }));
         letters.forEach((b, k) => ctx.set(`letter ${k}`, b.id));

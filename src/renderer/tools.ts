@@ -34,6 +34,7 @@ import {
   type V3,
 } from "./kernel";
 import { circleSize, parseLen, typedUnit } from "./format";
+import { nativeAxisCrossEdge, nativeBounds, nativeIsPlanar, nativeNearestOnEdge, nativeOr, nativePlanarFrame } from "./toolsNative";
 
 /** The Text tool's letters to make: flat in `frame` at `anchor`, or round a curved face (`curved`). */
 export interface TextJob {
@@ -233,7 +234,8 @@ export abstract class DrawTool implements Tool {
     if (!f) return workPlane(this.host.viewport.camera);
     const key = `${f.body.id}:${f.faceId}`;
     if (!this.faceCache.has(key)) {
-      const k = f.body.kind === "solid" || f.body.kind === "face" ? planarFaceFrame(f.body.shape, f.faceId) : null;
+      const body = f.body;
+      const k = body.kind === "solid" || body.kind === "face" ? nativeOr(nativePlanarFrame(body.shape, f.faceId), () => planarFaceFrame(body.shape, f.faceId)) : null;
       this.faceCache.set(key, k ? PlaneFrame.from(k) : null);
     }
     return this.faceCache.get(key) ?? workPlane(this.host.viewport.camera);
@@ -1116,7 +1118,7 @@ export class TextTool extends DrawTool {
   private curvedUnder(e: PointerEvent): { shape: Shape; faceId: number; at: V3 } | null {
     if (this.noWrap) return null;
     const f = this.host.viewport.faceUnder(e.clientX, e.clientY);
-    if (!f || f.body.kind !== "solid" || planarFaceFrame(f.body.shape, f.faceId)) return null;
+    if (!f || f.body.kind !== "solid" || (nativeIsPlanar(f.body.shape, f.faceId) ?? !!planarFaceFrame(f.body.shape, f.faceId))) return null;
     return { shape: f.body.shape, faceId: f.faceId, at: [f.point.x, f.point.y, f.point.z] };
   }
   private faces: Shape[] = [];
@@ -1622,7 +1624,7 @@ export class GuideTool implements Tool {
   private boxes = new WeakMap<object, [number[], number[]]>();
   private boundsOf(shape: { boundingBox: { bounds: [number[], number[]] } }): [number[], number[]] {
     let b = this.boxes.get(shape);
-    if (!b) this.boxes.set(shape, (b = shape.boundingBox.bounds));
+    if (!b) this.boxes.set(shape, (b = nativeBounds(shape) ?? shape.boundingBox.bounds));
     return b;
   }
   /** The reference is a world axis (not an edge): no face, so the guide may go either side. */
@@ -2124,8 +2126,18 @@ export class DivideFaceTool implements Tool {
     return this;
   }
 
-  /** Point under the cursor: a corner / midpoint, else the nearest point on an edge. */
-  private pointAt(e: PointerEvent): { point: THREE.Vector3; body: number; kind: SnapKind; axis?: number } | null {
+  /**
+   * The native kernel's exact point is on its way (a curved edge: an async call): the display mesh's point meanwhile —
+   * a move is drawn again, a click made, once it has come.
+   */
+  private wait: Promise<void> | null = null;
+  /** The last pointer move (drawn again when its exact point comes). */
+  private lastMove: PointerEvent | null = null;
+
+  /** Point under the cursor: a corner / midpoint, else the nearest point on an edge (`click`: for a click, not a move). */
+  private pointAt(e: PointerEvent, click = false): { point: THREE.Vector3; body: number; kind: SnapKind; axis?: number } | null {
+    this.wait = null;
+    this.click = click;
     const vp = this.host.viewport;
     const edge = vp.pick(e.clientX, e.clientY, "edge");
     if (!edge) return null;
@@ -2142,8 +2154,16 @@ export class DivideFaceTool implements Tool {
    */
   private onExactEdge(body: number, edgeId: number, p: THREE.Vector3): THREE.Vector3 {
     const shape = this.shapeOf(body);
-    const q = shape ? nearestOnEdge(shape, edgeId, p.toArray() as V3) : null;
+    const q = shape ? this.exact(nativeNearestOnEdge(shape, edgeId, p.toArray() as V3, !this.click), () => nearestOnEdge(shape, edgeId, p.toArray() as V3)) : null;
     return q ? new THREE.Vector3(...q) : p.clone();
+  }
+
+  private click = false;
+  /** A native exact point (toolsNative.ts; on its way: a straight edge's guess or null for now, see `wait`), else the replicad shape's. */
+  private exact(n: ReturnType<typeof nativeNearestOnEdge>, wasm: () => V3 | null): V3 | null {
+    if (!n) return wasm();
+    if (n.pending) return ((this.wait = n.pending), n.guess ?? null);
+    return n.value;
   }
 
   /** End point locked on a world axis through the start (see axisLockPoint): where that axis line meets the edge, if it does. */
@@ -2151,7 +2171,7 @@ export class DivideFaceTool implements Tool {
     const from = this.a!.point;
     const lock = axisLockPoint(this.host.viewport, from, e, 0);
     const shape = lock ? this.shapeOf(body) : null;
-    const q = shape ? axisCrossEdge(shape, edgeId, from.toArray() as V3, lock!.k) : null;
+    const q = shape ? this.exact(nativeAxisCrossEdge(shape, edgeId, from.toArray() as V3, lock!.k, !this.click), () => axisCrossEdge(shape, edgeId, from.toArray() as V3, lock!.k)) : null;
     return q && new THREE.Vector3(...q).distanceTo(from) > 1e-6 ? { point: new THREE.Vector3(...q), k: lock!.k } : null;
   }
 
@@ -2167,7 +2187,10 @@ export class DivideFaceTool implements Tool {
   }
 
   move(e: PointerEvent): void {
+    this.lastMove = e;
     const p = this.pointAt(e);
+    const wait = this.wait;
+    if (wait) void wait.then(() => this.lastMove === e && this.move(e));
     this.axis = p?.axis ?? -1;
     this.host.viewport.showSnapMarker(p && this.axis < 0 ? p : null);
     if (!this.a) return;
@@ -2177,7 +2200,8 @@ export class DivideFaceTool implements Tool {
   }
 
   down(e: PointerEvent): void {
-    const p = this.pointAt(e);
+    const p = this.pointAt(e, true);
+    if (this.wait) return void this.wait.then(() => this.down(e));
     if (!p) return this.host.hint("Divide face: click on an edge (corners / midpoints snap)");
     if (!this.a) {
       const why = this.refuse(p.body);

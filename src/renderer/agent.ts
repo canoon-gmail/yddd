@@ -5,13 +5,15 @@
  * facing that way), "all", or by id (as `scene` with `detail` lists them). Sketch points are 2D in a plane
  * ("xy" / "xz" / "yz", or { origin, normal, x }); Z is up, the print bed at Z = 0.
  */
-import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, measureDistanceBetween, type Edge, type Face } from "replicad";
+import { assembleWire, makeBSplineApproximation, makeCircle, makeFace, makeLine, makeThreePointArc, measureArea, type Edge, type Face } from "replicad";
 import {
-  booleanOp, deserialize, serializeShape, helixFromRows, listHoles, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, tessellate, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, loftFace, makeBox, makeCone, makeCylinder,
-  makeSphereAt, meshForExport, mirrorShape, normalAtUV, offsetSolid, embossProject, curveFacesOnto, nearestOnFace, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, seamEdgeIds, shellSolid,
-  solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, boundsOf, faceSegments, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
+  booleanOp, deserialize, serializeShape, helixFromRows, offsetFace, boltSolid, boxDividers, boxFromFace, boxLid, chamferEdges, errorMessage, gridfinityBaseplate, gridfinityBin, loadTextFont, makeRectFace, makeTextFaces, METRIC_SIZES, nutSolid, nutTrap, solidPieces, threadCutter, splitByPlane, sketchFaces, sketchPath, type SketchSeg, exportStep, exportStl, extrudeFace, extendStraight, faceWithHoles, filletEdges, findFace, isFaceShape, isValidShape, loftOutlines, loftFace, makeBox, makeCone, makeCylinder,
+  makeSphereAt, meshForExport, mirrorShape, offsetSolid, embossProject, curveFacesOnto, pushPull, revolveFace, rotateShape, scaleShape, scrapeSplit, scrapeSurface, shellSolid,
+  solidVolume, solidToMesh, sweepFace, isWire, kindOf, TriMesh, boundsOf, thickenFaces, translateShape, type Frame, type Geom, type Shape, type Solid, type V3, type Wire,
 } from "./kernel";
-import { selectByName } from "./selectors";
+import { selectByNameAsync } from "./selectors";
+import { AgentIds } from "./agentIds";
+import { boxOf, distanceOf, faceSegmentsAt, holesOf, nativeFacts, nearestOnFaceAt, readerOf, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
 import { randomCopies } from "./randomCopies";
 import { scanGrid } from "./scan";
 import { smoothLoop, smoothRun, type Seg as Seg2 } from "./sketch";
@@ -455,28 +457,39 @@ export class Agent {
     return b.shape;
   }
 
-  /** Faces (kind "face") or edges by a name / direction / "all" / ids. */
-  private pick(shape: Shape, sel: unknown, kind: "face" | "edge"): number[] {
-    if (Array.isArray(sel)) return sel.map((x) => num(x, `${kind} id`));
-    if (typeof sel === "number") return [sel];
+  /** The agent's face / edge ids (scene detail ↔ pick): agentIds.ts. */
+  private ids = new AgentIds();
+
+  /**
+   * Faces (kind "face") or edges by a name / direction / "all" / ids (agentIds.ts) — as places in the body's shape
+   * (index in shape.faces / .edges; `readerOf(shape).hash(kind, place)` is the hashCode kernel.ts's ops take).
+   */
+  private async pick(b: ShapeBody, sel: unknown, kind: Kind): Promise<number[]> {
+    const shape = b.shape as Shape, rd = readerOf(shape);
+    const byId = (x: unknown) => this.ids.placeOf(b, shape, rd, kind, num(x, `${kind} id`), (id) => this.doc.get(id)?.name);
+    if (Array.isArray(sel)) return sel.map(byId);
+    if (typeof sel === "number") return [byId(sel)];
     const s = String(sel ?? "");
+    const places = (n: number) => Array.from({ length: n }, (_, i) => i);
     if (s === "all") {
-      const seams = seamEdgeIds(shape);
-      return kind === "face" ? shape.faces.map((x) => x.hashCode) : shape.edges.map((e) => e.hashCode).filter((id) => !seams.has(id));
+      if (kind === "face") return places(rd.faceCount);
+      const seams = rd.seams();
+      return places(rd.edgeCount).filter((p) => !seams.has(p));
     }
+    const unit3 = (v: V3): V3 => mul(v, 1 / (Math.hypot(...v) || 1));
     // "facing +y": every face, curved too, whose normal (at its middle) is within ~45° of that way — a scraped
     // side, a glass's outer face
     const facing = /^facing\s*([+-])([xyz])$/.exec(s);
     if (facing) {
       if (kind !== "face") throw new Error(`"${s}" picks faces, not edges`);
       const k = "xyz".indexOf(facing[2]), sg = facing[1] === "+" ? 1 : -1;
-      const ids = shape.faces.filter((x) => {
+      const ids = places(rd.faceCount).filter((p) => {
         try {
-          return sg * (x.geomType === "PLANE" ? (x.normalAt().normalized().toTuple() as V3) : normalAtUV(x, 0.5, 0.5))[k] > 0.7;
+          return sg * rd.faceNormal(p)[k] > 0.7;
         } catch {
           return false;
         }
-      }).map((x) => x.hashCode);
+      });
       if (!ids.length) throw new Error(`no face faces ${facing[1]}${facing[2]}`);
       return ids;
     }
@@ -484,37 +497,44 @@ export class Agent {
     if (dir) {
       if (kind !== "face") throw new Error(`"${s}" picks a face, not edges — use an edge name (top_rim, bottom_rim, vertical, holes, sharp, all) or ids`);
       const k = "xyz".indexOf(dir[2]), sg = dir[1] === "+" ? 1 : -1;
-      const flat = shape.faces.filter((x) => x.geomType === "PLANE" && sg * (x.normalAt().normalized().toTuple() as V3)[k] > 1 - 1e-6);
+      const flat = places(rd.faceCount).filter((p) => rd.faceType(p) === "PLANE" && sg * unit3(rd.faceNormal(p))[k] > 1 - 1e-6);
       if (!flat.length) throw new Error(`no flat face faces ${s}`);
-      const best = Math.max(...flat.map((x) => sg * (x.center.toTuple() as V3)[k]));
-      return flat.filter((x) => sg * (x.center.toTuple() as V3)[k] > best - 1e-6).map((x) => x.hashCode);
+      const best = Math.max(...flat.map((p) => sg * rd.faceCenter(p)[k]));
+      return flat.filter((p) => sg * rd.faceCenter(p)[k] > best - 1e-6);
     }
-    const r = selectByName(shape, s);
+    const r = await selectByNameAsync(shape, s);
     if (r.kind !== kind) throw new Error(`"${s}" picks ${r.kind}s, not ${kind}s`);
     if (!r.ids.length) throw new Error(`"${s}" picks nothing on this object`);
-    return r.ids;
+    return r.ids.map((h) => rd.placeOf(kind, h));
+  }
+
+  /** kernel.ts's ids (replicad hashCodes) of places in a body's shape — what its ops take. */
+  private hashes(b: ShapeBody, kind: Kind, places: number[]): number[] {
+    const rd = readerOf(b.shape as Shape);
+    return places.map((p) => rd.hash(kind, p));
   }
 
   private info(b: Body, detail = false): Args {
     const out: Args = { name: b.name, kind: b.kind };
-    const bb = (b.shape as Shape | Wire | TriMesh).boundingBox.bounds;
+    const bb = boxOf(b.shape);
     if (bb) out.box = { min: bb[0].map(r3), max: bb[1].map(r3), size: [0, 1, 2].map((k) => r3(bb[1][k] - bb[0][k])) };
     if (b.group) out.group = b.group;
     if (isBrep(b)) {
-      const s = b.shape;
+      // (read natively when the shape has a twin — agentNative.ts; ids from the table — agentIds.ts)
+      const s = b.shape, rd = readerOf(s);
       if (b.kind === "solid") {
-        try { out.volume = r3(solidVolume(s as Solid)); } catch { /* (no volume: left out) */ }
+        try { out.volume = r3(volumeOf(s as Solid)); } catch { /* (no volume: left out) */ }
       }
-      out.faces = s.faces.length;
-      out.edges = s.edges.length;
+      out.faces = rd.faceCount;
+      out.edges = rd.edgeCount;
       if (detail) {
-        out.faceList = s.faces.slice(0, 80).map((f) => {
-          const flat = f.geomType === "PLANE";
-          return { id: f.hashCode, type: f.geomType, center: (f.center.toTuple() as V3).map(r3), ...(flat ? { normal: (f.normalAt().normalized().toTuple() as V3).map(r3) } : {}), area: r3(measureArea(f)) };
+        out.faceList = Array.from({ length: Math.min(80, rd.faceCount) }, (_, p) => {
+          const flat = rd.faceType(p) === "PLANE", n = flat ? rd.faceNormal(p) : null;
+          return { id: this.ids.idOf(b.id, s, "face", p, () => rd.print("face", p)), type: rd.faceType(p), center: rd.faceCenter(p).map(r3), ...(n ? { normal: mul(n, 1 / (Math.hypot(...n) || 1)).map(r3) } : {}), area: r3(rd.faceArea(p)) };
         });
-        const seams = seamEdgeIds(s);
-        out.edgeList = s.edges.filter((e) => !seams.has(e.hashCode)).slice(0, 120).map((e) => ({ id: e.hashCode, type: e.geomType, from: (e.startPoint.toTuple() as V3).map(r3), to: (e.endPoint.toTuple() as V3).map(r3), length: r3(e.length) }));
-        if (s.faces.length > 80 || s.edges.length > 120) out.note = "lists cut short (first 80 faces / 120 edges)";
+        const seams = rd.seams();
+        out.edgeList = Array.from({ length: rd.edgeCount }, (_, p) => p).filter((p) => !seams.has(p)).slice(0, 120).map((p) => ({ id: this.ids.idOf(b.id, s, "edge", p, () => rd.print("edge", p)), type: rd.edgeType(p), from: rd.edgeStart(p).map(r3), to: rd.edgeEnd(p).map(r3), length: r3(rd.edgeLength(p)) }));
+        if (rd.faceCount > 80 || rd.edgeCount > 120) out.note = "lists cut short (first 80 faces / 120 edges)";
       }
     }
     if (b.kind === "mesh" && b.faceColors) out.coloredFaces = coloredFaces(b.shape, b.faceColors);
@@ -549,7 +569,7 @@ export class Agent {
     return { objects: this.doc.bodies.map((b) => this.info(b)), units: "mm, Z up, print bed at Z = 0" };
   }
 
-  create(a: Args): Args {
+  async create(a: Args): Promise<Args> {
     const name = typeof a.name === "string" && a.name.trim() ? a.name.trim() : null;
     const t = String(a.type);
     const solid = (shape: Geom, base: string) => this.added([{ shape, name: name ?? base, kind: "solid", exact: !!name }], `create ${base}`);
@@ -575,9 +595,9 @@ export class Agent {
         // outward normal, − into the solid)
         let f: Frame, face: Face;
         if (a.from !== undefined) {
-          const src = this.brep(a.from), fid = src.kind === "face" ? src.shape.faces[0].hashCode : this.pick(src.shape, a.face ?? "top", "face")[0];
-          const f0 = findFace(src.shape, fid);
-          if (!f0 || f0.geomType !== "PLANE") throw new Error("sketch from: a flat face (face: top, \"+z\" …)");
+          const src = this.brep(a.from), place = src.kind === "face" ? 0 : (await this.pick(src, a.face ?? "top", "face"))[0];
+          if (readerOf(src.shape).faceType(place) !== "PLANE") throw new Error("sketch from: a flat face (face: top, \"+z\" …)");
+          const fid = this.hashes(src, "face", [place])[0], f0 = findFace(src.shape, fid)!;
           const inset = num(a.inset, "inset", 0);
           face = inset ? offsetFace(src.shape, fid, -inset, !!a.round) : (f0.clone() as Face);
           const z = unit(face.normalAt().toTuple() as V3), c = face.center.toTuple() as V3, x = unit(Math.abs(z[2]) > 0.9 ? [1, 0, 0] : cross([0, 0, 1], z));
@@ -668,13 +688,13 @@ export class Agent {
     }
   }
 
-  edit(a: Args): Args {
+  async edit(a: Args): Promise<Args> {
     const op = String(a.op);
     const label = op;
     switch (op) {
       case "fillet":
       case "chamfer": {
-        const b = this.solid(a.target), ids = new Set(this.pick(b.shape, a.edges ?? "all", "edge"));
+        const b = this.solid(a.target), places = [...new Set(await this.pick(b, a.edges ?? "all", "edge"))], ids = new Set(this.hashes(b, "edge", places));
         const r = num(a.radius ?? a.distance, op === "fillet" ? "radius" : "distance");
         const round = (sh: Solid, set: Set<number>) => (op === "fillet" ? filletEdges(sh, set, r) : chamferEdges(sh, set, r));
         try {
@@ -685,8 +705,7 @@ export class Agent {
         // All at once failed (OpenCascade often can't round every edge of a shape together): one edge at a time — each
         // found again by its middle point, the edges' numbers change with every round — the ones that work kept, the
         // others named by where they are
-        const mid = (sh: Shape, id: number) => { const ed = sh.edges.find((x) => x.hashCode === id)!; return ed.pointAt(0.5).toTuple() as V3; };
-        const marks = [...ids].map((id) => mid(b.shape, id));
+        const rd = readerOf(b.shape as Shape), marks = places.map((p) => rd.edgeMid(p));
         let sh = b.shape as Solid;
         const failed: V3[] = [];
         for (const m of marks) {
@@ -705,7 +724,7 @@ export class Agent {
       }
       case "pushpull": {
         const b = this.brep(a.target), d = num(a.distance, "distance");
-        const ids = this.pick(b.shape, a.face, "face");
+        const ids = this.hashes(b, "face", await this.pick(b, a.face, "face"));
         if (b.kind === "face") return this.changed(b, extrudeFace(b.shape, ids[0], d), label);
         let s = b.shape as Solid;
         for (const id of ids) s = pushPull(s, id, d);
@@ -743,7 +762,7 @@ export class Agent {
         if (!tools.length) throw new Error(`${op}: tools — the objects to ${op} with`);
         // (booleanOp works on copies: a failed try inside it changes the solids it was given — a refused result must
         // leave the target as it was, in this step and the undo steps sharing its shape; kept tools likewise)
-        const validIn = isValidShape(b.shape as Solid) && tools.every((t) => isValidShape(t.shape as Solid));
+        const validIn = (await validOf(b.shape as Solid)) && (await Promise.all(tools.map((t) => validOf(t.shape as Solid)))).every(Boolean);
         const text = (x: Body) => serializeShape(x.shape as Solid), back = (t: string) => deserialize(t) as Solid;
         // (the tools as text-round-tripped copies too, always — as the target: shapes built up through a long session (a
         // bottle after split, 8 wrap cuts, a sweep) overflowed the stack inside OpenCascade in the boolean, and broke its
@@ -776,7 +795,7 @@ export class Agent {
         // (a mesh too: its points moved — faces kept; a mirror turns its triangles round so it stays the right way out)
         const b = this.body(a.target);
         const g = b.shape as Shape | Wire | TriMesh;
-        const [lo, hi] = g.boundingBox.bounds, mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
+        const [lo, hi] = boxOf(g), mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
         const s: Geom = op === "move" ? translateShape(g, vec(a.by, "by"))
           : op === "rotate" ? rotateShape(g, num(a.angle, "angle"), vec(a.center ?? mid, "center"), vec(a.axis ?? [0, 0, 1], "axis"))
           : op === "scale" ? scaleShape(g, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center"))
@@ -858,11 +877,11 @@ export class Agent {
           return { ...this.changed(mb, new TriMesh(res.positions, res.faceIds ?? null), label), ...(ids.size ? {} : { sealed: true }) };
         }
         const b = this.solid(a.target);
-        return this.changed(b, shellSolid(b.shape as Solid, new Set(a.open === undefined ? [] : this.pick(b.shape, a.open, "face")), num(a.thickness, "thickness")), label);
+        return this.changed(b, shellSolid(b.shape as Solid, new Set(a.open === undefined ? [] : this.hashes(b, "face", await this.pick(b, a.open, "face"))), num(a.thickness, "thickness")), label);
       }
       case "sweep": {
         const p = this.brep(a.profile), path = this.path(a.path);
-        const id = this.pick(p.shape, a.face ?? (isFaceShape(p.shape) ? "all" : undefined), "face")[0];
+        const id = this.hashes(p, "face", await this.pick(p, a.face ?? (isFaceShape(p.shape) ? "all" : undefined), "face"))[0];
         return this.added([{ shape: sweepFace(p.shape, id, path, !!a.toPath, !!a.round), name: typeof a.name === "string" ? a.name : "Sweep", kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "loft": {
@@ -899,7 +918,7 @@ export class Agent {
         };
         let cut = cutBy(scrapeSurface(blade, route));
         if (!cut.size && targets.length) {
-          const d = Math.max(5, 0.05 * Math.max(...targets.map((b) => { const [lo, hi] = b.shape.boundingBox.bounds; return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
+          const d = Math.max(5, 0.05 * Math.max(...targets.map((b) => { const [lo, hi] = boxOf(b.shape); return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
           cut = cutBy(scrapeSurface(extendStraight(blade, d), extendStraight(route, d)));
         }
         if (!cut.size) throw new Error("scrape: nothing was cut — the blade must slide right through a solid (it only touches or misses them)");
@@ -914,7 +933,7 @@ export class Agent {
       case "thicken": {
         // Faces: a face object's own, or a solid's faces picked by name / ids
         const b = this.brep(a.target);
-        const faces = this.pick(b.shape, a.faces ?? (b.kind === "face" ? "all" : undefined), "face").map((id) => findFace(b.shape, id)!).filter(Boolean);
+        const faces = this.hashes(b, "face", await this.pick(b, a.faces ?? (b.kind === "face" ? "all" : undefined), "face")).map((id) => findFace(b.shape, id)!).filter(Boolean);
         const sides = { out: 0, in: 1, both: 2 } as const;
         const side = sides[(a.side as keyof typeof sides) ?? "out"] ?? 0;
         return this.added(thickenFaces(faces, num(a.thickness, "thickness"), side).map((s) => ({ shape: s, name: typeof a.name === "string" ? a.name : "Thicken", kind: "solid" as const, exact: typeof a.name === "string" })), label);
@@ -946,8 +965,8 @@ export class Agent {
         for (const s of sources) if (s.kind !== "solid" && s.kind !== "mesh") throw new Error(`random: "${s.name}" is a ${s.kind} — copies are of solids or meshes`);
         if (a.on === undefined) throw new Error("random: on — the object to scatter on (a face object, or a solid + face)");
         const on = this.brep(a.on);
-        const faceId = this.pick(on.shape, a.face ?? (on.kind === "face" ? on.shape.faces[0].hashCode : "top"), "face")[0];
-        const face = faceSegments(on.shape, faceId);
+        const faceAt = a.face === undefined && on.kind === "face" ? 0 : (await this.pick(on, a.face ?? "top", "face"))[0];
+        const face = await faceSegmentsAt(on.shape, faceAt);
         if (!face) throw new Error(`random: that face of "${on.name}" isn't flat — copies go on a flat face`);
         const count = Math.round(num(a.count, "count", 20));
         if (!(count >= 1 && count <= 500)) throw new Error("random: count 1…500");
@@ -1000,11 +1019,11 @@ export class Agent {
         if (!(dia > 0)) throw new Error("hole: diameter > 0 (or thread: \"M8\" …)");
         let dir: V3 = [0, 0, -1], ats: V3[] = [], plane: { c: V3; n: V3 } | null = null;
         if (a.face !== undefined) {
-          const f = findFace(b.shape, this.pick(b.shape, a.face, "face")[0])!;
-          if (f.geomType !== "PLANE") throw new Error("hole: the face must be flat (or give direction)");
-          const n = unit(f.normalAt().toTuple() as V3);
+          const rd = readerOf(b.shape as Shape), fp = (await this.pick(b, a.face, "face"))[0];
+          if (rd.faceType(fp) !== "PLANE") throw new Error("hole: the face must be flat (or give direction)");
+          const n = unit(rd.faceNormal(fp));
           dir = mul(n, -1);
-          ats = [f.center.toTuple() as V3];
+          ats = [rd.faceCenter(fp)];
           plane = { c: ats[0], n };
         }
         if (a.direction !== undefined) dir = unit(vec(a.direction, "direction"));
@@ -1027,7 +1046,7 @@ export class Agent {
           if (Math.abs(along) < 1e-6) throw new Error("hole: direction runs along the face");
           ats = ats.map((p) => add(p, mul(dir, dot(add(pl.c, mul(p, -1)), pl.n) / along)));
         }
-        const [lo, hi] = b.shape.boundingBox.bounds, through = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 1;
+        const [lo, hi] = boxOf(b.shape), through = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + 1;
         const wall = a.depth === "wall", depth = a.depth === undefined || wall ? through : num(a.depth, "depth"), lead = 0.5;
         const tipDeg = a.tip === true ? 118 : a.tip === undefined || a.tip === false ? 0 : num(a.tip, "tip");
         if (tipDeg && !(tipDeg > 30 && tipDeg < 180)) throw new Error("hole: tip is the drill's angle, 30…180° (true: 118°)");
@@ -1099,16 +1118,17 @@ export class Agent {
         } else if (mode === "wrap") {
           // (where: `at`, else the outline's middle; onto the target face nearest it — or the one picked by `faces`)
           const c0 = face.center.toTuple() as V3, at0 = a.at ? vec(a.at, "at") : c0;
-          const cands = a.faces !== undefined ? this.pick(b.shape, a.faces, "face").map((id) => findFace(b.shape, id)!).filter(Boolean) : b.shape.faces;
-          let best: { f: Face; p: V3; dd: number } | null = null;
+          const rd = readerOf(b.shape as Shape);
+          const cands = a.faces !== undefined ? await this.pick(b, a.faces, "face") : Array.from({ length: rd.faceCount }, (_, i) => i);
+          let best: { f: number; p: V3; dd: number } | null = null;
           for (const f of cands) {
-            const p = nearestOnFace(f, at0);
+            const p = await nearestOnFaceAt(b.shape as Shape, f, at0, () => findFace(b.shape, rd.hash("face", f))!);
             const dd = p ? Math.hypot(p[0] - at0[0], p[1] - at0[1], p[2] - at0[2]) : Infinity;
             if (p && (!best || dd < best.dd)) best = { f, p, dd };
           }
           if (!best) throw new Error("emboss: no face of the target to wrap onto");
           // (cut: sunk the whole depth, standing 0.01 out — subtracted, a recess that deep)
-          panels = curveFacesOnto([face], b.shape, best.f.hashCode, best.p, cut ? 0.01 : height, cut ? height : num(a.sink, "sink", 0.2), num(a.rotate, "rotate", 0));
+          panels = curveFacesOnto([face], b.shape, rd.hash("face", best.f), best.p, cut ? 0.01 : height, cut ? height : num(a.sink, "sink", 0.2), num(a.rotate, "rotate", 0));
         } else throw new Error('emboss: mode "project" or "wrap"');
         const keepFace = !!a.keepFace;
         const rest = this.doc.bodies.filter((x) => keepFace || !src || x.id !== src.id);
@@ -1324,7 +1344,7 @@ export class Agent {
     if (!shown.length) throw new Error("reference: nothing in the model to compare with");
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const b of shown) {
-      const [l, h] = (b.shape as Shape).boundingBox.bounds;
+      const [l, h] = boxOf(b.shape);
       for (let k = 0; k < 3; k++) lo[k] = Math.min(lo[k], l[k]), hi[k] = Math.max(hi[k], h[k]);
     }
     // (u, v: the world axes across and up the picture; su / sv: +1 if the screen's right / up is along them, −1 if
@@ -1385,18 +1405,18 @@ export class Agent {
    * Ready to print? Per solid: valid, one piece (else floating parts), on the bed (lowest Z = 0), fits the bed, and the
    * area facing down steeper than 45° off the bed (needs support). `bed`: its size, mm (default 256).
    */
-  check(a: Args): Args {
+  async check(a: Args): Promise<Args> {
     const bed = num(a.bed, "bed", 256);
     // (solids and meshes: a mesh named, or every one when none are)
     const picked = a.objects === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" || b.kind === "mesh") : (Array.isArray(a.objects) ? a.objects : [a.objects]).map((x) => { const b = this.body(x); return b.kind === "mesh" ? b : this.solid(x); });
     const bodies = picked.filter((b) => b.kind === "solid") as ShapeBody[], meshes = picked.filter((b) => b.kind === "mesh");
     if (a.together) {
       if (meshes.length) throw new Error(`check together: solids only for now — ${meshes.map((b) => `"${b.name}"`).join(", ")} a mesh`);
-      return this.checkTogether(bodies, bed);
+      return await this.checkTogether(bodies, bed);
     }
     if (a.holes && meshes.length && !bodies.length) throw new Error("check holes: solids only (round holes are read from exact faces) — a mesh has none to read");
     return {
-      objects: [...bodies.map((b) => this.checkSolid(b, bed, !!a.holes)), ...meshes.map((b) => this.checkMesh(b, bed))],
+      objects: [...(await Promise.all(bodies.map((b) => this.checkSolid(b, bed, !!a.holes)))), ...meshes.map((b) => this.checkMesh(b, bed))],
     };
   }
 
@@ -1418,10 +1438,10 @@ export class Agent {
   }
 
   /** check for one solid (see check). */
-  private checkSolid(b: ShapeBody, bed: number, withHoles: boolean): Args {
+  private async checkSolid(b: ShapeBody, bed: number, withHoles: boolean): Promise<Args> {
     const a = { holes: withHoles };
-    return [b].map((b) => {
-        const s = b.shape as Solid, [lo, hi] = s.boundingBox.bounds, issues: string[] = [];
+    return (await Promise.all([b].map(async (b) => {
+        const s = b.shape as Solid, [lo, hi] = boxOf(s), issues: string[] = [];
         // (separate pieces all on the bed are fine — letters of a text; one not reaching down to the rest's bed floats)
         // (each floating piece told by its size and centre — a sliver left between two cuts, found without sections)
         const pieces = solidPieces(s), floats = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05);
@@ -1429,7 +1449,7 @@ export class Agent {
           const [l, h] = x.boundingBox.bounds;
           return { size: [0, 1, 2].map((k) => r3(h[k] - l[k])), center: [0, 1, 2].map((k) => r3((l[k] + h[k]) / 2)), volume: r3(solidVolume(x)) };
         }).sort((p, q) => q.volume - p.volume);
-        if (!isValidShape(s)) issues.push("not a valid solid");
+        if (!(await validOf(s))) issues.push("not a valid solid");
         if (floats.length) {
           const tell = where.slice(0, 4).map((w) => `${w.size.join(" × ")} at (${w.center.join(", ")})`).join("; ");
           issues.push(`${floats.length} of its ${pieces.length} pieces float — not touching the bed: ${tell}${floats.length > 4 ? "; …" : ""}`);
@@ -1437,7 +1457,7 @@ export class Agent {
         if (Math.abs(lo[2]) > 0.01) issues.push(lo[2] > 0 ? `floats ${r3(lo[2])} mm above the bed` : `goes ${r3(-lo[2])} mm below the bed`);
         if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
         // (downward-facing triangles steeper than 45°, not lying on the bed)
-        const t = tessellate(s).faces, v = t.vertices, ix = t.triangles;
+        const t = trianglesOf(s), v = t.vertices, ix = t.triangles;
         let over = 0;
         for (let i = 0; i < ix.length; i += 3) {
           const p = [ix[i], ix[i + 1], ix[i + 2]].map((k) => [v[3 * k], v[3 * k + 1], v[3 * k + 2]] as V3);
@@ -1451,13 +1471,13 @@ export class Agent {
         let holes: Args | undefined;
         if (a.holes) {
           const ax = (v: V3) => (["X", "Y", "Z"].find((_, k) => Math.abs(Math.abs(v[k]) - 1) < 1e-6) ?? v.map(r3).join(","));
-          const list = listHoles(s).map((h) => ({ diameter: r3(h.diameter), axis: ax(h.axis), center: h.center.map(r3), length: r3(h.length) })).sort((p, q) => p.diameter - q.diameter || p.center[0] - q.center[0] || p.center[1] - q.center[1] || p.center[2] - q.center[2]);
+          const list = (await holesOf(s)).map((h) => ({ diameter: r3(h.diameter), axis: ax(h.axis), center: h.center.map(r3), length: r3(h.length) })).sort((p, q) => p.diameter - q.diameter || p.center[0] - q.center[0] || p.center[1] - q.center[1] || p.center[2] - q.center[2]);
           const count = new Map<string, number>();
           for (const h of list) count.set(`Ø${h.diameter} along ${h.axis}`, (count.get(`Ø${h.diameter} along ${h.axis}`) ?? 0) + 1);
           holes = { holes: list, summary: [...count].map(([k, n]) => `${n} × ${k}`).join(", ") || "no round holes" };
         }
-        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(solidVolume(s)), ok: !issues.length, issues, ...holes };
-    })[0];
+        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(volumeOf(s)), ok: !issues.length, issues, ...holes };
+    })))[0];
   }
 
   /**
@@ -1617,7 +1637,7 @@ export class Agent {
     const targets = a.target === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" || b.kind === "mesh") : (Array.isArray(a.target) ? a.target : [a.target]).map((x) => { const b = this.body(x); return b.kind === "mesh" ? b : this.solid(x); });
     const out: Args[] = [];
     for (const b of targets) {
-      const [lo, hi] = (b.shape as Shape | TriMesh).boundingBox.bounds;
+      const [lo, hi] = boxOf(b.shape);
       if (!(lo[k] < at && at < hi[k])) continue;
       if (b.kind === "mesh") {
         // (a mesh: its triangles cut straight — the lines and the area they close)
@@ -1659,7 +1679,7 @@ export class Agent {
 
   /** Area (mm²) of the solid's faces looking down past ~45°, not lying on the bed at `ground`. */
   private overhang(s: Solid, ground: number): number {
-    const t = tessellate(s).faces, v = t.vertices, ix = t.triangles;
+    const t = trianglesOf(s), v = t.vertices, ix = t.triangles;
     let over = 0;
     for (let i = 0; i < ix.length; i += 3) {
       const p = [ix[i], ix[i + 1], ix[i + 2]].map((k) => [v[3 * k], v[3 * k + 1], v[3 * k + 2]] as V3);
@@ -1675,22 +1695,26 @@ export class Agent {
    * Check several solids printed as one (a model in parts — a car's body, glass, wheels): the bed under the lowest of
    * them; a part floats if nothing joins it to the bed — not on it, and not touching (within 0.05 mm) a part that is.
    */
-  private checkTogether(bodies: ShapeBody[], bed: number): Args {
+  private async checkTogether(bodies: ShapeBody[], bed: number): Promise<Args> {
     if (!bodies.length) throw new Error("check: no solids");
-    const box = bodies.map((b) => b.shape.boundingBox.bounds);
+    const box = bodies.map((b) => boxOf(b.shape));
     const ground = Math.min(...box.map((x) => x[0][2])), lo = [0, 1, 2].map((k) => Math.min(...box.map((x) => x[0][k]))), hi = [0, 1, 2].map((k) => Math.max(...box.map((x) => x[1][k])));
     const near = (i: number, j: number) => [0, 1, 2].every((k) => box[i][0][k] <= box[j][1][k] + 0.05 && box[j][0][k] <= box[i][1][k] + 0.05);
     const touch = new Map<string, boolean>();
-    const touches = (i: number, j: number) => {
+    const touches = async (i: number, j: number) => {
       const key = i < j ? `${i}:${j}` : `${j}:${i}`;
-      if (!touch.has(key)) touch.set(key, near(i, j) && measureDistanceBetween(bodies[i].shape, bodies[j].shape) < 0.05);
+      if (!touch.has(key)) touch.set(key, near(i, j) && (await distanceOf(bodies[i].shape, bodies[j].shape)) < 0.05);
       return touch.get(key)!;
+    };
+    const anyTouches = async (i: number, js: Iterable<number>) => {
+      for (const j of js) if (await touches(i, j)) return true;
+      return false;
     };
     // (held up: on the bed, or touching a part that is — spread out from the bed)
     const held = new Set(bodies.map((_, i) => i).filter((i) => box[i][0][2] < ground + 0.05));
     for (let grew = true; grew; ) {
       grew = false;
-      for (let i = 0; i < bodies.length; i++) if (!held.has(i) && [...held].some((j) => touches(i, j))) held.add(i), (grew = true);
+      for (let i = 0; i < bodies.length; i++) if (!held.has(i) && (await anyTouches(i, [...held]))) held.add(i), (grew = true);
     }
     const issues: string[] = [];
     // Floating parts in groups (touching each other), each with the gap to close: the nearest part held up — of the 4
@@ -1700,13 +1724,14 @@ export class Agent {
     for (const s of left) {
       left.delete(s);
       const group = [s];
-      for (let g = 0; g < group.length; g++) for (const j of [...left]) if (touches(group[g], j)) left.delete(j), group.push(j);
+      for (let g = 0; g < group.length; g++) for (const j of [...left]) if (await touches(group[g], j)) left.delete(j), group.push(j);
       const pairs = group.flatMap((i) => [...held].map((j) => ({ i, j, d: gapBox(i, j) }))).sort((x, y) => x.d - y.d).slice(0, 4);
-      const best = pairs.map((p) => ({ ...p, d: measureDistanceBetween(bodies[p.i].shape, bodies[p.j].shape) })).sort((x, y) => x.d - y.d)[0];
+      const best = (await Promise.all(pairs.map(async (p) => ({ ...p, d: await distanceOf(bodies[p.i].shape, bodies[p.j].shape) })))).sort((x, y) => x.d - y.d)[0];
       const names = group.map((i) => bodies[i].name).join(", ");
       issues.push(`not joined to the rest or the bed: ${names}` + (best ? ` — nearest: ${bodies[best.i].name} is ${r3(best.d)} mm from ${bodies[best.j].name} (close the gap, or add a part joining them)` : ""));
     }
-    const bad = bodies.filter((b) => !isValidShape(b.shape)).map((b) => b.name);
+    const valid = await Promise.all(bodies.map((b) => validOf(b.shape)));
+    const bad = bodies.filter((_, i) => !valid[i]).map((b) => b.name);
     if (bad.length) issues.push(`not valid solids: ${bad.join(", ")}`);
     if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
     if (Math.abs(ground) > 0.01) issues.push(ground > 0 ? `the lowest part is ${r3(ground)} mm above the bed` : `goes ${r3(-ground)} mm below the bed`);
@@ -1898,6 +1923,8 @@ export class Agent {
 
   /** One tool by name (a batch step, or call). */
   private async run(tool: string, a: Args): Promise<Args> {
+    // (kernel=native: the bodies' full native facts here first — boxes, volumes, faces' centres … read from them)
+    await nativeFacts(this.doc.bodies.filter(isBrep).map((b) => b.shape));
     switch (tool) {
       case "scene": return this.scene(a);
       case "create":
@@ -1912,7 +1939,7 @@ export class Agent {
             // (meshes: rustmesh's exact booleans first — async — handed to edit's mesh branch as the result)
             this.fastBoolean = await this.rustBooleanOf(a);
             try {
-              return this.edit(a);
+              return await this.edit(a);
             } finally {
               this.fastBoolean = null;
             }

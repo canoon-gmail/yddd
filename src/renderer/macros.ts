@@ -4,8 +4,6 @@
  */
 import {
   translateShape,
-  findFace,
-  faceSegments,
   boxFromFace,
   boxLid,
   boxDividers,
@@ -24,18 +22,18 @@ import {
   gridfinityBaseplateSizes,
   gearFace,
   gearSizes,
-  gearPlace,
   gearMate,
   type Gear,
+  type GearPlace,
   type GridfinityBin,
   type GridfinityBaseplate,
   GRIDFINITY,
-  hasBoxRim,
   type V3,
   type Solid,
   type Shape,
 } from "./kernel";
 import { randomCopies } from "./randomCopies";
+import { boxRim, boxRimsSoon, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace } from "./macrosNative";
 import { isBrep, withShape, type Body } from "./document";
 import { type SelItem, type ShownDimension } from "./viewport";
 import { JobCancelled, KernelWorker, solidFrom } from "./kernelWorker";
@@ -60,7 +58,7 @@ export function opBoxFromFace(app: App): void {
 
 export function openBoxFromFace(app: App, target: { bodyId: number; faceId: number } | null): void {
   const tb = target && app.doc.get(target.bodyId);
-  const body = tb && isBrep(tb) && findFace(tb.shape, target!.faceId)?.geomType === "PLANE" ? tb : null;
+  const body = tb && isBrep(tb) && faceType(tb.shape, target!.faceId) === "PLANE" ? tb : null;
   const faceId = body ? target!.faceId : 0;
   // What a click picks: a flat face (of a face object or a solid), or something it can't use
   type Target = { bodyId: number; faceId: number } | "bad" | null;
@@ -68,11 +66,11 @@ export function openBoxFromFace(app: App, target: { bodyId: number; faceId: numb
     const hit = app.viewport.pick(e.clientX, e.clientY, "face");
     const b = hit && app.doc.get(hit.body);
     if (!hit || !b) return null;
-    return hit.kind === "face" && isBrep(b) && findFace(b.shape, hit.id)?.geomType === "PLANE" ? { bodyId: b.id, faceId: hit.id } : "bad";
+    return hit.kind === "face" && isBrep(b) && faceType(b.shape, hit.id) === "PLANE" ? { bodyId: b.id, faceId: hit.id } : "bad";
   };
   const targetOf = (id: number): Target => {
-    const b = app.doc.get(id);
-    return b?.kind === "face" && b.shape.faces[0]?.geomType === "PLANE" ? { bodyId: b.id, faceId: b.shape.faces[0].hashCode } : "bad";
+    const b = app.doc.get(id), f = b?.kind === "face" ? firstFace(b.shape) : undefined;
+    return b && f?.geomType === "PLANE" ? { bodyId: b.id, faceId: f.hashCode } : "bad";
   };
   const take = (t: Target) => {
     if (!t) return;
@@ -143,12 +141,13 @@ export function selectedLidBox(app: App): number | null {
 export function openBoxLid(app: App, over: boolean, boxId: number | null): void {
   const tb = boxId === null ? undefined : app.doc.get(boxId);
   const box = tb?.kind === "solid" ? tb : null;
+  boxRimsSoon(app.doc.bodies.flatMap((b) => (b.kind === "solid" ? [b.shape as Solid] : [])));
   const kind = over ? "Lid over the box" : "Lid with inside lip";
   // What a click picks: a solid with an open top, or something it can't use
   const targetOf = (id: number | null | undefined): number | "bad" | null => {
     if (id === null || id === undefined) return null;
     const b = app.doc.get(id);
-    return b?.kind === "solid" && hasBoxRim(b.shape as Solid) ? b.id : "bad";
+    return b?.kind === "solid" && boxRim(b.shape as Solid) ? b.id : "bad";
   };
   const take = (t: number | "bad" | null) => {
     if (t === null) return;
@@ -208,11 +207,12 @@ export function openBoxLid(app: App, over: boolean, boxId: number | null): void 
  */
 export function openDividers(app: App, boxId: number | null): void {
   const tb = boxId === null ? undefined : app.doc.get(boxId);
-  const box = tb?.kind === "solid" && hasBoxRim(tb.shape as Solid) ? tb : null;
+  const box = tb?.kind === "solid" && boxRim(tb.shape as Solid) ? tb : null;
+  boxRimsSoon(app.doc.bodies.flatMap((b) => (b.kind === "solid" ? [b.shape as Solid] : [])));
   const targetOf = (id: number | null | undefined): number | "bad" | null => {
     if (id === null || id === undefined) return null;
     const b = app.doc.get(id);
-    return b?.kind === "solid" && hasBoxRim(b.shape as Solid) ? b.id : "bad";
+    return b?.kind === "solid" && boxRim(b.shape as Solid) ? b.id : "bad";
   };
   const take = (t: number | "bad" | null) => {
     if (t === null) return;
@@ -413,22 +413,32 @@ export function openRandom(app: App): void {
   const bodies = app.selectedBodyIds().map((id) => app.doc.get(id)!).filter(Boolean);
   const sources = bodies.filter((b) => b.kind === "solid" || b.kind === "mesh");
   if (!sources.length) return app.toast("Random: select the object to copy first (a solid or an STL mesh), then Macro → Random", "error");
+  // (the face's outline: natively for a twin, waited for — soon — before the face is taken)
   const faceOf = (body: number, id: number) => {
     const b = app.doc.get(body);
-    return b && isBrep(b) ? faceSegments(b.shape, id) : null;
+    return b && isBrep(b) ? faceSegmentsOf(b.shape, id) : null;
+  };
+  const soon = (t: { body: number; face: number }) => {
+    const b = app.doc.get(t.body);
+    return b && isBrep(b) ? faceSegmentsSoon(b.shape, t.face) : null;
+  };
+  const isFlat = (body: number, id: number) => {
+    const b = app.doc.get(body);
+    return !!b && isBrep(b) && isFlatFace(b.shape, id);
   };
   /** The face to scatter on: a flat face selected with it, else clicked. */
   let target: { body: number; face: number } | null = null;
   const flat = bodies.find((b) => b.kind === "face");
-  if (flat && isBrep(flat)) target = { body: flat.id, face: flat.shape.faces[0].hashCode };
+  const flatFace = flat && isBrep(flat) ? firstFace(flat.shape) : undefined;
+  if (flat && flatFace) target = { body: flat.id, face: flatFace.hashCode };
   const faceAt = (e: PointerEvent) => {
     const p = app.viewport.pick(e.clientX, e.clientY, "face");
-    return p && p.kind === "face" && faceOf(p.body, p.id) ? { body: p.body, face: p.id } : null;
+    return p && p.kind === "face" && isFlat(p.body, p.id) ? { body: p.body, face: p.id } : null;
   };
   const names = sources.map((source) => source.name.replace(/\s+\d+$/, ""));
   const d = app.randomDefaults;
   const ALIGN = ["On the face", "Half in", "Sunk in"]; // (its bottom / middle / top on the face)
-  app.startOp({
+  const open = () => app.startOp({
     title: "Random",
     label: "Random",
     note: `Copies of <b>${sources.map((b) => escapeHtml(b.name)).join(", ")}</b>${sources.length > 1 ? " (each one of them, at random)" : ""} scattered on a flat face<span class="op-help"> — click one (a solid's or a flat face)</span>`,
@@ -445,8 +455,13 @@ export function openRandom(app: App): void {
     pick: (e) => {
       const t = faceAt(e);
       if (!t) return app.toast("Random: click a flat face", "error");
-      target = t;
-      app.previewOp();
+      const take = () => {
+        target = t;
+        app.previewOp();
+      };
+      const wait = soon(t);
+      if (wait) void wait.then(take);
+      else take();
     },
     hover: (e) => {
       const t = faceAt(e);
@@ -476,6 +491,10 @@ export function openRandom(app: App): void {
     },
     remember: (v) => (app.randomDefaults = { ...d, ...v }),
   });
+  // (a face selected with it, natively: its outline first)
+  const wait = target ? soon(target) : null;
+  if (wait) void wait.then(open);
+  else open();
 }
 
 export function openGridfinityBin(app: App): void {
@@ -654,7 +673,14 @@ export function openGear(app: App): void {
  */
 function openGearMate(app: App, from: Body): void {
   const r = from.gear!, g: Gear = { teeth: r.teeth, module: r.module, pressureAngle: r.angle, clearance: r.clearance };
-  const place = gearPlace((from as Extract<Body, { kind: "solid" | "face" }>).shape, g);
+  // (natively for a twin: the panel opens when it's come)
+  const place = gearPlaceOf((from as Extract<Body, { kind: "solid" | "face" }>).shape, g);
+  if (place instanceof Promise) void place.then((p) => openGearMateAt(app, from, g, p), (e) => app.toast(errorMessage(e), "error"));
+  else openGearMateAt(app, from, g, place);
+}
+
+function openGearMateAt(app: App, from: Body, g: Gear, place: GearPlace | null): void {
+  const r = from.gear!;
   if (!place) return app.toast(`Gear: can't find the teeth of "${from.name}" any more (changed, or scaled unevenly) — a new gear: Macro → Gear with nothing selected`, "error");
   const d = app.gearMateDefaults;
   const fields: OpField[] = [

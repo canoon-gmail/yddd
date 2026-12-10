@@ -894,7 +894,7 @@ export class App implements ToolHost {
     return names.join(", ") + (ids.length > 3 ? ` + ${ids.length - 3} more` : "") + parts;
   }
 
-  /** Rarely used tools (Revolve / Circular copy / Sweep / Loft / Array copy) as small buttons in the viewport's bottom-left corner. */
+  /** Rarely used tools (Revolve / Circular copy / Sweep / Loft / Array copy / Scrape) as small buttons in the viewport's bottom-left corner. */
   private buildCornerTools(): void {
     const box = $("corner-tools");
     const items: [string, string, string][] = [
@@ -902,8 +902,8 @@ export class App implements ToolHost {
       ["edit.circular", "circular", "Circular copy: copies round an axis — the X / Y / Z axis, a guide line or a circle edge"],
       ["op.sweep", "sweep", "Sweep a flat face along a path or guide line"],
       ["op.loft", "loft", "Loft: a solid through two or more closed outlines — paths or flat faces (a circle to a slot above it)"],
-      ["op.scrape", "scrape", "Scrape: like a clay loop tool — select a path (the blade), then click the path to slide it along (the route): the solid is cut there"],
       ["edit.array", "array", "Array copy: several copies in a row — copies, gap between them, direction (to change an array later: its icon in the Bodies panel); with a path selected too (or click a path in its panel): copies along the path"],
+      ["op.scrape", "scrape", "Scrape: like a clay loop tool — select a path (the blade), then click the path to slide it along (the route): the solid is cut there"],
     ];
     for (const [cmd, icon, title] of items) {
       const b = document.createElement("button");
@@ -9142,6 +9142,7 @@ export class App implements ToolHost {
         // Drawer: one button showing the last-used tool; hover opens the full list.
         const drawer = document.createElement("div");
         drawer.className = "tb-drawer";
+        drawer.dataset.group = group.title;
         const main = mkBtn(group.items[0], "tb-main", "");
         const setMain = (it: ToolbarItem): void => {
           main.dataset.cmd = it.cmd;
@@ -9917,7 +9918,10 @@ export class App implements ToolHost {
       row.classList.toggle("located", this.located === b.id);
       row.classList.toggle("locked", !!b.locked);
       row.classList.toggle("hidden", hidden);
-      row.classList.toggle("in-group", !!this.olGroupOf(b));
+      const og = this.olGroupOf(b);
+      row.classList.toggle("in-group", !!og);
+      row.classList.toggle("ol-tint-paths", og === AUTO_PATHS);
+      row.classList.toggle("ol-tint-pics", og === AUTO_PICTURES);
       return row;
     };
     const groupAt = (g: string) => {
@@ -10061,6 +10065,8 @@ export class App implements ToolHost {
       }
       head.classList.toggle("selected", ms.every((x) => selected.has(x.id)));
       head.classList.toggle("hidden", allHidden);
+      head.classList.toggle("ol-tint-paths", g === AUTO_PATHS);
+      head.classList.toggle("ol-tint-pics", g === AUTO_PICTURES);
       return head;
     }
   }
