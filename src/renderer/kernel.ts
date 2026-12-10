@@ -9742,12 +9742,12 @@ export function linkSimilarCopies(shapes: readonly Geom[]): number {
     const faces = s.faces;
     return `${faces.length}/${pts.length}/${faces.map((f) => f.geomType[0]).join("")}`;
   };
-  // (its corners — and when they don't fix it, fewer than 3 or all in a line (a cylinder, a ball), a point on each edge)
+  // (its corners and a point on each edge: corners alone let a mirrored copy pass as a turned one — carww's left wheels,
+  // round parts whose corners sit symmetrically, were drawn with the right ones' triangles turned, 17 mm off)
   const pointsOf = (s: Shape): V3[] => {
     const pts = probePoints(s, Infinity); // (all: a copy changed anywhere — a face pushed — mustn't pass)
-    const a = pts[0], far = a && pts.reduce((b, p) => (Math.hypot(...sub3(p, a)) > Math.hypot(...sub3(b, a)) ? p : b), a);
-    const flat = !far || pts.every((p) => Math.hypot(...cross3(sub3(far, a), sub3(p, a))) < 1e-9 * (1 + dot3(sub3(far, a), sub3(far, a))));
-    return flat ? [...pts, ...s.edges.slice(0, 64).map((e) => e.pointAt(0.37).toTuple() as V3)] : pts;
+    // (two uneven points an edge: one alone can still land where the turn puts it on a circle — the wheels' hubs)
+    return [...pts, ...s.edges.slice(0, 64).flatMap((e) => [e.pointAt(0.23).toTuple() as V3, e.pointAt(0.71).toTuple() as V3])];
   };
   const firsts = new Map<string, { shape: Shape; pts: V3[] }[]>();
   let n = 0;
