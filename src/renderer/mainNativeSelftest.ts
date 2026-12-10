@@ -10,9 +10,17 @@
  * and scaled), Fillet / Chamfer (some edges too big), Shell, Tube, Offset (a face, a ring, several faces, edges), Cut
  * through their panels — drags simulated (a value per frame, the preview asked for each frame: the latest-wins queue
  * natively, worked out at once in WASM) and timed — then the bodies' report; saved as <stem>-<mode>.yddd.
+ *
+ * `copy<stem>` (batch 3): Array copy (a row, changed, a grid on it), Circular copy (turned, only moved), Array along a
+ * path, linked copies (one copy pushed / pulled: the rest follow), a row cut like its source, undo / redo — timed —
+ * then the bodies' report; saved as <stem>-<mode>.yddd.
+ *
+ * `holes<stem>` (batch 3's leftovers): Resize hole / pin (rims selected, S), Delete with rims selected, a square
+ * pocket resized and filled, Bump out / in, Punch, Fillet with faces selected, Cut by a guide lying on a face, and the
+ * text letters made again (textLetters natively against kernel.ts's) — then the bodies' report.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape } from "./kernel";
+import { lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape } from "./kernel";
 import { measureArea, measureVolume } from "replicad";
 import { isNative, nativeReady } from "./kernelClient";
 import { replicadOf, stats } from "./mainNative";
@@ -29,6 +37,9 @@ export async function mainSelftest(app: any, out: string): Promise<void> {
   if (out === "bench") return bench(app);
   if (out === "editbench") return editBench(app).catch((e) => log(`FAIL ${e?.message ?? e}`));
   if (out.startsWith("edit")) return edit(app, out);
+  if (out === "copybench") return copyBench(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("copy")) return copies(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("holes")) return holes(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`start (${mode})`);
@@ -411,5 +422,330 @@ async function editBench(app: any): Promise<void> {
   const s2 = replicadOf(app.doc.get(big.id).shape) as Shape;
   out.after = { faces: s2.faces.length, volume: r6(measureVolume(s2 as never)) };
   log(`EDITBENCH ${JSON.stringify({ ...out, ops: opStats, views: stats.views, viewMs: Math.round(stats.viewMs) })}`);
+  log("done");
+}
+
+// ---------------------------------------------------------------- copy (batch 3)
+
+async function copies(app: any, out: string): Promise<void> {
+  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  log(`copy start (${mode})`);
+  const times: Record<string, number> = {};
+  const byName = (n: string) => app.doc.bodies.find((b: any) => b.name === n);
+  const ofGroup = (g: string) => app.doc.bodies.filter((b: any) => b.group === g);
+  const settle = async (v: number) => {
+    for (let k = 0; k < 2000 && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+    await app.linking;
+    await app.whenIdle();
+  };
+  const make = async (f: () => unknown) => {
+    const v = app.doc.version;
+    await f();
+    await settle(v);
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (!i) throw new Error(`no field ${key}`);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const select = (ids: number[]) => {
+    app.setMode("body");
+    app.setSelection(ids.map((id) => ({ kind: "body", body: id, id: 0 })));
+  };
+  /** `cmd` on the selection, fields set, Apply — timed till the model changed (linked copies too). */
+  const op = async (name: string, ids: number[], start: () => void, set: Record<string, number>) => {
+    select(ids);
+    const v = app.doc.version, t0 = performance.now();
+    start();
+    for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+    if (!app.op) throw new Error(`${name}: the panel didn't open`);
+    for (const [k, x] of Object.entries(set)) setField(k, x);
+    await sleep(150);
+    await app.applyOpWhenReady();
+    await settle(v);
+    times[name] = Math.round(performance.now() - t0);
+    if (app.doc.version === v) log(`op ${name}: no change ${app.op ? `(panel: ${app.opPanel?.querySelector(".op-error")?.textContent})` : ""}`);
+    app.endInteractions?.();
+  };
+  await make(() => app.finish(makeBox(Z, [0, 0, -10], 10, 10, 20), "Box", "solid")); // Box 1: a row along X
+  await make(() => app.finish(makeCylinder(Z, [0, 40, 0], 3, 12), "Cylinder", "solid")); // Cylinder 1: a grid
+  await make(() => app.finish(makePolygonPrism(Z, [30, -60, 0], 4, 6, 0, 8), "Polygon", "solid")); // Polygon 1: round Z
+  await make(() => app.finish(makeBox(Z, [-40, -60, 0], 6, 4, 5), "Box", "solid")); // Box 2: round Z, only moved
+  await make(() => app.finish(makeSphereAt([0, 100, 0], 3), "Sphere", "solid")); // Sphere 1: along a path
+  await make(() => app.finish(lineWire([0, 100, 0], [80, 100, 0]) as never, "Path", "path")); // Path 1
+
+  await op("array", [byName("Box 1").id], () => app.run("edit.array", false), { n: 4, gap: 5, total: 0, dir: 0 });
+  const row = byName("Box 1").group;
+  await op("array_change", ofGroup(row).map((b: any) => b.id), () => app.arrayCopy(true), { n: 5, gap: 3, total: 0, dir: 0 });
+  await op("array_row", [byName("Cylinder 1").id], () => app.run("edit.array", false), { n: 3, gap: 4, total: 0, dir: 0 });
+  const g2 = byName("Cylinder 1").group;
+  await op("array_grid", ofGroup(g2).map((b: any) => b.id), () => app.run("edit.array", false), { n: 3, gap: 4, total: 0, dir: 2, stagger: 1, fewer: 1 });
+  await op("array_total", [byName("Box 2").id], () => app.run("edit.array", false), { n: 3, gap: 0, total: 40, dir: 3, centre: 1 });
+  app.doc.undo();
+  await op("circular", [byName("Polygon 1").id], () => app.run("edit.circular", false), { n: 6, angle: 360, axis: 2, turn: 1 });
+  await op("circular_moved", [byName("Box 2").id], () => app.run("edit.circular", false), { n: 5, angle: 180, axis: 2, turn: 0 });
+  const ring = byName("Polygon 1").group;
+  await op("circular_change", ofGroup(ring).map((b: any) => b.id), () => app.arrayCopy(true), { n: 8, angle: 360, turn: 1 });
+  await op("path_array", [byName("Sphere 1").id, byName("Path 1").id], () => app.run("edit.array", false), { n: 5, fill: 0, gap: 15, turn: 1 });
+  // Linked copies: one copy's top pushed up — the rest of the row follows (one undo step)
+  {
+    const copy = ofGroup(row)[2];
+    const { nativeView } = await import("./mainNative");
+    const view = nativeView(copy.shape) ?? copy.shape;
+    if (nativeView(copy.shape) && !(view as any).full) await (await import("./kernelClient")).info(view as never);
+    const top = (view as any).faces.find((f: any) => f.geomType === "PLANE" && nz(f)[2] > 0.99).hashCode;
+    app.setMode("face");
+    app.setSelection([{ kind: "face", body: copy.id, id: top }]);
+    const v = app.doc.version, t0 = performance.now();
+    app.run("op.pushpull", false);
+    for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+    setField("d", 4);
+    await sleep(150);
+    await app.applyOpWhenReady();
+    await settle(v);
+    times.linked = Math.round(performance.now() - t0);
+    app.endInteractions?.();
+  }
+  // The row cut by the plane through the X axis: copies cut like their source
+  {
+    const v = app.doc.version, t0 = performance.now();
+    app.opCut(ofGroup(row).map((b: any) => b.id), { axis: 0 });
+    await settle(v);
+    times.cut_row = Math.round(performance.now() - t0);
+  }
+  const views = stats.views, viewMs = Math.round(stats.viewMs);
+  const rep = report(app);
+  await make(() => app.doc.undo());
+  await make(() => app.doc.undo());
+  const undone = report(app);
+  await make(() => app.doc.redo());
+  await make(() => app.doc.redo());
+  const redone = report(app);
+  const path = `${out.slice(4)}-${mode}.yddd`;
+  await app.saveTo(path);
+  await app.openFrom(path);
+  await sleep(300);
+  const reopened = report(app);
+  log(JSON.stringify({ mode, times, ops: opStats, replicadViews: views, replicadViewMs: viewMs, arrays: app.doc.arrays.length, redoSame: JSON.stringify(rep) === JSON.stringify(redone), reopenSame: JSON.stringify(rep) === JSON.stringify(reopened) }));
+  // (a line each: the app's console lines are cut at ~8 kB)
+  rep.forEach((b: unknown, i: number) => log(`COPY bodies ${i} ${JSON.stringify(b)}`));
+  undone.forEach((b: unknown, i: number) => log(`COPY undone ${i} ${JSON.stringify(b)}`));
+  log("done");
+}
+
+// ---------------------------------------------------------------- holes (batch 3's leftovers)
+
+async function holes(app: any, out: string): Promise<void> {
+  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  log(`holes start (${mode})`);
+  const times: Record<string, number> = {};
+  const byName = (n: string) => app.doc.bodies.find((b: any) => b.name === n);
+  const settle = async (v: number) => {
+    for (let k = 0; k < 2000 && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+  };
+  /** Made: its name (names are numbered by what's there: a used-up "Cylinder 1"'s name comes back). */
+  const make = async (f: () => unknown): Promise<string> => {
+    const v = app.doc.version;
+    await f();
+    await settle(v);
+    return app.doc.bodies.at(-1).name;
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (!i) throw new Error(`no field ${key}`);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const sel = (kind: string, items: [string, number][]) => {
+    app.setMode(kind);
+    app.setSelection(items.map(([n, id]) => ({ kind, body: byName(n).id, id })));
+  };
+  /** Timed till the model changed; `set`: an op panel's fields, then Apply. */
+  const step = async (name: string, start: () => unknown, set?: Record<string, number>) => {
+    const v = app.doc.version, t0 = performance.now();
+    await start();
+    if (set) {
+      for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+      if (!app.op) throw new Error(`${name}: the panel didn't open`);
+      for (const [k, x] of Object.entries(set)) setField(k, x);
+      await sleep(150);
+      await app.applyOpWhenReady();
+    }
+    await settle(v);
+    times[name] = Math.round(performance.now() - t0);
+    if (app.doc.version === v) log(`step ${name}: no change ${app.op ? `(panel: ${app.opPanel?.querySelector(".op-error")?.textContent})` : ""}`);
+    app.endInteractions?.();
+  };
+  const circleEdge = async (n: string, x: number, z: number) => {
+    const v = await viewOf(byName(n));
+    return v.edges.find((e: any) => e.geomType === "CIRCLE" && Math.abs(e.startPoint.z - z) < 1e-6 && Math.abs(e.pointAt(0.5).x - x) < 6).hashCode;
+  };
+  const sel1 = (n: string) => sel("body", [[n, 0]]);
+  const two = (a: string, b: string) => {
+    app.setMode("body");
+    app.setSelection([a, b].map((x) => ({ kind: "body", body: byName(x).id, id: 0 })));
+  };
+  // A plate with a round hole and a pin; a plate with a square pocket
+  await make(() => app.finish(makeBox(Z, [0, 0, 0], 40, 30, 8), "Plate", "solid")); // Plate 1
+  two("Plate 1", await make(() => app.finish(makeCylinder(Z, [-10, 0, -1], 4, 10), "Cylinder", "solid")));
+  await make(() => app.boolean("subtract"));
+  two("Plate 1", await make(() => app.finish(makeCylinder(Z, [10, 0, 8], 3, 6), "Cylinder", "solid")));
+  await make(() => app.boolean("union"));
+  await make(() => app.finish(makeBox(Z, [0, 60, 0], 40, 30, 8), "Plate", "solid")); // Plate 2
+  two("Plate 2", await make(() => app.finish(makeBox(Z, [0, 60, 3], 10, 8, 10), "Box", "solid")));
+  await make(() => app.boolean("subtract"));
+  const box2 = await make(() => app.finish(makeBox(Z, [80, 0, 0], 20, 20, 20), "Box", "solid")); // bump out
+  const rect1 = await make(() => app.finish(makeRectFace(Z, [80, 0, 20], 6, 4), "Rectangle", "face"));
+  const box3 = await make(() => app.finish(makeBox(Z, [80, 40, 0], 20, 20, 20), "Box", "solid")); // bump in
+  const rect2 = await make(() => app.finish(makeRectFace(Z, [80, 40, 20], 6, 4), "Rectangle", "face"));
+  const plate3 = await make(() => app.finish(makeBox(Z, [80, -40, 0], 30, 20, 6), "Plate", "solid")); // punch
+  const circle1 = await make(() => app.finish(makeCircleFace(Z, [80, -40, 6], 2), "Circle", "face"));
+  const rect3 = await make(() => app.finish(makeRectFace(Z, [90, -40, 6], 2, 60), "Rectangle", "face")); // punched through: in two
+  const box4 = await make(() => app.finish(makeBox(Z, [140, 0, 0], 20, 20, 20), "Box", "solid")); // fillet by faces
+  const box5 = await make(() => app.finish(makeBox(Z, [140, 50, 0], 20, 20, 20), "Box", "solid")); // cut by a guide on its top
+  void [box2, box3, plate3];
+  log(`bodies: ${app.doc.bodies.map((b: any) => b.name).join(", ")}`);
+
+  const p1 = app.doc.bodies[0].name; // (the union named it after both)
+  await step("resize_hole", async () => (sel("edge", [[p1, await circleEdge(p1, -10, 8)]]), app.opScale()), { d: 9 });
+  await step("resize_pin", async () => (sel("edge", [[p1, await circleEdge(p1, 10, 14)]]), app.opScale()), { d: 5 });
+  await step("fill_hole", async () => (sel("edge", [[p1, await circleEdge(p1, -10, 8)]]), app.deleteSelected()));
+  const pocketEdge = async () => (await viewOf(byName("Plate 2"))).edges.find((e: any) => Math.abs(e.startPoint.z - 8) < 1e-6 && Math.abs(e.endPoint.z - 8) < 1e-6 && Math.abs(e.startPoint.x) < 6 && Math.abs(e.endPoint.x) < 6).hashCode;
+  await step("resize_pocket", async () => (sel("edge", [["Plate 2", await pocketEdge()]]), app.opScale()), { c: 1 });
+  await step("fill_pocket", async () => (sel("edge", [["Plate 2", await pocketEdge()]]), app.deleteSelected()));
+  await step("bump_out", () => (sel1(rect1), app.opBump()), { d: 3, dir: 0 });
+  await step("bump_in", () => (sel1(rect2), app.opBump()), { d: 5, dir: 1 });
+  await step("punch", () => {
+    app.setMode("body");
+    app.setSelection([circle1, rect3].map((x) => ({ kind: "body", body: byName(x).id, id: 0 })));
+    return app.opPunch();
+  });
+  await step("fillet_faces", async () => (sel("face", [[box4, await faceToward(byName(box4), [0, 0, 1])]]), app.run("op.fillet", false)), { r: 2 });
+  // (a guide lying on Box 5's top, across X: the plane straight across that face)
+  app.doc.setGuides([...app.doc.guides, { a: [130, 50, 20], b: [150, 50, 20] }], "Add guide");
+  await step("cut_guide", () => app.opCut([byName(box5).id], app.doc.guides.length - 1));
+  // Revolve: a face object about the Y axis; a solid's side face about one of its own edges, joined to it
+  const rect4 = await make(() => app.finish(makeRectFace(Z, [200, 0, 0], 10, 6), "Rectangle", "face"));
+  const box6 = await make(() => app.finish(makeBox(Z, [250, 0, 0], 10, 10, 10), "Box", "solid"));
+  const pickOption = (key: string, text: string) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    const k = [...i.options].findIndex((o: any) => o.textContent.startsWith(text));
+    if (k < 0) throw new Error(`no option ${text}`);
+    setField(key, k);
+  };
+  const revolve = async (name: string, select: () => Promise<void>, axis: string, angle: number) => {
+    await step(name, async () => {
+      await select();
+      app.run("op.revolve", false);
+      for (let k = 0; k < 500 && !app.op; k++) await sleep(10);
+      pickOption("axis", axis);
+    }, { angle });
+  };
+  await revolve("revolve_face", async () => sel1(rect4), "Y axis", 270);
+  await revolve("revolve_join", async () => sel("face", [[box6, await faceToward(byName(box6), [1, 0, 0])]]), "Face edge 1", 90);
+  // Text letters made again: natively (as Push/Pull on pushed letters / the pencil do) against kernel.ts's
+  {
+    const K = await import("./kernel");
+    const src = { text: "Ab1", font: "", height: 10, align: "left", letterSpacing: 0, lineSpacing: 1.2, frame: { origin: [0, -80, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] } } as any;
+    if (!K.textFontReady()) await K.loadTextFont();
+    const want = K.textLetters(src, 2.5, false).map((x: any) => [x.faces.length, r6(measureVolume(x))]);
+    const { textLettersNative } = await import("./mainNativeEdit");
+    const t0 = performance.now();
+    const got = isNative() ? await textLettersNative(src, 2.5, false) : null;
+    times.text_letters = Math.round(performance.now() - t0);
+    const gotV = got?.map((x: any) => [(replicadOf(x) as any).faces.length, r6(measureVolume(replicadOf(x) as never))]);
+    log(`text letters: ${JSON.stringify(want)}${got ? ` native ${JSON.stringify(gotV)} same ${JSON.stringify(gotV) === JSON.stringify(want)}` : ""}`);
+  }
+  const views = stats.views;
+  const rep = report(app);
+  log(JSON.stringify({ mode, times, ops: opStats, replicadViews: views }));
+  rep.forEach((b: unknown, i: number) => log(`HOLES bodies ${i} ${JSON.stringify(b)}`));
+  await app.saveTo(`${out.slice(5)}-${mode}.yddd`);
+  log("done");
+}
+
+/**
+ * "copybench": the opened file's biggest solid — Array copy ×4 along X, Circular copy ×6 round Z (each Apply timed till
+ * drawn), one copy of the row pushed / pulled (linked copies: the rest follow), the row cut across (copies cut like
+ * their source) — natively and in WASM.
+ */
+async function copyBench(app: any): Promise<void> {
+  for (let k = 0; k < 400 && !app.doc.bodies.length; k++) await sleep(50);
+  await sleep(2000);
+  for (let k = 0; k < 200 && !app.bgKernel.ready; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  const { nativeView } = await import("./mainNative");
+  const faces = (b: any) => nativeView(b.shape)?.info.counts.faces ?? (b.kind === "solid" ? b.shape.faces.length : 0);
+  const big = [...app.doc.bodies].filter((b: any) => b.kind === "solid").sort((a: any, b: any) => faces(b) - faces(a))[0];
+  const times: Record<string, number> = {};
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const drawn = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  const op = async (name: string, ids: number[], start: () => void, set: Record<string, number>) => {
+    app.setMode("body");
+    app.setSelection(ids.map((id) => ({ kind: "body", body: id, id: 0 })));
+    const t0 = performance.now();
+    start();
+    for (let k = 0; k < 1000 && !app.op; k++) await sleep(5);
+    if (!app.op) return void (times[name] = -1);
+    const opened = performance.now() - t0;
+    for (const [k, x] of Object.entries(set)) setField(k, x);
+    await sleep(100);
+    const v = app.doc.version, t1 = performance.now();
+    await app.applyOpWhenReady();
+    for (let k = 0; k < 6000 && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+    await app.linking;
+    await drawn();
+    times[name] = Math.round(performance.now() - t1);
+    times[`${name}_open`] = Math.round(opened);
+    app.endInteractions?.();
+  };
+  await op("array4", [big.id], () => app.run("edit.array", false), { n: 4, gap: 5, total: 0, dir: 0 });
+  const row = app.doc.get(big.id).group;
+  const members = app.doc.bodies.filter((b: any) => b.group === row).map((b: any) => b.id);
+  {
+    // (a level guide along X through the middle of the row's first solid: the plane every copy is cut by alike)
+    const g0 = app.doc.get(big.id).shape;
+    const [lo, hi] = isNative() ? await (await import("./mainNativeOps")).boundsAsync(g0) : g0.boundingBox.bounds;
+    const z = (lo[2] + hi[2]) / 2, y = (lo[1] + hi[1]) / 2;
+    app.doc.setGuides([...app.doc.guides, { a: [lo[0] - 10, y, z], b: [hi[0] + 10, y, z], n: [0, 0, 1] }], "Add guide");
+    {
+      // (the guide's plane over the row: kernel.ts's against the doc kernel's)
+      const K = await import("./kernel"), gd = app.doc.guides.at(-1), shapes = members.map((id: number) => replicadOf(app.doc.get(id).shape));
+      const ta = performance.now();
+      K.guidePlaneNormal(shapes as never, gd.a, gd.b, [0, 0, -1], gd.n);
+      times.guide_kernel_ts = Math.round(performance.now() - ta);
+      if (isNative()) {
+        const tb = performance.now();
+        await (await import("./mainNativeHoles")).guideNormal(members.map((id: number) => app.doc.get(id).shape), gd.a, gd.b, [0, 0, -1], gd.n);
+        times.guide_native = Math.round(performance.now() - tb);
+      }
+    }
+    const t0 = performance.now(), v = app.doc.version;
+    app.opCut(members, app.doc.guides.length - 1);
+    for (let k = 0; k < 12000 && app.doc.version === v; k++) await sleep(5);
+    times.cut_row_committed = Math.round(performance.now() - t0);
+    await app.whenIdle();
+    await drawn();
+    times.cut_row = Math.round(performance.now() - t0);
+  }
+  await op("circular6", [big.id], () => app.run("edit.circular", false), { n: 6, angle: 360, axis: 2, turn: 1 });
+  const { copyStats } = await import("./mainNativeArray");
+  log(`COPYBENCH ${JSON.stringify({ mode, copyCallMs: Math.round(copyStats.callMs), body: big.name, faces: faces(big), bodies: app.doc.bodies.length, times, ops: opStats, views: stats.views, viewMs: Math.round(stats.viewMs) })}`);
   log("done");
 }

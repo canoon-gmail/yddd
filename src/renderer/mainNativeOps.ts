@@ -40,7 +40,7 @@ export async function timed<T>(what: string, f: () => Promise<T>): Promise<T> {
 (window as unknown as { ydddNative?: Record<string, unknown> }).ydddNative!.ops = opStats;
 
 /** p ↦ R·p + t of a chain of steps. */
-function rigidOf(steps: Step[]): { R: number[]; t: V3 } {
+export function rigidOf(steps: Step[]): { R: number[]; t: V3 } {
   let R = [1, 0, 0, 0, 1, 0, 0, 0, 1], t: V3 = [0, 0, 0];
   const mul = (A: number[], B: number[]) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j]));
   const ap = (A: number[], v: V3): V3 => [A[0] * v[0] + A[1] * v[1] + A[2] * v[2], A[3] * v[0] + A[4] * v[1] + A[5] * v[2], A[6] * v[0] + A[7] * v[1] + A[8] * v[2]];
@@ -69,7 +69,7 @@ export function transformed(shape: Shape, steps: Step[]): Promise<Shape> {
 }
 
 /** A moved / copied shape's tips (main.ts's dots) from its source's, moved — not asked for again (kernel.ts does the same). */
-function inheritTips(from: Shape, to: Shape, R: number[], t: V3): void {
+export function inheritTips(from: Shape, to: Shape, R: number[], t: V3): void {
   const c = dotCache.get(from);
   if (!c?.tips || dotCache.has(to)) return;
   const ap = (v: V3, shift: boolean): V3 => [0, 1, 2].map((i) => R[i * 3] * v[0] + R[i * 3 + 1] * v[1] + R[i * 3 + 2] * v[2] + (shift ? t[i] : 0)) as V3;
@@ -245,3 +245,6 @@ const boxes = new WeakMap<object, [V3, V3] | null>();
 
 /** A native body's face by id (the facade: geomType…). */
 export const nativeFace = (shape: Shape, id: number) => nativeView(shape)?.face(id);
+
+/** The doc kernel's id of a native body's shape (-1: not one). */
+export const refId = (s: Shape): number => nativeView(s)?.root.id ?? -1;

@@ -237,6 +237,8 @@ import { brepText, hasReplicad, isNShape, nativeBodies, nshapeOf } from "./mainN
 import * as kn from "./kernelApi.gen";
 import * as mn from "./mainNativeOps";
 import * as nx from "./mainNativeEdit";
+import * as ma from "./mainNativeArray";
+import * as mh from "./mainNativeHoles";
 import { cancel as docCancel, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
 import { closeGaps, cutMesh, smoothFaces, growToSolid, smoothTip, meshTipOf, edgeFaces, manifoldReady, meshBoolean, meshEdgeChain, meshEdges, meshHasFaces, meshPieces, roundMeshEdges, sandMesh, shellLayers, meshTubeOtherEnd, meshFlatFace, facesOf, SandStroke, strokeTessellation, presetTessellation, useManifold, type RawMesh } from "./meshops";
@@ -839,6 +841,12 @@ export class App implements ToolHost {
     return Promise.all(shapes.map((g) => (mn.goesNative(g) && !isNShape(g) ? (mn.nativized(g) as Promise<unknown> as Promise<T>) : g)));
   }
 
+  /** nativeShapes of a map's shapes. */
+  private async nativeShapeMap<T extends Geom>(m: Map<number, T>): Promise<Map<number, T>> {
+    const ks = [...m.keys()], vs = await this.nativeShapes([...m.values()]);
+    return new Map(ks.map((k, i) => [k, vs[i]]));
+  }
+
   /** The open value dialog (Tab properties, STL quality), if any. */
   private valueDialog(): HTMLElement | null {
     return document.getElementById("props-dlg");
@@ -1435,8 +1443,67 @@ export class App implements ToolHost {
   private holeRimOf(item: SelItem): SelItem[] | null {
     const b = this.doc.get(item.body);
     if (!b || b.kind !== "solid" || !isBrep(b)) return null;
-    const hole = holeAt(b.shape, item.id);
+    // (kernel=native: asked for in the doc kernel — not known yet: the edge alone now, its rim added when it's known)
+    if (isNShape(b.shape) && !this.loopFacts.get(b.shape)?.has(item.id)) {
+      this.rimLater(b.shape, item);
+      return null;
+    }
+    const hole = this.holeOfEdge(b.shape, item.id);
     return hole ? hole.rim.map((id) => ({ kind: "edge" as const, body: item.body, id })) : null;
+  }
+
+  /**
+   * kernel=native: round rims / holes of native bodies' edges (kernel.ts roundRim / holeAt, asked for in the doc kernel
+   * — mainNativeHoles), by shape and edge id; selectedRims / selectedHoles / holeRimOf read them.
+   */
+  private loopFacts = new WeakMap<object, Map<number, { rim: RoundRim | null; hole: HoleLoop | null }>>();
+  private async askLoops(shape: Shape, edgeIds: number[]): Promise<void> {
+    const m = this.loopFacts.get(shape) ?? new Map<number, { rim: RoundRim | null; hole: HoleLoop | null }>();
+    this.loopFacts.set(shape, m);
+    await Promise.all(edgeIds.filter((id) => !m.has(id)).map(async (id) => {
+      const [rim, hole] = await Promise.all([mh.rimAsync(shape, id), mh.holeAsync(shape, id)]);
+      // (Resize hole's handle: its first wall's axis, asked for now too)
+      if (hole) await nx.faceAxisAsync(shape, hole.walls[0] ?? hole.faces[0]);
+      m.set(id, { rim, hole });
+    }));
+  }
+  /** kernel.ts roundRim (a native body's as asked for: see loopFacts). */
+  private rimOfEdge(shape: Shape, id: number): RoundRim | null {
+    const f = isNShape(shape) ? this.loopFacts.get(shape)?.get(id) : undefined;
+    return f ? f.rim : roundRim(shape, id);
+  }
+  /** kernel.ts holeAt (a native body's as asked for: see loopFacts). */
+  private holeOfEdge(shape: Shape, id: number): HoleLoop | null {
+    const f = isNShape(shape) ? this.loopFacts.get(shape)?.get(id) : undefined;
+    return f ? f.hole : holeAt(shape, id);
+  }
+  /** The edge's hole asked for, then its whole rim selected if the edge still is (as a click on it does: holeRimOf). */
+  private rimLater(shape: Shape, item: SelItem): void {
+    const version = this.doc.version;
+    void this.askLoops(shape, [item.id]).then(() => {
+      if (this.doc.version !== version || this.mode !== "edge" || !this.selection.some((s) => sameItem(s, item))) return;
+      const rim = this.holeRimOf(item);
+      if (!rim || rim.length < 2) return;
+      this.setSelection([...this.selection.filter((s) => !rim.some((r) => sameItem(r, s))), ...rim]);
+      this.hint(`Hole rim (${rim.length} edges) · S resize · Del fill · F fillet the rim · click an edge of it again: just that edge · Shift+click another hole: add it`);
+    }, (e) => console.warn("hole rim:", e));
+  }
+  /**
+   * The selection only edges, some on native bodies whose rims / holes aren't known: asked for now (true), then
+   * `again` (if the selection and the model are still the same).
+   */
+  private needLoops(again: () => void): boolean {
+    if (!this.selection.length || this.selection.some((x) => x.kind !== "edge")) return false;
+    const todo = new Map<Shape, number[]>();
+    for (const x of this.selection) {
+      const b = this.doc.get(x.body);
+      if (!b || b.kind !== "solid" || !isBrep(b) || !isNShape(b.shape) || this.loopFacts.get(b.shape)?.has(x.id)) continue;
+      todo.set(b.shape, [...(todo.get(b.shape) ?? []), x.id]);
+    }
+    if (!todo.size) return false;
+    const sel = this.selection, version = this.doc.version;
+    void Promise.all([...todo].map(([sh, ids]) => this.askLoops(sh, ids))).then(() => this.selection === sel && this.doc.version === version && again(), (e) => this.fail(e));
+    return true;
   }
 
   /** Smart object select: right-click on a solid switches to Solid mode and selects it (Shift/Ctrl toggles). */
@@ -2352,6 +2419,14 @@ export class App implements ToolHost {
     this.nativeSpecs.add(spec);
     return spec;
   }
+  /**
+   * A commit's result as a commitAsync's: its `then` (run once the panel has closed) as `next` — a promise's result
+   * with a `then` would be taken for a promise itself.
+   */
+  private thenAfter(r: { select: number[]; solidMode?: boolean; then?: () => void }): { select: number[]; solidMode?: boolean } {
+    const { then, ...rest } = r;
+    return Object.assign(rest, { next: then });
+  }
   /** `o` Applied natively: its commitAsync (commit, never used then, says so). */
   private nativeOutcome(o: Omit<OpOutcome, "commit"> & { commitAsync: NonNullable<OpOutcome["commitAsync"]> }): OpOutcome {
     const out: OpOutcome = { ...o, commit: () => { throw new Error("native kernel: Apply waits for it"); } };
@@ -2568,7 +2643,8 @@ export class App implements ToolHost {
     if (this.op === op) this.closeOpPanel();
     const shown = this.docChangeMs;
     mark(`result (${this.commitAsyncOn(result) ? (this.nativeCommits.has(result) ? "native kernel" : "background kernel") : "here"})`);
-    const { select, solidMode, then } = done;
+    const { select, solidMode } = done;
+    const then = done.then ?? (done as { next?: () => void }).next;
     this.opApplied = select;
     if (solidMode) this.setMode("body");
     this.setSelection(this.mode === "body" ? select.map((id) => ({ kind: "body", body: id, id: 0 })) : []);
@@ -2631,6 +2707,24 @@ export class App implements ToolHost {
         const shapes = new Map(await Promise.all([...o.ghost].map(async ([id, g]) => [id, isMesh(g) ? g : await nx.withText(g)] as const)));
         if ([...before].some(([id, b]) => this.doc.get(id) !== b)) return null;
         this.doc.replaceShapes(shapes as Map<number, Geom>, label);
+        return { select: [...shapes.keys()] };
+      },
+    });
+  }
+
+  /**
+   * kernel=native: an outcome drawing `preview` (body id → a preview stand-in), whose Apply makes the exact shapes
+   * (`exact`) and puts them in place — if those bodies are still as they were.
+   */
+  private nativeExact(preview: Map<number, Shape>, exact: () => Promise<Map<number, Shape>>, label: string): OpOutcome {
+    const before = new Map([...preview.keys()].map((id) => [id, this.doc.get(id)]));
+    return this.nativeOutcome({
+      ghost: preview,
+      hideSelection: true,
+      commitAsync: async () => {
+        const shapes = await exact();
+        if ([...before].some(([id, b]) => this.doc.get(id) !== b)) return null;
+        this.doc.replaceShapes(shapes, label);
         return { select: [...shapes.keys()] };
       },
     });
@@ -2881,14 +2975,36 @@ export class App implements ToolHost {
    * Shift+B with a flat face drawn on a solid's flat face (a window on a house's wall): Out — pushed out of it and
    * joined to it; In — pushed into it and cut out of it. The face object is used up.
    */
-  private opBump(): void {
+  private opBump(found?: number): void {
     // (the face object picked whole or by its face: a second click on it picks the face)
     const flat = this.selection.length === 1 && this.selection[0].kind !== "edge" ? this.doc.get(this.selection[0].body) : undefined;
     if (flat?.kind !== "face") return this.toast("Bump: select one flat face drawn on a solid's flat face (e.g. a window on a wall)", "error");
-    const host = this.doc.bodies.find((b): b is ShapeBody => b.kind === "solid" && !this.hidden.has(b.id) && !b.locked && liesOnSolid(flat.shape, b.shape));
+    const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && !this.hidden.has(b.id) && !b.locked);
+    // (kernel=native: the solid it lies on found in the doc kernel first — mainNativeHoles hostOf)
+    const native = mn.goesNative(flat.shape) && solids.some((b) => mn.goesNative(b.shape));
+    if (native && found === undefined) {
+      const version = this.doc.version;
+      return void mh.hostOf(flat.shape, solids.map((b) => b.shape as Shape)).then((i) => this.doc.version === version && this.opBump(i === null ? -1 : solids[i].id), (e) => this.fail(e));
+    }
+    const host = found !== undefined ? solids.find((b) => b.id === found) : solids.find((b) => liesOnSolid(flat.shape, b.shape));
     if (!host) return this.toast(`Bump: "${flat.name}" isn't on a solid's flat face — draw it on one`, "error");
     const faceId = flat.shape.faces[0].hashCode;
-    this.startOp({
+    const nativeBump = async ({ d, dir }: Record<string, number>): Promise<OpOutcome> => {
+      if (!(d > 0)) throw new Error("Bump: the length must be more than 0");
+      const result = await mh.bumped(flat.shape as Shape, this.solidOf(host.id, "Bump"), d, !!dir, false);
+      return this.nativeOutcome({
+        ghost: new Map([[host.id, result]]),
+        hide: [flat.id],
+        commitAsync: async () => {
+          const before = this.doc.get(host.id), kept = await nx.withText(result);
+          if (this.doc.get(host.id) !== before || !this.doc.get(flat.id)) return null;
+          this.doc.commit(this.doc.bodies.filter((b) => b.id !== flat.id).map((b) => (b.id === host.id ? withShape(b, kept) : b)), "Bump");
+          return { select: [host.id], solidMode: true };
+        },
+      });
+    };
+    this.startOp((native ? (sp: OpSpec) => this.nativeSpec(sp) : (sp: OpSpec) => sp)({
+      computeAsync: native ? nativeBump : undefined,
       title: "Bump",
       label: "Bump",
       note: `<span class="op-help">Out: pushed out and joined to "${escapeHtml(host.name)}" · In: pushed in and cut out of it</span>`,
@@ -2930,7 +3046,7 @@ export class App implements ToolHost {
         const b = p && this.doc.get(p.body);
         this.viewport.canvas.style.cursor = b?.kind === "face" && b.id !== flat.id ? "pointer" : "";
       },
-    });
+    }));
   }
 
   /**
@@ -2939,14 +3055,23 @@ export class App implements ToolHost {
    * objects used up. A solid cut in two: one body per piece, the largest keeping its id. A guide line selected instead:
    * the faces it runs across divided along it (divideByGuide).
    */
-  private opPunch(): void {
+  private opPunch(found?: Map<number, number>): void {
     if (this.selGuide >= 0 && !this.selection.length) return this.divideByGuide(); // (a guide line selected: divide along it)
     const picked = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id));
     if (!picked.length || picked.some((b) => b?.kind !== "face" || !isBrep(b)))
       return this.toast("Punch: select flat faces drawn on a solid's flat face (e.g. a circle for a screw hole)", "error");
+    const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && !this.hidden.has(b.id) && !b.locked);
+    // (kernel=native: the solid each lies on found in the doc kernel first — mainNativeHoles hostOf; punched there too)
+    const native = (picked as ShapeBody[]).every((b) => mn.goesNative(b.shape)) && solids.some((b) => mn.goesNative(b.shape));
+    if (native && !found) {
+      const version = this.doc.version;
+      return void Promise.all((picked as ShapeBody[]).map(async (f) => [f.id, await mh.hostOf(f.shape as Shape, solids.map((b) => b.shape as Shape))] as const)).then((all) => {
+        if (this.doc.version === version) this.opPunch(new Map(all.map(([f, i]) => [f, i === null ? -1 : solids[i].id])));
+      }, (e) => this.fail(e));
+    }
     const byHost = new Map<number, ShapeBody[]>();
     for (const flat of picked as ShapeBody[]) {
-      const host = this.doc.bodies.find((b): b is ShapeBody => b.kind === "solid" && !this.hidden.has(b.id) && !b.locked && liesOnSolid(flat.shape, b.shape));
+      const host = found ? solids.find((b) => b.id === found.get(flat.id)) : solids.find((b) => liesOnSolid(flat.shape, b.shape));
       if (!host) return this.toast(`Punch: "${flat.name}" isn't on a solid's flat face — draw it on one`, "error");
       byHost.set(host.id, [...(byHost.get(host.id) ?? []), flat]);
     }
@@ -2958,6 +3083,12 @@ export class App implements ToolHost {
         for (const host of hosts) {
           const flats = byHost.get(host.id)!;
           const solid = this.solidOf(host.id, "Punch");
+          if (native && mn.goesNative(solid)) {
+            const r = await mh.punched(solid, flats.map((f) => f.shape as Shape));
+            if ("broken" in r) throw new Error(`OpenCascade couldn't punch "${host.name}" exactly (the result came out broken) — nothing changed`);
+            made.set(host.id, r.parts as Solid[]);
+            continue;
+          }
           const result = mended(heavy && this.bgKernel.ready
             ? solidFrom(await this.bgKernel.run({ op: "punch", target: serializeShape(solid), flats: flats.map((f) => serializeShape(f.shape)) }))
             : punchHoles(solid, flats.map((f) => f.shape)));
@@ -3129,6 +3260,18 @@ export class App implements ToolHost {
       }
       return out;
     };
+    /** The same in the doc kernel (kernel=native: mainNativeEdit textLettersNative); null: not natively. */
+    const remadeNative = async (d: number): Promise<Map<number, Shape> | null> => {
+      const out = new Map<number, Shape>();
+      for (const { letters, src, place } of jobs) {
+        const k = place.scale, rec: TextRecord = { ...src, height: src.height * k, letterSpacing: src.letterSpacing * k, frame: place.frame };
+        const shapes = await nx.textLettersNative(rec, place.push + Math.sign(place.push) * d, false);
+        if (!shapes) return null;
+        letters.forEach((b, i) => picked.includes(b) && out.set(b.id, shapes[i]));
+      }
+      return out;
+    };
+    const native = nativeBodies() && picked.some((b) => mn.goesNative(b.shape));
     const n = picked.length;
     this.startOp({
       title: `Push / Pull (${n} letter${n > 1 ? "s" : ""})`,
@@ -3140,14 +3283,26 @@ export class App implements ToolHost {
         this.pushPullDims(tops, d);
         const instant = this.dragPushPull(tops, d);
         const ghost = instant ? new Map<number, Shape>() : remade(d);
+        const put = (shapes: Map<number, Shape>) => {
+          this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Push/Pull");
+          return { select: [...shapes.keys()] };
+        };
+        // (kernel=native: Apply makes the letters in the doc kernel — the preview, if not instant, is kernel.ts's)
+        if (native) {
+          return this.nativeOutcome({
+            ghost,
+            drawn: instant,
+            commitAsync: async () => {
+              const version = this.doc.version;
+              const shapes = (await remadeNative(d)) ?? (await this.nativeShapeMap(remade(d)));
+              return this.doc.version === version ? put(shapes) : null;
+            },
+          });
+        }
         return {
           ghost,
           drawn: instant,
-          commit: () => {
-            const shapes = instant ? remade(d) : ghost;
-            this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? withShape(b, shapes.get(b.id)!) : b)), "Push/Pull");
-            return { select: [...shapes.keys()] };
-          },
+          commit: () => put(instant ? remade(d) : ghost),
         };
       },
       remember: () => {},
@@ -3339,7 +3494,7 @@ export class App implements ToolHost {
     return true;
   }
 
-  private opEdges(kind: "fillet" | "chamfer"): void {
+  private opEdges(kind: "fillet" | "chamfer", borders?: Map<number, Set<number>>): void {
     const isFillet = kind === "fillet";
     const title = isFillet ? "Fillet" : "Chamfer";
     // Meshes' edges: their own way (Manifold — see meshRound); with solids' edges too (a box dragged over a mesh car body
@@ -3380,11 +3535,22 @@ export class App implements ToolHost {
         perBody.set(s.body, (set ?? new Set<number>()).add(s.id));
       } else if (s.kind === "face") perBodyFaces.set(s.body, (perBodyFaces.get(s.body) ?? new Set<number>()).add(s.id));
     }
-    // Faces selected: the edges round them (a side wall double-clicked: its top and bottom rims)
+    // Faces selected: the edges round them (a side wall double-clicked: its top and bottom rims) — kernel=native: asked
+    // for in the doc kernel first (the facesBorderEdges row), then here again
+    const nativeFaces = [...perBodyFaces].filter(([id]) => perBody.get(id) !== null && mn.goesNative(this.doc.get(id)?.shape));
+    if (nativeFaces.length && !borders) {
+      const version = this.doc.version, sel = this.selection;
+      void Promise.all(nativeFaces.map(async ([id, faceIds]) => {
+        const g = this.doc.get(id)!.shape as Shape;
+        const ps = await kn.facesBorderEdges(await mn.refFor(g), nx.places(g, "face", faceIds));
+        return [id, new Set(ps.map((p) => mn.idAt(g, "edge", p)))] as const;
+      })).then((l) => this.doc.version === version && this.selection === sel && this.opEdges(kind, new Map(l)), (e) => this.fail(e));
+      return;
+    }
     for (const [id, faceIds] of perBodyFaces) {
       const b = this.doc.get(id), set = perBody.get(id);
       if (set === null || !b || !isBrep(b)) continue;
-      const border = facesBorderEdgeIds(b.shape, faceIds);
+      const border = borders?.get(id) ?? facesBorderEdgeIds(b.shape, faceIds);
       if (border.size) perBody.set(id, new Set([...(set ?? []), ...border]));
     }
     if (!perBody.size) {
@@ -3928,6 +4094,19 @@ export class App implements ToolHost {
       if (this.timing) console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
       return this.doc.get(bodyId) === before ? res.shape : null;
     };
+    // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
+    // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
+    // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
+    const asMesh = (e: unknown, t: number) => {
+      this.sharpForShell(e, bodyId, ids, t);
+      const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
+      const b = this.doc.get(bodyId);
+      if (!mesh || !b) throw e;
+      const m = { ...this.doc.makeBody(mesh, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) };
+      this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), `${name} (mesh)`);
+      this.toast(`${name}: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)`);
+      return { select: [m.id] };
+    };
     const spec: OpSpec = {
       computeAsync: !native ? undefined : async ({ t }) => {
         if (t <= 0) throw new Error("thickness must be greater than 0");
@@ -3950,8 +4129,9 @@ export class App implements ToolHost {
             try {
               made = await nativeShell(t);
             } catch (e) {
-              // (as the background kernel's: sharp edges between the walls selected — F rounds them; no mesh stand-in)
-              if (this.doc.get(bodyId) === before) this.sharpForShell(e, bodyId, ids, t);
+              // (as the background kernel's: sharp edges between the walls selected — F rounds them; the draft as a
+              // mesh with YDDD_MESH_FALLBACK=1)
+              if (this.doc.get(bodyId) === before) return asMesh(e, t);
               throw e;
             }
             return made ? put(made) : null;
@@ -3971,19 +4151,6 @@ export class App implements ToolHost {
           this.doc.replaceShapes(new Map([[bodyId, s]]), name);
           return { select: [bodyId] };
         };
-        // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
-        // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
-        // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
-        const asMesh = (e: unknown) => {
-          this.sharpForShell(e, bodyId, ids, t);
-          const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
-          const b = this.doc.get(bodyId);
-          if (!mesh || !b) throw e;
-          const m = { ...this.doc.makeBody(mesh, "Mesh", "mesh"), name: b.name, ...(b.group ? { group: b.group } : {}), ...(b.look ? { look: b.look } : {}) };
-          this.doc.commit(this.doc.bodies.map((x) => (x.id === bodyId ? m : x)), `${name} (mesh)`);
-          this.toast(`${name}: no exact shell for this solid — made as a mesh (move, rotate, scale, export; not editable)`);
-          return { select: [m.id] };
-        };
         return {
           ghost: new Map(),
           drawn: true,
@@ -3991,7 +4158,7 @@ export class App implements ToolHost {
             try {
               return put(exact());
             } catch (e) {
-              return asMesh(e);
+              return asMesh(e, t);
             }
           },
           commitAsync: async () => {
@@ -4001,7 +4168,7 @@ export class App implements ToolHost {
             try {
               res = await this.bgKernel.run({ op: "shell", brep: serializeShape(shape), faces: places, prints, thickness: t });
             } catch (e) {
-              return this.doc.get(bodyId) === before ? asMesh(e) : null;
+              return this.doc.get(bodyId) === before ? asMesh(e, t) : null;
             }
             if (this.timing && res.op === "shell") console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
             return this.doc.get(bodyId) === before ? put(solidFrom(res)) : null;
@@ -4564,6 +4731,21 @@ export class App implements ToolHost {
    * (like Push/Pull); made from a solid's face it joins that solid, or with `newBody` stays separate.
    */
   /** `joined`: `solid` is already joined to the body's solid (made in the background kernel). */
+  /** profileOutcome for a native preview `made` (joined to the solid already, if it is): its BREP text fetched on Apply. */
+  private nativeProfileOutcome(body: ShapeBody, made: Shape, newBody: boolean, label: string): OpOutcome {
+    if (body.kind === "solid" && !newBody) return this.nativeReplace(this.replaceOutcome(new Map([[body.id, made]]), label), label);
+    return this.nativeOutcome({
+      ghost: new Map([[body.kind === "face" ? body.id : -1, made]]),
+      commitAsync: async () => {
+        const before = this.doc.get(body.id), kept = await nx.withText(made);
+        if (this.doc.get(body.id) !== before) return null;
+        const nb = this.doc.makeBody(kept, label);
+        this.doc.commit(body.kind === "face" ? this.doc.bodies.map((b) => (b.id === body.id ? nb : b)) : [...this.doc.bodies, nb], label);
+        return { select: [nb.id], solidMode: true };
+      },
+    });
+  }
+
   private profileOutcome(body: ShapeBody, solid: Solid, newBody: boolean, label: string, joined = false): OpOutcome {
     if (body.kind === "solid" && !newBody) {
       return this.replaceOutcome(new Map([[body.id, joined ? solid : booleanOp("union", this.solidOf(body.id, label), [solid])]]), label);
@@ -4723,6 +4905,11 @@ export class App implements ToolHost {
         this.viewport.setGuides(this.doc.guides, a?.guide ?? -1, -1);
         if (!a) throw new Error("pick an axis");
         const join = body.kind === "solid" && !newBody;
+        // (kernel=native: in the doc kernel — a native body, its BREP text fetched on Apply; mainNativeEdit revolved)
+        if (mn.goesNative(body.shape)) {
+          const made = await nx.revolved(body.shape as Shape, faceId, a.axis, angle, join ? this.solidOf(body.id, "Revolve") : null, false);
+          return this.nativeProfileOutcome(body, made, !!newBody, "Revolve");
+        }
         const res = await this.bgKernel.run({ op: "revolve", ...this.brepFor(body.shape, faceId), axis: a.axis, angle, join });
         return this.profileOutcome(body, solidFrom(res), !!newBody, "Revolve", join);
       },
@@ -5179,6 +5366,7 @@ export class App implements ToolHost {
 
   /** Scale the selected objects about the bottom centre of their bounding box (they stay on the ground). */
   private opScale(boxes?: Map<number, [V3, V3]>): void {
+    if (this.needLoops(() => this.opScale(boxes))) return; // (kernel=native: rims / holes of the selected edges first)
     const rims = this.selectedRims();
     if (rims) return this.opResizeRounds(rims);
     const holes = this.selectedHoles();
@@ -5383,7 +5571,7 @@ export class App implements ToolHost {
     for (const x of this.selection) {
       const b = this.doc.get(x.body);
       if (!b || b.kind !== "solid" || !isBrep(b)) return null;
-      const rim = roundRim(b.shape, x.id);
+      const rim = this.rimOfEdge(b.shape, x.id);
       if (!rim) return null;
       if (!out.some((o) => o.body === x.body && o.rim.key === rim.key)) out.push({ body: x.body, rim });
     }
@@ -5400,7 +5588,7 @@ export class App implements ToolHost {
     for (const x of this.selection) {
       const b = this.doc.get(x.body);
       if (!b || b.kind !== "solid" || !isBrep(b)) return null;
-      const hole = holeAt(b.shape, x.id);
+      const hole = this.holeOfEdge(b.shape, x.id);
       if (!hole) return null;
       const list = out.get(x.body) ?? [];
       if (!list.some((h) => h.key === hole.key)) out.set(x.body, [...list, hole]);
@@ -5416,14 +5604,21 @@ export class App implements ToolHost {
     const n = [...perBody.values()].reduce((a, hs) => a + hs.length, 0);
     const what = `${n} hole${n === 1 ? "" : "s"}`;
     const [firstBody, [firstHole]] = [...perBody][0];
-    const axis = faceAxis(this.doc.get(firstBody)!.shape as Shape, firstHole.walls[0] ?? firstHole.faces[0]);
+    const native = [...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape));
+    const fb = this.doc.get(firstBody)!.shape as Shape, fw = firstHole.walls[0] ?? firstHole.faces[0];
+    const axis = native ? (nx.cachedFaceAxis(fb, fw) ?? null) : faceAxis(fb, fw);
     // (a wall's normal points into the hole: out of it is the other way)
     const drag = axis ? { origin: axis.center, dir: axis.normal.map((k) => -k) as V3, key: "c", unit: 0.5, look: "ring" as const, units: "mm", title: "Drag to make the hole bigger / smaller" } : undefined;
-    this.startOp({
+    (native ? (sp: OpSpec) => this.startOp(this.nativeSpec(sp)) : (sp: OpSpec) => this.startOp(sp))({
       title: `Resize hole (${what})`,
       label: "Resize hole",
       note: `<div>${what}<span class="op-help"> · every wall moves out (or in) by half the change</span></div>`,
       fields: [{ key: "c", label: "Bigger by (mm, − smaller)", value: 0, step: 0.1 }],
+      // (kernel=native: worked out in the doc kernel — mainNativeHoles; the preview asPreview's, the exact one on Apply)
+      computeAsync: !native ? undefined : async ({ c }) => {
+        const made = (preview: boolean) => Promise.all([...perBody].map(async ([id, hs]) => [id, await mh.resizedHoles(this.solidOf(id, "Resize hole"), hs, c, preview)] as const)).then((l) => new Map<number, Shape>(l));
+        return this.nativeExact(await made(true), () => made(false), "Resize hole");
+      },
       compute: ({ c }) => {
         const resized = () => new Map<number, Geom>([...perBody].map(([id, hs]) => [id, resizeHoles(this.solidOf(id, "Resize hole"), hs, c)]));
         const preview = asPreview(resized);
@@ -5439,6 +5634,17 @@ export class App implements ToolHost {
   private deleteHoles(perBody: Map<number, HoleLoop[]>): void {
     const n = [...perBody.values()].reduce((a, hs) => a + hs.length, 0);
     const label = `Fill ${n} hole${n === 1 ? "" : "s"}`;
+    // (kernel=native: in the doc kernel — mainNativeHoles filledHoles)
+    if ([...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const version = this.doc.version;
+      return void Promise.all([...perBody].map(async ([id, hs]) => [id, await mh.filledHoles(this.solidOf(id, "Delete"), hs)] as const)).then((l) => {
+        if (this.doc.version !== version) return;
+        this.doc.replaceShapes(new Map(l), label);
+        this.setMode("body");
+        this.setSelection(l.map(([id]) => ({ kind: "body", body: id, id: 0 })));
+        this.toast(`${label} — Ctrl+Z brings ${n === 1 ? "it" : "them"} back`);
+      }, (e) => this.toast(errorMessage(e), "error"));
+    }
     let shapes: Map<number, Shape>;
     try {
       shapes = new Map([...perBody].map(([id, hs]) => [id, fillHoles(this.solidOf(id, "Delete"), hs)]));
@@ -5467,7 +5673,9 @@ export class App implements ToolHost {
     const perBody = new Map<number, RoundRim[]>();
     for (const { body, rim } of rims) perBody.set(body, [...(perBody.get(body) ?? []), rim]);
     const label = holes ? (pins ? "Resize holes / pins" : "Resize hole") : "Resize pin";
-    this.startOp({
+    const native = [...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape));
+    const startOp = (sp: OpSpec) => this.startOp(native ? this.nativeSpec(sp) : sp);
+    startOp({
       title: `${label} (${what})`,
       label,
       note: `<div>${escapeHtml(what)} · Ø ${sizes.join(" / ")} mm</div>`,
@@ -5478,6 +5686,12 @@ export class App implements ToolHost {
       drag: same
         ? { origin: first.center, dir: out, key: "d", unit: 0.5, min: 0.001, look: "ring", line: true, units: "mm", title: "Drag to change the diameter" }
         : { origin: first.rim, dir: out, key: "c", unit: 0.5, look: "ring", units: "mm", title: "Drag to make them bigger / smaller" },
+      // (kernel=native: worked out in the doc kernel — mainNativeHoles; the preview asPreview's, the exact one on Apply)
+      computeAsync: !native ? undefined : async ({ d, c }) => {
+        const change = same ? d - d0 : c;
+        const made = (preview: boolean) => Promise.all([...perBody].map(async ([id, rs]) => [id, await mh.resizedRounds(this.solidOf(id, label), rs, change, preview)] as const)).then((l) => new Map<number, Shape>(l));
+        return this.nativeExact(await made(true), () => made(false), label);
+      },
       compute: ({ d, c }) => {
         const change = same ? d - d0 : c;
         const resized = () => new Map<number, Geom>([...perBody].map(([id, rs]) => [id, resizeRounds(this.solidOf(id, label), rs, change)]));
@@ -5490,7 +5704,7 @@ export class App implements ToolHost {
     });
     // Once the panel is up: a first small resize, so a hole push/pull can't do (one at a slant
     // through a curved face) is already filled for the redrill and the drag previews live.
-    if (holes) {
+    if (holes && !native) {
       const op = this.op;
       window.setTimeout(() => {
         if (this.op !== op) return;
@@ -5600,7 +5814,8 @@ export class App implements ToolHost {
       this.viewport.canvas.style.cursor = l !== null || on.length ? "pointer" : "crosshair";
       let plane: ReturnType<App["cutPlane"]> | null = null;
       try {
-        plane = l !== null && on.length ? this.cutPlane(l, on, turnOf(l)) : null;
+        // (kernel=native: a guide's plane over native bodies worked out in the doc kernel — shown when it's known)
+        plane = l !== null && on.length ? this.cutPlane(l, on, turnOf(l), () => hovered === key && ((hovered = ""), hover(l, on))) : null;
       } catch {
         plane = null;
       }
@@ -5720,7 +5935,7 @@ export class App implements ToolHost {
       this.showGuides();
       let plane: ReturnType<App["cutPlane"]> | null = null;
       try {
-        plane = g >= 0 && on.length ? this.cutPlane(g, on) : null;
+        plane = g >= 0 && on.length ? this.cutPlane(g, on, 0, () => hovered === key && ((hovered = ""), hover(g, on))) : null;
       } catch {
         plane = null;
       }
@@ -5821,15 +6036,46 @@ export class App implements ToolHost {
    * off a face, guides along X / Y / Z snap to the nearest world plane.
    */
   /** The cut plane through `line`, turned `turn`° about it (← / → in the Cut tool: the plane it picked wasn't the one wanted). */
-  private cutPlane(line: CutLine, ids: number[], turn = 0): { point: V3; normal: V3; along: V3 } {
-    const p = this.cutPlaneAsPicked(line, ids);
+  private cutPlane(line: CutLine, ids: number[], turn = 0, again?: () => void): { point: V3; normal: V3; along: V3 } {
+    const p = this.cutPlaneAsPicked(line, ids, again);
     if (!turn) return p;
     const n = new THREE.Vector3(...p.normal).applyAxisAngle(new THREE.Vector3(...p.along).normalize(), (turn * Math.PI) / 180);
     // (float noise dropped: a quarter turn of a level plane exactly upright)
     return { ...p, normal: n.toArray().map((k) => (Math.abs(k) < 1e-12 ? 0 : k)) as V3 };
   }
 
-  private cutPlaneAsPicked(line: CutLine, ids: number[]): { point: V3; normal: V3; along: V3 } {
+  /** cutPlane, the guide's plane worked out in the doc kernel first if it lies along native bodies (kernel=native). */
+  private async cutPlaneAsync(line: CutLine, ids: number[], turn = 0): Promise<{ point: V3; normal: V3; along: V3 }> {
+    if (typeof line === "number") {
+      const { a, b, n } = this.doc.guides[line];
+      const shapes = this.shapesAlong(a, b, ids), view = this.viewDir(), key = this.guideNormalKey(shapes, a, b, view, n);
+      if (key && !this.guideNormals.has(key)) this.guideNormals.set(key, await mh.guideNormal(shapes, a, b, view, n));
+    }
+    return this.cutPlane(line, ids, turn);
+  }
+
+  /** kernel=native: guides' cut plane normals worked out in the doc kernel (mainNativeHoles guideNormal), by guideNormalKey. */
+  private guideNormals = new Map<string, V3>();
+  /** The key of a guide's plane over native bodies' shapes (null: not all native — kernel.ts guidePlaneNormal here). */
+  private guideNormalKey(shapes: Shape[], a: V3, b: V3, view: V3, n: V3 | undefined): string | null {
+    if (!shapes.length || !shapes.every((s) => isNShape(s))) return null;
+    if (this.guideNormals.size > 500) this.guideNormals.clear();
+    return JSON.stringify([a, b, n ?? null, view, shapes.map((s) => mn.refId(s))]);
+  }
+  /**
+   * kernel.ts guidePlaneNormal; native bodies' (see guideNormals): known, or — `again` given — asked for (OpWaiting
+   * thrown meanwhile, `again` called once it's known), else worked out here.
+   */
+  private guideNormalNow(shapes: Shape[], a: V3, b: V3, view: V3, n: V3 | undefined, again?: () => void): V3 {
+    const key = this.guideNormalKey(shapes, a, b, view, n);
+    const known = key ? this.guideNormals.get(key) : undefined;
+    if (known) return known;
+    if (!key || !again) return guidePlaneNormal(shapes, a, b, view, n);
+    void mh.guideNormal(shapes, a, b, view, n).then((v) => (this.guideNormals.set(key, v), again()), (e) => console.warn("cut plane:", e));
+    throw new OpWaiting("Working out the cut plane…");
+  }
+
+  private cutPlaneAsPicked(line: CutLine, ids: number[], again?: () => void): { point: V3; normal: V3; along: V3 } {
     if (typeof line === "object" && "path" in line) {
       // A straight path (e.g. a sketch line): the upright plane through it; standing upright itself, the one facing you.
       const { a, b } = this.straightPath(line.path) ?? (() => { throw new Error("Cut: the path is gone"); })();
@@ -5844,7 +6090,7 @@ export class App implements ToolHost {
       return { point: [0, 0, 0], normal: guidePlaneNormal([], [0, 0, 0], u, this.viewDir()), along: u };
     }
     const { a, b, n } = this.doc.guides[line];
-    return { point: a, normal: guidePlaneNormal(this.shapesAlong(a, b, ids), a, b, this.viewDir(), n), along: [b[0] - a[0], b[1] - a[1], b[2] - a[2]] };
+    return { point: a, normal: this.guideNormalNow(this.shapesAlong(a, b, ids), a, b, this.viewDir(), n, again), along: [b[0] - a[0], b[1] - a[1], b[2] - a[2]] };
   }
 
   /**
@@ -5870,8 +6116,8 @@ export class App implements ToolHost {
    * moved like the copy: copy id → its source and how to put the source's pieces in its place;
    * `recs`: the records all of whose copies are cut like that (both halves are still such a copy).
    */
-  private cutLikeSource(ids: number[], point: V3, normal: V3): { like: Map<number, { from: number; place: (s: Geom) => Geom }>; recs: ArrayRecord[] } {
-    const out = new Map<number, { from: number; place: (s: Geom) => Geom }>(), recs: ArrayRecord[] = [];
+  private cutLikeSource(ids: number[], point: V3, normal: V3): { like: Map<number, { from: number; place: (s: Geom) => Geom; steps: mn.Step[] }>; recs: ArrayRecord[] } {
+    const out = new Map<number, { from: number; place: (s: Geom) => Geom; steps: mn.Step[] }>(), recs: ArrayRecord[] = [];
     const set = new Set(ids);
     const n = new THREE.Vector3(...normal).normalize(), p = new THREE.Vector3(...point);
     const u = new THREE.Vector3(1, 0, 0).cross(n);
@@ -5885,13 +6131,13 @@ export class App implements ToolHost {
       const members = [...rec.sources, ...rec.copies];
       if (!members.every((id) => set.has(id)) || members.some((id) => this.doc.get(id)?.kind !== "solid")) continue;
       if (this.arrayToChange(members) !== rec) continue;
-      const { place, point: at } = this.arrayPlacement(rec, rec.circular ? this.circularShift(rec) ?? [0, 0, 0] : [0, 0, 0]);
+      const { place, point: at, steps } = this.arrayPlacement(rec, rec.circular ? this.circularShift(rec) ?? [0, 0, 0] : [0, 0, 0]);
       const slots = copySlots(rec);
       rec.copies.forEach((id, i) => {
         const [k, j] = slots[i];
         const tol = 1e-7 * (1 + p.length() + L);
         if (!probes.every((q) => Math.abs(off(at(q, k))) < tol) || off(at(up, k)) < L / 2) return;
-        out.set(id, { from: rec.sources[j], place: (s) => place(s, k) });
+        out.set(id, { from: rec.sources[j], place: (s) => place(s, k), steps: steps(k) });
       });
       if (rec.copies.every((id) => out.has(id))) recs.push(rec);
     }
@@ -5950,7 +6196,7 @@ export class App implements ToolHost {
     const upperExtra: Body[] = [], lowerExtra = new Map<number, Body[]>(); // more pieces on a side (not joined to the first)
     let arrays = this.doc.arrays, newGroup: string | null = null;
     try {
-      const { point, normal } = this.cutPlane(line, ids, turn);
+      const { point, normal } = await this.cutPlaneAsync(line, ids, turn);
       // Copies the plane cuts just like their source (a ring round Z cut level, a row cut along it):
       // its pieces turned / moved into place — one cut, and the display reuses their triangles.
       const { like, recs } = this.cutLikeSource(ids, point, normal);
@@ -5958,6 +6204,8 @@ export class App implements ToolHost {
       // (kernel=native: each solid cut in the doc kernel, its sides' pieces from there too — mainNativeEdit cutBody)
       const nparts = new Map<number, { above: Shape[] | null; below: Shape[] | null }>();
       const order = [...ids.filter((id) => !like.has(id)), ...ids.filter((id) => like.has(id))];
+      // (copies cut like a source cut natively: its pieces' copies put in place in the doc kernel, by source — below)
+      const npend = new Map<number, { id: number; steps: mn.Step[] }[]>();
       for (const [i, id] of order.entries()) {
         const body = this.doc.get(id)!;
         if (body.kind === "face" || body.kind === "mesh") continue; // (cut below)
@@ -5977,8 +6225,17 @@ export class App implements ToolHost {
           } else halves.set(id, splitByPlane(this.solidOf(id, "Cut"), point, normal));
           continue;
         }
+        if (nparts.has(same.from)) {
+          (npend.get(same.from) ?? npend.set(same.from, []).get(same.from)!).push({ id, steps: same.steps });
+          continue;
+        }
         const src = halves.get(same.from)!;
         halves.set(id, { above: src.above && (same.place(src.above) as Solid), below: src.below && (same.place(src.below) as Solid) });
+      }
+      for (const [from, list] of npend) {
+        const src = halves.get(from)!, chains = list.map((x) => x.steps);
+        const [ups, downs] = await Promise.all([src.above ? ma.copiesOf(src.above, chains) : null, src.below ? ma.copiesOf(src.below, chains) : null]);
+        list.forEach((x, i) => halves.set(x.id, { above: (ups?.[i] ?? null) as Solid | null, below: (downs?.[i] ?? null) as Solid | null }));
       }
       for (const id of ids) {
         const body = this.doc.get(id)!;
@@ -6071,7 +6328,7 @@ export class App implements ToolHost {
     const plus = (p: V3): V3 => [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
     return {
       ...r,
-      circular: { ...c, axis: { origin: plus(c.axis.origin), dir: c.axis.dir }, centre: plus(centre), boxes: r.sources.map((id) => shapeOf(id).boundingBox.bounds as [V3, V3]) },
+      circular: { ...c, axis: { origin: plus(c.axis.origin), dir: c.axis.dir }, centre: plus(centre), boxes: r.sources.map((id) => ma.boxNow(shapeOf(id))) },
     };
   }
 
@@ -7066,7 +7323,8 @@ export class App implements ToolHost {
         // The new letters replace the old ones where they were (in the list too); pushed ones pushed as far again
         let shapes: Shape[];
         try {
-          shapes = await this.nativeShapes(textLetters({ ...record }, place.push, !tool.moved && place.flip));
+          // (kernel=native: made in the doc kernel — mainNativeEdit textLettersNative; else kernel.ts, read in)
+          shapes = (nativeBodies() ? await nx.textLettersNative({ ...record }, place.push, !tool.moved && place.flip) : null) ?? (await this.nativeShapes(textLetters({ ...record }, place.push, !tool.moved && place.flip)));
         } catch (e) {
           return this.fail(e);
         }
@@ -7335,9 +7593,19 @@ export class App implements ToolHost {
         const taken = new Set(this.doc.guides.map((g) => g.group));
         for (let k = 1; !group; k++) if (!taken.has(`Guides ${k}`)) group = `Guides ${k}`;
       }
-      const made = lines.map((l) => ({ ...l, n: guidePlaneNormal(this.shapesAlong(l.a, l.b, ids), l.a, l.b, view), ...(group ? { group } : {}) }));
-      this.doc.setGuides([...this.doc.guides, ...made], lines.length > 1 ? `Add ${lines.length} guides` : "Add guide");
-      this.toast(`Added ${lines.length} guide line(s)${group ? ` as "${group}" in the Bodies panel` : ""} — ${this.viewport.autoSnap ? "tools snap to them" : "hold Ctrl to snap to them"}`);
+      const add = (normals: V3[]) => {
+        const made = lines.map((l, i) => ({ ...l, n: normals[i], ...(group ? { group } : {}) }));
+        this.doc.setGuides([...this.doc.guides, ...made], lines.length > 1 ? `Add ${lines.length} guides` : "Add guide");
+        this.toast(`Added ${lines.length} guide line(s)${group ? ` as "${group}" in the Bodies panel` : ""} — ${this.viewport.autoSnap ? "tools snap to them" : "hold Ctrl to snap to them"}`);
+      };
+      // (kernel=native: lying along native bodies — worked out in the doc kernel, mainNativeHoles guideNormal)
+      const along = lines.map((l) => this.shapesAlong(l.a, l.b, ids));
+      if (along.some((sh) => sh.length && sh.every((x) => isNShape(x)))) {
+        const version = this.doc.version;
+        void Promise.all(lines.map((l, i) => (along[i].length && along[i].every((x) => isNShape(x)) ? mh.guideNormal(along[i], l.a, l.b, view) : guidePlaneNormal(along[i], l.a, l.b, view)))).then((ns) => this.doc.version === version && add(ns), (e) => this.fail(e));
+        return;
+      }
+      add(lines.map((l, i) => guidePlaneNormal(along[i], l.a, l.b, view)));
     }, (st) => (st ? showPanel(st) : panel.remove()));
     this.startTool(tool);
     const panel = this.toolPanel("Guide line", { label: "Cancel" }, () => this.endTool());
@@ -8211,6 +8479,7 @@ export class App implements ToolHost {
       return this.doc.setGuides(this.doc.guides.filter((_, k) => k !== i), "Delete guide");
     }
     // Rims of round holes / pins (Edge mode): fill the holes, take off the pins.
+    if (this.needLoops(() => this.deleteSelected())) return; // (kernel=native: rims / holes of the selected edges first)
     const rims = this.selectedRims();
     if (rims) return this.deleteRounds(rims);
     const holes = this.selectedHoles();
@@ -8234,6 +8503,17 @@ export class App implements ToolHost {
     const holes = rims.filter((r) => r.rim.kind === "hole").length, pins = rims.length - holes;
     const many = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
     const label = [holes ? `Fill ${many(holes, "hole")}` : "", pins ? `Remove ${many(pins, "pin")}` : ""].filter(Boolean).join(", ");
+    // (kernel=native: in the doc kernel — mainNativeHoles filledRounds)
+    if ([...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const version = this.doc.version;
+      return void Promise.all([...perBody].map(async ([id, rs]) => [id, await mh.filledRounds(this.solidOf(id, "Delete"), rs)] as const)).then((l) => {
+        if (this.doc.version !== version) return;
+        this.doc.replaceShapes(new Map(l), label);
+        this.setMode("body");
+        this.setSelection(l.map(([id]) => ({ kind: "body", body: id, id: 0 })));
+        this.toast(`${label} — Ctrl+Z brings ${rims.length === 1 ? "it" : "them"} back`);
+      }, (e) => this.toast(errorMessage(e), "error"));
+    }
     let shapes: Map<number, Shape>;
     try {
       shapes = new Map([...perBody].map(([id, rs]) => [id, fillRounds(this.solidOf(id, "Delete"), rs)]));
@@ -8541,10 +8821,15 @@ export class App implements ToolHost {
    * spreads them evenly all round; less puts the first and last at its two ends. "Turn copies" off:
    * the copies only move round (they keep facing the same way).
    */
-  private circularCopy(rec: ArrayRecord | null = null): void {
+  private circularCopy(rec: ArrayRecord | null = null, boxed = false): void {
     const edit = rec?.circular ? rec : null;
     const ids = edit ? [...edit.sources] : this.selectedBodyIds();
     if (!ids.length) return this.toast("Circular copy: select objects first (Solid mode, key 1)", "error");
+    // (native bodies: their boxes from the doc kernel first — the panel reads them on every change)
+    if (!boxed && ids.some((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const version = this.doc.version;
+      return void ma.boxesAsync(ids.map((id) => this.doc.get(id)!.shape)).then(() => this.doc.version === version && this.circularCopy(rec, true), (e) => this.fail(e));
+    }
     const along = (a: V3, b: V3): Axis => ({ origin: a, dir: [b[0] - a[0], b[1] - a[1], b[2] - a[2]] });
     const axes: { name: string; axis: Axis | null; guide?: number }[] = [
       ...["X", "Y", "Z"].map((n, k) => ({ name: `${n} axis`, axis: { origin: [0, 0, 0] as V3, dir: [0, 1, 2].map((j) => (j === k ? 1 : 0)) as V3 } })),
@@ -8617,7 +8902,7 @@ export class App implements ToolHost {
         // The selection's centre: how far round it goes (and, with Turn off, where each copy moves to).
         const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
         for (const id of ids) {
-          const [p, q] = boundsOf(this.doc.get(id)!.shape); // (remembered: slow on curved shapes, asked on every change)
+          const [p, q] = ma.boxNow(this.doc.get(id)!.shape); // (remembered: slow on curved shapes, asked on every change)
           for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], q[k]); }
         }
         const c = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
@@ -8642,46 +8927,71 @@ export class App implements ToolHost {
           const m = matrixOf(k);
           for (const id of ids) preview.push({ id, matrix: m });
         }
-        return {
+        /** Copy k's steps (kernel=native: made in the doc kernel — mainNativeArray). */
+        const stepsOf = (k: number): mn.Step[] => {
+          const deg = step * k;
+          if (turn) return [{ type: "rotate", angleDeg: deg, center: ax.origin, axis: ax.dir }];
+          return [{ type: "translate", vector: rel.clone().applyAxisAngle(u, THREE.MathUtils.degToRad(deg)).add(o).sub(c).toArray() as V3 }];
+        };
+        const native = ids.some((id) => mn.goesNative(this.doc.get(id)!.shape));
+        /** The copies made (`shapeOf(j, k)`: source j's copy k) put in the model, one undo step. */
+        const finish = (shapeOf: (j: number, k: number) => Geom) => {
+          const copies: Body[] = [];
+          for (let k = 1; k < count; k++) {
+            copies.push(...ids.map((id, j) => {
+              const b = this.doc.get(id)!;
+              return withTextOf(this.doc.makeBody(shapeOf(j, k), copyName(b), b.kind), b);
+            }));
+          }
+          // The ring is a group: the originals' own group if they share one, else a new "Circular N".
+          const idSet = new Set(ids), groups = new Set(ids.map((id) => this.doc.get(id)!.group));
+          const group = edit ? edit.group : groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Circular");
+          const gone = new Set(edit ? edit.copies : []);
+          const bodies = this.doc.bodies.filter((b) => !gone.has(b.id)).map((b) => (idSet.has(b.id) ? { ...b, group } : b));
+          const made: ArrayRecord = {
+            group, sources: ids, copies: copies.map((b) => b.id), n: count, gap: 0, total: 0, dir: 0, centre: 0, offsets: [],
+            circular: {
+              axis: { origin: [...ax.origin] as V3, dir: [...ax.dir] as V3 },
+              name: ai === CIRCLE ? "Circle edge" : axes[ai].name.replace(/^As before: /, ""),
+              angle, turn: turn ? 1 : 0, centre: c.toArray() as V3,
+              boxes: ids.map((id) => ma.boxNow(this.doc.get(id)!.shape)),
+            },
+          };
+          const arrays = [...this.doc.arrays.filter((r) => r !== edit), made];
+          this.doc.commit([...bodies, ...copies.map((b) => ({ ...b, group }))], edit ? `Change ${group} ×${count}` : `Circular copy ×${count}`, this.doc.guides, this.doc.dimensions, arrays);
+          return {
+            select: [...ids, ...copies.map((b) => b.id)],
+            solidMode: true,
+            then: () => {
+              this.repeatOps = [];
+              this.repeatCopyIds = "";
+              this.toast(edit ? `${group}: now ${count} round` : `${count} round the ${ai === CIRCLE ? "circle's centre" : axes[ai].name} (${count - 1} new) — to change it later: its icon in the Bodies panel`);
+            },
+          };
+        };
+        const ks = Array.from({ length: count - 1 }, (_, i) => i + 1);
+        const out = {
           ghost: new Map(),
           placed: preview,
           // Changing a circular copy: its old copies make way for the new ones.
           hide: edit ? [...edit.copies] : [],
-          commit: () => {
-            const copies: Body[] = [];
-            for (let k = 1; k < count; k++) {
-              copies.push(...ids.map((id) => {
-                const b = this.doc.get(id)!;
-                return withTextOf(this.doc.makeBody(place(cloneShape(b.shape), k), copyName(b), b.kind), b);
-              }));
-            }
-            // The ring is a group: the originals' own group if they share one, else a new "Circular N".
-            const idSet = new Set(ids), groups = new Set(ids.map((id) => this.doc.get(id)!.group));
-            const group = edit ? edit.group : groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Circular");
-            const gone = new Set(edit ? edit.copies : []);
-            const bodies = this.doc.bodies.filter((b) => !gone.has(b.id)).map((b) => (idSet.has(b.id) ? { ...b, group } : b));
-            const made: ArrayRecord = {
-              group, sources: ids, copies: copies.map((b) => b.id), n: count, gap: 0, total: 0, dir: 0, centre: 0, offsets: [],
-              circular: {
-                axis: { origin: [...ax.origin] as V3, dir: [...ax.dir] as V3 },
-                name: ai === CIRCLE ? "Circle edge" : axes[ai].name.replace(/^As before: /, ""),
-                angle, turn: turn ? 1 : 0, centre: c.toArray() as V3,
-                boxes: ids.map((id) => boundsOf(this.doc.get(id)!.shape)),
-              },
-            };
-            const arrays = [...this.doc.arrays.filter((r) => r !== edit), made];
-            this.doc.commit([...bodies, ...copies.map((b) => ({ ...b, group }))], edit ? `Change ${group} ×${count}` : `Circular copy ×${count}`, this.doc.guides, this.doc.dimensions, arrays);
-            return {
-              select: [...ids, ...copies.map((b) => b.id)],
-              solidMode: true,
-              then: () => {
-                this.repeatOps = [];
-                this.repeatCopyIds = "";
-                this.toast(edit ? `${group}: now ${count} round` : `${count} round the ${ai === CIRCLE ? "circle's centre" : axes[ai].name} (${count - 1} new) — to change it later: its icon in the Bodies panel`);
-              },
-            };
-          },
         };
+        if (native) {
+          // (kernel=native: each source's copies in one doc-kernel call, their meshes moved from its own)
+          return this.nativeOutcome({
+            ...out,
+            commitAsync: async () => {
+              const version = this.doc.version;
+              const made = await Promise.all(ids.map((id) => {
+                const g = this.doc.get(id)!.shape;
+                return mn.goesNative(g) ? ma.copiesOf(g, ks.map(stepsOf)) : ks.map((k) => place(cloneShape(g), k));
+              }));
+              if (this.doc.version !== version) return null;
+              return this.thenAfter(finish((j, k) => made[j][k - 1]));
+            },
+          });
+        }
+        return { ...out, commit: () => finish((j, k) => place(cloneShape(this.doc.get(ids[j])!.shape), k)) };
       },
     });
   }
@@ -8926,7 +9236,14 @@ export class App implements ToolHost {
     if (change && typeof rec === "string") return this.toast(rec, "error");
     if (change && !rec) return this.toast("Change the array: select an array's whole group (click its name in the Bodies panel)", "error");
     if (change && rec && typeof rec !== "string" && rec.circular) return this.circularCopy(rec);
-    this.opArrayCopy(ids, typeof rec === "string" ? null : rec, change);
+    const r = typeof rec === "string" ? null : rec;
+    // (native bodies: their boxes from the doc kernel first — the panel reads them on every change)
+    const all = [...new Set([...ids, ...(r?.sources ?? [])])].map((id) => this.doc.get(id)?.shape);
+    if (all.some((g) => mn.goesNative(g))) {
+      const version = this.doc.version;
+      return void ma.prepAsync(all.filter((g): g is Geom => !!g)).then(() => this.doc.version === version && this.opArrayCopy(ids, r, change), (e) => this.fail(e));
+    }
+    this.opArrayCopy(ids, r, change);
   }
 
   /**
@@ -9016,7 +9333,7 @@ export class App implements ToolHost {
       // (which one, to say so)
       const off = rec.copies.find((id, i) => {
         const [k, j] = slots[i];
-        const p = probePoints(this.doc.get(rec.sources[j])!.shape, 1)[0], q = probePoints(this.doc.get(id)!.shape, 1)[0];
+        const p = ma.probesNow(this.doc.get(rec.sources[j])!.shape, 1)[0], q = ma.probesNow(this.doc.get(id)!.shape, 1)[0];
         return !p || !q || Math.hypot(...point(p, k).map((x, a) => x - q[a])) > 1e-6;
       });
       return why(`"${this.doc.get(off ?? rec.copies[0])!.name}" was moved or edited on its own`);
@@ -9030,12 +9347,12 @@ export class App implements ToolHost {
    */
   private copiesInPlace(rec: ArrayRecord, shift: V3 = [0, 0, 0]): boolean {
     const { point } = this.arrayPlacement(rec, shift), slots = copySlots(rec);
-    const faces = (b: Body) => (isBrep(b) ? b.shape.faces.length : -1);
-    const probes = new Map(rec.sources.map((id) => [id, probePoints(this.doc.get(id)!.shape)]));
+    const faces = (b: Body) => (isBrep(b) ? mn.faceCount(b.shape as Shape) : -1);
+    const probes = new Map(rec.sources.map((id) => [id, ma.probesNow(this.doc.get(id)!.shape)]));
     return rec.copies.length === slots.length && rec.copies.every((id, i) => {
       const [k, j] = slots[i], src = this.doc.get(rec.sources[j])!, copy = this.doc.get(id);
       if (!copy || copy.kind !== src.kind || faces(copy) !== faces(src)) return false;
-      const ps = probes.get(src.id)!, qs = probePoints(copy.shape);
+      const ps = probes.get(src.id)!, qs = ma.probesNow(copy.shape);
       if (ps.length !== qs.length) return false;
       return ps.every((p, m) => {
         const want = point(p, k), tol = 1e-6 * (1 + Math.hypot(...want));
@@ -9054,7 +9371,7 @@ export class App implements ToolHost {
     if (boxes.length < rec.sources.length) return null;
     const now = rec.sources.map((id) => {
       const b = this.doc.get(id);
-      return b && boundsOf(b.shape); // (remembered: asked often, e.g. by the Bodies panel)
+      return b && ma.boxNow(b.shape); // (remembered: asked often, e.g. by the Bodies panel)
     });
     if (now.some((b) => !b)) return null;
     const shift = [0, 1, 2].map((k) => now[0]![0][k] - boxes[0][0][k]) as V3;
@@ -9068,7 +9385,7 @@ export class App implements ToolHost {
    * puts a source-shaped object there, `unplace` brings one from there back. `shift`: how far the
    * whole group has moved since it was made (circular: see circularShift).
    */
-  private arrayPlacement(rec: ArrayRecord, shift: V3 = [0, 0, 0]): { place: (s: Geom, k: number) => Geom; unplace: (s: Geom, k: number) => Geom; point: (p: V3, k: number) => V3 } {
+  private arrayPlacement(rec: ArrayRecord, shift: V3 = [0, 0, 0]): { place: (s: Geom, k: number) => Geom; unplace: (s: Geom, k: number) => Geom; point: (p: V3, k: number) => V3; steps: (k: number, sign?: number) => mn.Step[] } {
     const c = rec.circular;
     const plus = (p: V3, d: V3): V3 => [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
     if (!c) {
@@ -9076,7 +9393,7 @@ export class App implements ToolHost {
       // (staggered: the odd rows half a step along the row too)
       const at = (k: number, sign: number): V3 =>
         [0, 1, 2].map((i) => sign * ((i === axis ? rec.offsets[k] - rec.offsets[0] : 0) + (st && k % 2 && i === st.axis ? st.d : 0))) as V3;
-      return { place: (s, k) => (k ? translateShape(s, at(k, 1)) : s), unplace: (s, k) => (k ? translateShape(s, at(k, -1)) : s), point: (p, k) => plus(p, at(k, 1)) };
+      return { place: (s, k) => (k ? translateShape(s, at(k, 1)) : s), unplace: (s, k) => (k ? translateShape(s, at(k, -1)) : s), point: (p, k) => plus(p, at(k, 1)), steps: (k, sign = 1) => (k ? [{ type: "translate", vector: at(k, sign) }] : []) };
     }
     const step = Math.abs(Math.abs(c.angle) - 360) < 1e-9 ? c.angle / rec.n : c.angle / (rec.n - 1);
     const origin = [0, 1, 2].map((i) => c.axis.origin[i] + shift[i]) as V3;
@@ -9086,13 +9403,14 @@ export class App implements ToolHost {
         place: (s, k) => (k ? rotateShape(s, step * k, origin, c.axis.dir) : s),
         unplace: (s, k) => (k ? rotateShape(s, -step * k, origin, c.axis.dir) : s),
         point: (p, k) => new THREE.Vector3(...p).sub(o).applyAxisAngle(u, THREE.MathUtils.degToRad(step * k)).add(o).toArray() as V3,
+        steps: (k, sign = 1) => (k ? [{ type: "rotate", angleDeg: sign * step * k, center: origin, axis: c.axis.dir }] : []),
       };
     }
     // Not turned: each copy only moved to where the sources' centre went round to.
     const centre = this.circularCentre(rec);
     const rel = new THREE.Vector3(...centre).add(new THREE.Vector3(...shift)).sub(o);
     const to = (k: number, sign: number) => rel.clone().applyAxisAngle(u, THREE.MathUtils.degToRad(step * k)).sub(rel).multiplyScalar(sign).toArray() as V3;
-    return { place: (s, k) => (k ? translateShape(s, to(k, 1)) : s), unplace: (s, k) => (k ? translateShape(s, to(k, -1)) : s), point: (p, k) => plus(p, to(k, 1)) };
+    return { place: (s, k) => (k ? translateShape(s, to(k, 1)) : s), unplace: (s, k) => (k ? translateShape(s, to(k, -1)) : s), point: (p, k) => plus(p, to(k, 1)), steps: (k, sign = 1) => (k ? [{ type: "translate", vector: to(k, sign) }] : []) };
   }
 
   /** The sources' centre a circular copy went round from, as it was made (older records: from their boxes). */
@@ -9114,17 +9432,22 @@ export class App implements ToolHost {
     // (Fit to paths: each copy its own size — not one copied onto the rest)
     if (label === "Move" || label === "Fit to paths") return null;
     const before = new Map(prev.map((b) => [b.id, b])), after = new Map(next.map((b) => [b.id, b]));
-    const replaced = new Map<number, Body>();
-    const records = arrays.map((rec) => {
+    /** Each copy made again: from the edited one `e` (row `ke`) to its own row `k` — `steps` (kernel=native), `make` (here). */
+    type Job = { id: number; e: Body; steps: mn.Step[]; make: () => Geom };
+    const jobs: Job[] = [];
+    const taken = new Set<number>();
+    /** Circular records' boxes once the copies are made (by record). */
+    const fixes = new Map<ArrayRecord, (shapeOf: (id: number) => Geom) => ArrayRecord>();
+    for (const rec of arrays) {
       const S = rec.sources.length, members = [...rec.sources, ...rec.copies], slots = copySlots(rec);
-      if (rec.copies.length !== slots.length) return rec;
-      if (members.some((id) => !before.has(id) || after.get(id)?.group !== rec.group || replaced.has(id))) return rec;
+      if (rec.copies.length !== slots.length) continue;
+      if (members.some((id) => !before.has(id) || after.get(id)?.group !== rec.group || taken.has(id))) continue;
       const changed = members.filter((id) => after.get(id)!.shape !== before.get(id)!.shape);
-      if (!changed.length || changed.length === members.length) return rec;
+      if (!changed.length || changed.length === members.length) continue;
       // (only an array that was still as it was made: its copies are where the record says)
-      if (this.arrayToChange(members) !== rec) return rec;
+      if (this.arrayToChange(members) !== rec) continue;
       const shift = rec.circular ? this.circularShift(rec) ?? [0, 0, 0] : ([0, 0, 0] as V3);
-      const { place, unplace } = this.arrayPlacement(rec, shift);
+      const { place, unplace, steps } = this.arrayPlacement(rec, shift);
       // Each source's column: it and its copies, row by row (a staggered grid's shifted rows may lack it)
       const slot = new Map(slots.map(([k, j], i) => [`${k}:${j}`, rec.copies[i]]));
       let did = false;
@@ -9134,33 +9457,64 @@ export class App implements ToolHost {
         if (!edited || column.every((x) => after.get(x.id)!.shape !== before.get(x.id)!.shape)) continue;
         const e = after.get(edited.id)!;
         if (isMesh(e.shape)) continue;
-        const source = unplace(e.shape, edited.k);
+        let source: Geom | null = null;
+        const src = () => (source ??= unplace(e.shape, edited.k));
         for (const { k, id } of column) {
           if (id === edited.id) continue;
-          const b = after.get(id)!;
-          replaced.set(id, { ...b, kind: e.kind, shape: place(k ? cloneShape(source) : source, k) } as Body);
+          taken.add(id);
+          jobs.push({ id, e, steps: [...steps(edited.k, -1), ...steps(k)], make: () => place(k ? cloneShape(src()) : src(), k) });
         }
         did = true;
       }
-      if (!did || !rec.circular) return rec;
+      if (!did || !rec.circular) continue;
       // Circular: its boxes as they are now (and its axis / centre moved with the group), so it can still be changed.
-      const now = (id: number) => (replaced.get(id) ?? after.get(id)!).shape.boundingBox.bounds;
       const c = rec.circular, centre = this.circularCentre(rec);
-      return {
+      fixes.set(rec, (shapeOf) => ({
         ...rec,
         circular: {
           ...c,
           axis: { origin: [0, 1, 2].map((i) => c.axis.origin[i] + shift[i]) as V3, dir: c.axis.dir },
           centre: [0, 1, 2].map((i) => centre[i] + shift[i]) as V3,
-          boxes: rec.sources.map(now),
+          boxes: rec.sources.map((id) => ma.boxNow(shapeOf(id))),
         },
-      };
-    });
-    if (!replaced.size) return null;
-    const groups = [...new Set([...replaced.values()].map((b) => b.group))];
-    setTimeout(() => this.toast(`Every copy in ${groups.join(", ")} changed too (Ctrl+Shift+G takes the group apart to change one alone)`));
-    return { bodies: next.map((b) => replaced.get(b.id) ?? b), arrays: records };
+      }));
+    }
+    if (!jobs.length) return null;
+    const groups = [...new Set(jobs.map((j) => after.get(j.id)!.group))];
+    const said = () => setTimeout(() => this.toast(`Every copy in ${groups.join(", ")} changed too (Ctrl+Shift+G takes the group apart to change one alone)`));
+    const withShapes = (bodies: readonly Body[], made: Map<number, Geom>, recs: readonly ArrayRecord[]) => {
+      const kind = new Map(jobs.map((j) => [j.id, j.e.kind]));
+      const out = bodies.map((b) => (made.has(b.id) ? ({ ...b, kind: kind.get(b.id)!, shape: made.get(b.id)! } as Body) : b));
+      const now = new Map(out.map((b) => [b.id, b.shape]));
+      return { bodies: out, arrays: recs.map((r) => fixes.get(r)?.((id) => now.get(id)!) ?? r) };
+    };
+    if (!jobs.some((j) => mn.goesNative(j.e.shape))) {
+      said();
+      return withShapes(next, new Map(jobs.map((j) => [j.id, j.make()])), arrays);
+    }
+    // kernel=native: the copies made again in the doc kernel just after this step (all of a column's in one call), then
+    // folded into it (Doc.amend: the same undo step) — if those objects are still as this step left them.
+    this.linking = (async () => {
+      const byEdited = new Map<Body, Job[]>();
+      for (const j of jobs) (byEdited.get(j.e) ?? byEdited.set(j.e, []).get(j.e)!).push(j);
+      const made = new Map<number, Geom>();
+      await Promise.all([...byEdited].map(async ([e, list]) => {
+        if (!mn.goesNative(e.shape)) return list.forEach((j) => made.set(j.id, j.make()));
+        const shapes = await ma.copiesOf(e.shape, list.map((j) => j.steps));
+        list.forEach((j, i) => made.set(j.id, shapes[i]));
+      }));
+      // (the circular ones' sources' boxes, asked for first)
+      await ma.boxesAsync([...fixes.keys()].flatMap((r) => r.sources.map((id) => made.get(id) ?? after.get(id)!.shape)));
+      const still = jobs.every((j) => this.doc.get(j.id)?.shape === after.get(j.id)!.shape && this.doc.get(j.e.id)?.shape === j.e.shape);
+      if (!still) return;
+      const r = withShapes(this.doc.bodies, made, this.doc.arrays);
+      this.doc.amend(r.bodies, r.arrays);
+      said();
+    })().catch((e) => console.warn("linked copies:", e));
+    return null;
   }
+  /** Linked copies being made again in the doc kernel (kernel=native, see linkCopies): done when this is. */
+  linking: Promise<void> = Promise.resolve();
 
   /** Last Array copy gap, direction and "Align centre" (the count starts at 2 each time). */
   private arrayPrefs = { gap: 0, dir: 0, centre: 0 };
@@ -9173,7 +9527,12 @@ export class App implements ToolHost {
    * curve: turned with it (a circle on a rounded wall stays square to it at its corners too). Fill: from the original
    * to as far from the other end; else Spacing. One undo step; the copies in a group with the originals.
    */
-  private opPathArray(ids: number[], pathId: number): void {
+  private opPathArray(ids: number[], pathId: number, boxed = false): void {
+    // (native bodies: their boxes from the doc kernel first)
+    if (!boxed && ids.some((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const version = this.doc.version;
+      return void ma.boxesAsync(ids.map((id) => this.doc.get(id)!.shape)).then(() => this.doc.version === version && this.opPathArray(ids, pathId, true), (e) => this.fail(e));
+    }
     const path = this.doc.get(pathId)!;
     let walk: PathWalk;
     try {
@@ -9184,7 +9543,7 @@ export class App implements ToolHost {
     const srcs = ids.map((id) => this.doc.get(id)!);
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const b of srcs) {
-      const [a, c] = boundsOf(b.shape);
+      const [a, c] = ma.boxNow(b.shape);
       for (let i = 0; i < 3; i++) (lo[i] = Math.min(lo[i], a[i])), (hi[i] = Math.max(hi[i], c[i]));
     }
     const mid = [0, 1, 2].map((i) => (lo[i] + hi[i]) / 2) as V3;
@@ -9222,14 +9581,20 @@ export class App implements ToolHost {
       }
       return Array.from({ length: n }, (_, k) => s0 + (fwd ? 1 : -1) * k * pitch);
     };
-    /** `shape` moved by the rigid move `m` (a turn about the origin, then a shift). */
-    const place = (shape: Geom, m: THREE.Matrix4): Geom => {
+    /** The rigid move `m` as steps (a turn about the origin, then a shift). */
+    const stepsOf = (m: THREE.Matrix4): mn.Step[] => {
       const pos = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
       m.decompose(pos, q, sc);
-      let out = shape;
+      const out: mn.Step[] = [];
       const ang = 2 * Math.acos(Math.min(1, Math.max(-1, q.w))), sn = Math.sin(ang / 2);
-      if (ang > 1e-9 && Math.abs(sn) > 1e-12) out = rotateShape(out, THREE.MathUtils.radToDeg(ang), [0, 0, 0], [q.x / sn, q.y / sn, q.z / sn]);
-      if (pos.lengthSq() > 1e-24) out = translateShape(out, pos.toArray() as V3);
+      if (ang > 1e-9 && Math.abs(sn) > 1e-12) out.push({ type: "rotate", angleDeg: THREE.MathUtils.radToDeg(ang), center: [0, 0, 0], axis: [q.x / sn, q.y / sn, q.z / sn] });
+      if (pos.lengthSq() > 1e-24) out.push({ type: "translate", vector: pos.toArray() as V3 });
+      return out;
+    };
+    /** `shape` moved by the rigid move `m` (kernel=native: mainNativeArray copiesOf, the same steps). */
+    const place = (shape: Geom, m: THREE.Matrix4): Geom => {
+      let out = shape;
+      for (const st of stepsOf(m)) out = st.type === "rotate" ? rotateShape(out, st.angleDeg, st.center, st.axis) : translateShape(out, st.vector);
       return out === shape ? cloneShape(shape) : out;
     };
     const copyName = (b: Body) => b.name.replace(/\s+\d+$/, "");
@@ -9254,18 +9619,28 @@ export class App implements ToolHost {
           return new THREE.Matrix4().makeTranslation(p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]);
         })()));
         const preview = moves.slice(1).flatMap((m) => ids.map((id) => ({ id, matrix: m })));
-        return {
-          ghost: new Map(),
-          placed: preview,
-          commit: () => {
-            const copies = moves.slice(1).flatMap((m) => srcs.map((b) => withTextOf(this.doc.makeBody(place(b.shape, m), copyName(b), b.kind), b)));
-            const groups = new Set(srcs.map((b) => b.group));
-            const group = groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Array");
-            const idSet = new Set(ids);
-            this.doc.commit([...this.doc.bodies.map((b) => (idSet.has(b.id) ? { ...b, group } : b)), ...copies.map((b) => ({ ...b, group }))], `Array along a path ×${n}`);
-            return { select: [...ids, ...copies.map((b) => b.id)], solidMode: true, then: () => this.toast(`${n} along "${path.name}" (${n - 1} new) in "${group}"`) };
-          },
+        const finish = (copyOf: (k: number, j: number) => Geom) => {
+          const copies = moves.slice(1).flatMap((_, k) => srcs.map((b, j) => withTextOf(this.doc.makeBody(copyOf(k, j), copyName(b), b.kind), b)));
+          const groups = new Set(srcs.map((b) => b.group));
+          const group = groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Array");
+          const idSet = new Set(ids);
+          this.doc.commit([...this.doc.bodies.map((b) => (idSet.has(b.id) ? { ...b, group } : b)), ...copies.map((b) => ({ ...b, group }))], `Array along a path ×${n}`);
+          return { select: [...ids, ...copies.map((b) => b.id)], solidMode: true, then: () => this.toast(`${n} along "${path.name}" (${n - 1} new) in "${group}"`) };
         };
+        if (srcs.some((b) => mn.goesNative(b.shape))) {
+          // (kernel=native: each source's copies in one doc-kernel call, their meshes moved from its own)
+          return this.nativeOutcome({
+            ghost: new Map(),
+            placed: preview,
+            commitAsync: async () => {
+              const version = this.doc.version;
+              const made = await Promise.all(srcs.map((b) => (mn.goesNative(b.shape) ? ma.copiesOf(b.shape, moves.slice(1).map(stepsOf)) : moves.slice(1).map((m) => place(b.shape, m)))));
+              if (this.doc.version !== version) return null;
+              return this.thenAfter(finish((k, j) => made[j][k]));
+            },
+          });
+        }
+        return { ghost: new Map(), placed: preview, commit: () => finish((k, j) => place(srcs[j].shape, moves[k + 1])) };
       },
       remember: ({ n, fill, gap, turn }) => (this.pathArrayPrefs = { n, fill, gap, turn }),
       hint: "Array along a path: copies, Fill or spacing, Turn with the curve · Enter apply · Esc cancel",
@@ -9305,7 +9680,7 @@ export class App implements ToolHost {
       if (known) return known;
       const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
       for (const id of edit ? rec!.sources : ids) {
-        const [a, b] = boundsOf(this.doc.get(id)!.shape);
+        const [a, b] = ma.boxNow(this.doc.get(id)!.shape);
         for (let i = 0; i < 3; i++) {
           lo[i] = Math.min(lo[i], a[i]);
           hi[i] = Math.max(hi[i], b[i]);
@@ -9373,7 +9748,7 @@ export class App implements ToolHost {
     const farEnd = (srcIds: readonly number[]): Set<number> => {
       if (!row) return new Set();
       const at = srcIds.map((id) => {
-        const [a, b] = boundsOf(this.doc.get(id)!.shape);
+        const [a, b] = ma.boxNow(this.doc.get(id)!.shape);
         return (a[row.axis] + b[row.axis]) / 2;
       });
       const end = row.half > 0 ? Math.max(...at) : Math.min(...at), tol = 1e-4 * (1 + Math.abs(end));
@@ -9511,47 +9886,81 @@ export class App implements ToolHost {
             if (!left(k, j)) preview.push({ id, matrix: new THREE.Matrix4().makeTranslation(...plus(shift(d), k)), replaces: k === 0 });
           });
         });
-        return {
+        /** The row made (`copyOf(k, j)`: source j's copy k; `sourceAt(j)`: source j where it goes) put in the model, one undo step. */
+        const finish = (copyOf: (k: number, j: number) => Geom, sourceAt: (j: number) => Geom) => {
+          const copies: Body[] = [];
+          for (let k = 1; k <= n; k++) {
+            copies.push(...srcIds.flatMap((id, j) => {
+              if (left(k, j)) return [];
+              const b = this.doc.get(id)!;
+              return [withTextOf(this.doc.makeBody(copyOf(k, j), copyName(b), b.kind), b)];
+            }));
+          }
+          // The row is a group: the originals' own group if they share one (a second array → a grid), else a new "Array N".
+          const idSet = new Set(srcIds);
+          const groups = new Set(srcIds.map((id) => this.doc.get(id)!.group));
+          const group = edit ? rec!.group : groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Array");
+          const gone = new Set(edit ? rec!.copies : []);
+          const bodies = this.doc.bodies
+            .filter((b) => !gone.has(b.id))
+            .map((b) => (idSet.has(b.id) ? { ...(sourceMoves ? withShape(b, sourceAt(srcIds.indexOf(b.id))) : b), group } : b));
+          const made: ArrayRecord = {
+            group, sources: srcIds, copies: copies.map((b) => b.id), n: count, gap: typed.gap, total: typed.total, dir, centre: alignCentre, offsets,
+            ...(total > 0 && span ? { span } : {}),
+            ...(st ? { stagger: { axis: st.axis, d: st.half, skip: [...skip] } } : {}),
+          };
+          const arrays = [...this.doc.arrays.filter((r) => r !== rec || !edit), made];
+          this.doc.commit([...bodies, ...copies.map((b) => ({ ...b, group }))], edit ? `Change ${group} ×${count}` : `Array copy ×${count}`, this.doc.guides, this.doc.dimensions, arrays);
+          // The whole row stays selected: Array copy again (e.g. along Y) makes a grid.
+          return {
+            select: [...srcIds, ...copies.map((b) => b.id)],
+            solidMode: true,
+            then: () => {
+              // (Ctrl+Shift+R would move the whole selected row — not repeat this array)
+              this.repeatOps = [];
+              this.repeatCopyIds = "";
+              this.toast(edit ? `${group}: now ${count} in a row` : `${count} in a row (${n} new) — all selected: Array copy again for a grid`);
+            },
+          };
+        };
+        const out = {
           ghost: new Map(),
           placed: preview,
           // Changing an array: its old copies make way for the new ones.
           hide: edit ? [...rec!.copies] : [],
+        };
+        if (srcIds.some((id) => mn.goesNative(this.doc.get(id)!.shape))) {
+          // (kernel=native: each source's copies in one doc-kernel call, their meshes moved from its own)
+          return this.nativeOutcome({
+            ...out,
+            commitAsync: async () => {
+              const version = this.doc.version;
+              // (changing an array: from where its sources started — back — as a step before each copy's own)
+              const pre: mn.Step[] = edit && Math.abs(rec!.offsets[0]) > 1e-12 ? [{ type: "translate", vector: along(rec!.dir >> 1, -rec!.offsets[0]) }] : [];
+              const d0: mn.Step[] = Math.abs(offsets[0]) > 1e-12 ? [{ type: "translate", vector: along(axis, offsets[0]) }] : [];
+              const ks = Array.from({ length: n }, (_, i) => i + 1);
+              const made = await Promise.all(srcIds.map(async (id, j) => {
+                const g = this.doc.get(id)!.shape;
+                if (!mn.goesNative(g)) {
+                  const x = sourcesOf(edit)[j];
+                  return { copies: ks.map((k) => (left(k, j) ? null : translateShape(cloneShape(x.shape), plus(along(axis, offsets[k]), k)))), source: sourceMoves ? placed(x, offsets[0]) : g };
+                }
+                const want = ks.filter((k) => !left(k, j));
+                const chains: mn.Step[][] = want.map((k) => [...pre, { type: "translate", vector: plus(along(axis, offsets[k]), k) }]);
+                const shapes = await ma.copiesOf(g, sourceMoves ? [...chains, [...pre, ...d0]] : chains);
+                const byK = new Map(want.map((k, i) => [k, shapes[i]]));
+                return { copies: ks.map((k) => byK.get(k) ?? null), source: sourceMoves ? shapes[want.length] : g };
+              }));
+              if (this.doc.version !== version) return null;
+              return this.thenAfter(finish((k, j) => made[j].copies[k - 1]!, (j) => made[j].source));
+            },
+          });
+        }
+        return {
+          ...out,
           commit: () => {
             const src = sourcesOf(edit);
-            const copies: Body[] = [];
-            for (let k = 1; k <= n; k++) {
-              copies.push(...src.flatMap((x, j) => {
-                if (left(k, j)) return [];
-                const b = this.doc.get(x.id)!;
-                return [withTextOf(this.doc.makeBody(translateShape(cloneShape(x.shape), plus(along(axis, offsets[k]), k)), copyName(b), b.kind), b)];
-              }));
-            }
-            // The row is a group: the originals' own group if they share one (a second array → a grid), else a new "Array N".
-            const idSet = new Set(srcIds);
-            const groups = new Set(srcIds.map((id) => this.doc.get(id)!.group));
-            const group = edit ? rec!.group : groups.size === 1 && [...groups][0] ? [...groups][0]! : this.newGroupName("Array");
-            const gone = new Set(edit ? rec!.copies : []);
-            const bodies = this.doc.bodies
-              .filter((b) => !gone.has(b.id))
-              .map((b) => (idSet.has(b.id) ? { ...(sourceMoves ? withShape(b, placed(src[srcIds.indexOf(b.id)], offsets[0])) : b), group } : b));
-            const made: ArrayRecord = {
-              group, sources: srcIds, copies: copies.map((b) => b.id), n: count, gap: typed.gap, total: typed.total, dir, centre: alignCentre, offsets,
-              ...(total > 0 && span ? { span } : {}),
-              ...(st ? { stagger: { axis: st.axis, d: st.half, skip: [...skip] } } : {}),
-            };
-            const arrays = [...this.doc.arrays.filter((r) => r !== rec || !edit), made];
-            this.doc.commit([...bodies, ...copies.map((b) => ({ ...b, group }))], edit ? `Change ${group} ×${count}` : `Array copy ×${count}`, this.doc.guides, this.doc.dimensions, arrays);
-            // The whole row stays selected: Array copy again (e.g. along Y) makes a grid.
-            return {
-              select: [...srcIds, ...copies.map((b) => b.id)],
-              solidMode: true,
-              then: () => {
-                // (Ctrl+Shift+R would move the whole selected row — not repeat this array)
-                this.repeatOps = [];
-                this.repeatCopyIds = "";
-                this.toast(edit ? `${group}: now ${count} in a row` : `${count} in a row (${n} new) — all selected: Array copy again for a grid`);
-              },
-            };
+            return finish((k, j) => translateShape(cloneShape(src[j].shape), plus(along(axis, offsets[k]), k)), (j) => placed(src[j], offsets[0]));
           },
         };
       },
@@ -9614,6 +10023,14 @@ export class App implements ToolHost {
   }
 
   private onDocChangeNow(): void {
+    // (kernel=native: the array / circular copies' boxes and probe points asked for now — the Bodies panel, Cut and
+    // linked copies read them synchronously; mainNativeArray)
+    if (nativeBodies() && this.doc.arrays.length) {
+      void ma.prepAsync(this.doc.arrays.flatMap((r) => [...r.sources, ...r.copies]).flatMap((id) => {
+        const b = this.doc.get(id);
+        return b && isNShape(b.shape) ? [b.shape] : [];
+      })).catch((e) => console.warn("array facts:", e));
+    }
     if (this.justLoaded) {
       this.justLoaded = false;
       this.linkArrayCopies();

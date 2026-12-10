@@ -13,7 +13,8 @@ import {
 } from "./kernel";
 import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
-import { boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natRef, natRefs, natShape, nearestOnFaceAt, readerOf, refArg, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
+import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind } from "./agentNative";
+import * as kn from "./kernelApi.gen";
 import { sendFont } from "./toolsNative";
 import type { ShapeRef } from "./shapeRef";
 import { randomCopiesAsync } from "./randomCopies";
@@ -605,6 +606,7 @@ export class Agent {
         if (a.from !== undefined) {
           const src = this.brep(a.from), place = src.kind === "face" ? 0 : (await this.pick(src, a.face ?? "top", "face"))[0];
           if (readerOf(src.shape).faceType(place) !== "PLANE") throw new Error("sketch from: a flat face (face: top, \"+z\" …)");
+          if (makesNatively("faceCopy", "offsetFace", "extrudeFace", "translateShape", "revolveFace")) return this.sketchFromNative(a, src, place, name);
           const fid = this.hashes(src, "face", [place])[0], f0 = findFace(src.shape, fid)!;
           const inset = num(a.inset, "inset", 0);
           face = inset ? offsetFace(src.shape, fid, -inset, !!a.round) : (f0.clone() as Face);
@@ -709,6 +711,35 @@ export class Agent {
     }
   }
 
+  /** create sketch from a flat face in the doc kernel (kernel=native): the face (copied, or its outline moved in), extruded / revolved there. */
+  private async sketchFromNative(a: Args, src: ShapeBody, place: number, name: string | null): Promise<Args> {
+    const solid = (shape: Geom, base: string) => this.added([{ shape, name: name ?? base, kind: "solid", exact: !!name }], `create ${base}`);
+    const inset = num(a.inset, "inset", 0), sr = await refArg(src.shape as Shape);
+    const face = inset ? await natFacts("offsetFace", [sr, place, -inset, !!a.round]) : await natFacts("faceCopy", [sr, place]);
+    const made: ShapeRef[] = [face];
+    try {
+      const fi = face.info.faces[0];
+      if (!fi?.normal || !fi.center) throw new Error("sketch from: a flat face (face: top, \"+z\" …)");
+      const z = unit(fi.normal), c = fi.center, x = unit(Math.abs(z[2]) > 0.9 ? [1, 0, 0] : cross([0, 0, 1], z));
+      const f = { origin: c, x, y: cross(z, x), z } as Frame;
+      if (a.extrude !== undefined) {
+        const d = num(a.extrude, "extrude");
+        const base = a.symmetric ? await natRef("translateShape", [face, mul(f.z, -d / 2)]) : face;
+        made.push(base);
+        return solid(await natShape("extrudeFace", [base, 0, d]), "Solid");
+      }
+      if (a.revolve) {
+        const r = a.revolve as Args, o = p2(r.origin ?? [0, 0], "revolve.origin"), d = p2(r.dir ?? [0, 1], "revolve.dir");
+        const dir = unit(add(mul(f.x, d[0]), mul(f.y, d[1])));
+        return solid(await natShape("revolveFace", [face, 0, on(f, o), dir, num(r.angle, "revolve.angle", 360)]), "Revolve");
+      }
+      made.length = 0;
+      return this.added([{ shape: await asBody(face), name: name ?? "Face", kind: "face", exact: !!name }], "create face");
+    } finally {
+      dropRefs(made);
+    }
+  }
+
   /** create sketch (plane + outline) in the doc kernel: the face (agent.ts sketchFace = rustocc faceFromSegments), extruded / revolved there. */
   private async sketchNative(a: Args, f: Frame, name: string | null): Promise<Args> {
     const solid = (shape: Geom, base: string) => this.added([{ shape, name: name ?? base, kind: "solid", exact: !!name }], `create ${base}`);
@@ -746,6 +777,187 @@ export class Agent {
     }
   }
 
+  /**
+   * edit union / subtract / intersect of solids in the doc kernel (kernel=native): as kernel.ts's way below — nothing
+   * left refused, an invalid result of valid solids refused naming the tool that breaks it — on the doc kernel's shapes
+   * (no text round trip needed: they're its own, flat).
+   */
+  private async booleanNative(op: string, b: ShapeBody, tools: ShapeBody[], validIn: boolean, keep: boolean, label: string): Promise<Args> {
+    const tr = await refArg(b.shape as Shape), trs = await Promise.all(tools.map((t) => refArg(t.shape as Shape)));
+    const s = await natShape("booleanOp", [op, tr, trs]);
+    if (!readerOf(s).faceCount) throw new Error(`${op}: nothing is left — ${op === "intersect" ? "they don't overlap (or OpenCascade missed where they do)" : op === "subtract" ? "the tools cover it all" : "OpenCascade failed"}; nothing changed`);
+    if (validIn && !(await validOf(s))) {
+      let acc = tr, culprit: string | undefined = tools.length > 1 ? undefined : tools[0].name;
+      const made: ShapeRef[] = [];
+      try {
+        for (const [i, tt] of (tools.length > 1 ? trs : []).entries()) {
+          const nx = await natFacts("booleanOp", [op, acc, [tt]]);
+          made.push(nx);
+          if (!nx.info.counts.faces || !(await refValid(nx))) { culprit = tools[i].name; break; }
+          acc = nx;
+        }
+      } finally {
+        dropRefs(made);
+      }
+      throw new Error(`${op}: the result isn't a valid solid${culprit ? ` — "${culprit}" breaks it` : ""}: faces only touching face to face, or edges running exactly along each other (OpenCascade) — overlap them a little (0.1 mm or more, e.g. a rib or rim reaching into the plate it stands on); nothing changed`);
+    }
+    this.doc.commit(this.doc.bodies.filter((x) => keep || !tools.some((t) => t.id === x.id)).map((x) => (x.id === b.id ? withShape(x, s) : x)), `AI: ${label}`);
+    return { changed: this.info(this.doc.get(b.id)!), removed: keep ? [] : tools.map((x) => x.name) };
+  }
+
+  /** edit scrape in the doc kernel (kernel=native): as kernel.ts's way in edit — the pieces kept made bodies, the rest let go of. */
+  private async scrapeNative(a: Args, blade: Wire, route: Wire, targets: ShapeBody[]): Promise<Args> {
+    const made: ShapeRef[] = [];
+    const keep = new Set<ShapeRef>();
+    try {
+      const [bl, ro] = await Promise.all([refArg(blade as unknown as Shape), refArg(route as unknown as Shape)]);
+      const extra: { id: number; p: ShapeRef }[] = [];
+      const cutBy = async (sf: ShapeRef) => {
+        const m = new Map<number, ShapeRef>();
+        extra.length = 0;
+        for (const b of targets) {
+          const pieces = await natRefs("scrapeSplit", [await refArg(b.shape as Shape), sf]);
+          made.push(...pieces);
+          if (pieces.length < 2) continue;
+          const [first, ...more] = a.removeBigger ? pieces.slice(1) : pieces;
+          m.set(b.id, first);
+          if (a.removeBigger) extra.push(...more.map((p) => ({ id: b.id, p })));
+        }
+        return m;
+      };
+      const sf = await natRef("scrapeSurface", [bl, ro]);
+      made.push(sf);
+      let cut = await cutBy(sf);
+      if (!cut.size && targets.length) {
+        const d = Math.max(5, 0.05 * Math.max(...targets.map((b) => { const [lo, hi] = boxOf(b.shape); return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
+        const [b2, r2] = await Promise.all([natRef("extendStraight", [bl, d]), natRef("extendStraight", [ro, d])]);
+        const sf2 = await natRef("scrapeSurface", [b2, r2]);
+        made.push(b2, r2, sf2);
+        cut = await cutBy(sf2);
+      }
+      if (!cut.size) throw new Error("scrape: nothing was cut — the blade must slide right through a solid (it only touches or misses them)");
+      for (const r of [...cut.values(), ...extra.map((x) => x.p)]) keep.add(r);
+      const shapes = new Map(await Promise.all([...cut].map(async ([id, r]) => [id, await asBody(r)] as [number, Geom])));
+      if (extra.length) {
+        const parts = await Promise.all(extra.map(({ p }) => asBody(p)));
+        const bodies = extra.map(({ id }, i) => this.doc.makeBody(parts[i], `${this.doc.get(id)!.name} part`, "solid"));
+        this.doc.commit([...this.doc.bodies.map((x) => (shapes.has(x.id) ? withShape(x, shapes.get(x.id)!) : x)), ...bodies], "AI: scrape");
+        return { changed: [...shapes.keys()].map((id) => this.info(this.doc.get(id)!)), made: bodies.map((b) => this.info(b)) };
+      }
+      this.doc.replaceShapes(shapes, "AI: scrape");
+      return { changed: [...shapes.keys()].map((id) => this.info(this.doc.get(id)!)) };
+    } finally {
+      dropRefs(made.filter((r) => !keep.has(r)));
+    }
+  }
+
+  /** edit emboss in the doc kernel (kernel=native): as kernel.ts's way in edit, the face and panels its shapes. */
+  private async embossNative(a: Args, b: ShapeBody, src: Body | null, height: number, cut: boolean): Promise<Args> {
+    const made: ShapeRef[] = [];
+    try {
+      const target = await refArg(b.shape as Shape);
+      // (the face: a face object's first face, or the outline here — agent.ts sketchFace = faceFromSegments)
+      const face = src ? await natFacts("faceCopy", [await refArg(src.shape as Shape), 0]) : await natFacts("faceFromSegments", [a.plane ?? null, num(a.offset, "offset", 0), a.outline, a.holes ?? null]);
+      made.push(face);
+      const fi = face.info.faces[0];
+      if (!fi?.normal || !fi.center) throw new Error("emboss: the face has no normal");
+      const n = unit(fi.normal);
+      const mode = String(a.mode ?? "project");
+      let panels: ShapeRef[];
+      if (mode === "project") {
+        const dir = a.direction ? vec(a.direction, "direction") : mul(n, -1);
+        panels = await natRefs("embossProject", [target, face, dir, height, cut, a.side !== "both"]);
+      } else if (mode === "wrap") {
+        const c0 = fi.center, at0 = a.at ? vec(a.at, "at") : c0;
+        const rd = readerOf(b.shape as Shape);
+        const cands = a.faces !== undefined ? await this.pick(b, a.faces, "face") : Array.from({ length: rd.faceCount }, (_, i) => i);
+        let best: { f: number; p: V3; dd: number } | null = null;
+        for (const f of cands) {
+          const p = await nearestOnFaceAt(b.shape as Shape, f, at0, () => findFace(b.shape, rd.hash("face", f))!);
+          const dd = p ? Math.hypot(p[0] - at0[0], p[1] - at0[1], p[2] - at0[2]) : Infinity;
+          if (p && (!best || dd < best.dd)) best = { f, p, dd };
+        }
+        if (!best) throw new Error("emboss: no face of the target to wrap onto");
+        panels = await natRefs("curveFacesOnto", [[face], target, best.f, best.p, cut ? 0.01 : height, cut ? height : num(a.sink, "sink", 0.2), num(a.rotate, "rotate", 0)]);
+      } else throw new Error('emboss: mode "project" or "wrap"');
+      made.push(...panels);
+      const keepFace = !!a.keepFace;
+      const rest = this.doc.bodies.filter((x) => keepFace || !src || x.id !== src.id);
+      if (cut || a.join) {
+        const s2 = await natShape("booleanOp", [cut ? "subtract" : "union", target, panels]);
+        this.doc.commit(rest.map((x) => (x.id === b.id ? withShape(x, s2) : x)), `AI: emboss`);
+        return { changed: this.info(this.doc.get(b.id)!), ...(src && !keepFace ? { removed: [src.name] } : {}) };
+      }
+      const nm = typeof a.name === "string" ? a.name : "Emboss";
+      const shapes = await Promise.all(panels.map(asBody));
+      const bodies = shapes.map((x) => this.doc.makeBody(x, nm, "solid")).map((x, i) => (typeof a.name === "string" && i === 0 && !rest.some((r) => r.name.toLowerCase() === nm.toLowerCase()) ? { ...x, name: nm } : x));
+      this.doc.commit([...rest, ...bodies], "AI: emboss");
+      return { made: bodies.map((x) => this.info(x)), ...(src && !keepFace ? { removed: [src.name] } : {}) };
+    } finally {
+      dropRefs(made);
+    }
+  }
+
+  /**
+   * edit fillet / chamfer's one-edge-at-a-time retry in the doc kernel (kernel=native): as kernel.ts's way in edit — each
+   * edge found again by its middle point in the latest result, the rounds that come out valid kept.
+   */
+  private async roundOneByOneNative(b: ShapeBody, op: string, places: number[], r: number, label: string): Promise<Args> {
+    const fn = op === "fillet" ? "filletEdges" : "chamferEdges";
+    const rd = readerOf(b.shape as Shape), marks = places.map((p) => rd.edgeMid(p));
+    const start = await withFacts(await refArg(b.shape as Shape));
+    let cur = start;
+    const failed: V3[] = [], made: ShapeRef[] = [];
+    try {
+      for (const m of marks) {
+        let ed: { p: number; d: number } | null = null;
+        cur.info.edges.forEach((e, p) => {
+          const q = e.mid ?? e.start;
+          if (!q) return;
+          const dd = Math.hypot(q[0] - m[0], q[1] - m[1], q[2] - m[2]);
+          if (!ed || dd < ed.d) ed = { p, d: dd };
+        });
+        const hit = ed as { p: number; d: number } | null;
+        if (!hit || hit.d > 1e-3) { failed.push(m); continue; }
+        try {
+          const next = await natFacts(fn, [cur, [hit.p], r]);
+          made.push(next);
+          if (await refValid(next)) cur = next;
+          else failed.push(m);
+        } catch {
+          failed.push(m);
+        }
+      }
+      if (failed.length === marks.length) throw new Error(`${op}: OpenCascade couldn't round any of the ${marks.length} edges at ${r} mm — try a smaller ${op === "fillet" ? "radius" : "distance"}`);
+      const sh = cur === start ? (b.shape as Shape) : await asBody(cur);
+      return { ...this.changed(b, sh, label), done: marks.length - failed.length, failed: failed.map((p) => ({ middle: p.map(r3) })), note: `all at once failed; ${marks.length - failed.length} of ${marks.length} edges rounded one by one — the failed ones listed by their middle point (try them smaller, or leave them)` };
+    } finally {
+      dropRefs(made);
+    }
+  }
+
+  /**
+   * edit pushpull of several faces of a solid in the doc kernel (kernel=native): one after the other as kernel.ts's way
+   * in edit — each next face the same face in the latest result (rustocc sameFaces, TopoDS IsSame: kernel.ts found it
+   * by its hashCode, which only an unchanged face keeps; else "face not found" as there).
+   */
+  private async pushPullEachNative(b: ShapeBody, picked: number[], d: number): Promise<Shape> {
+    let cur = await refArg(b.shape as Shape), left = picked;
+    const made: ShapeRef[] = [];
+    try {
+      while (left.length) {
+        if (left[0] < 0) throw new Error("face not found");
+        const next = await natRef("pushPull", [cur, left[0], d]);
+        made.push(next);
+        left = left.length > 1 ? await kn.sameFaces(cur, next, left.slice(1)) : [];
+        cur = next;
+      }
+      return await asBody(cur);
+    } finally {
+      dropRefs(made);
+    }
+  }
+
   async edit(a: Args): Promise<Args> {
     const op = String(a.op);
     const label = op;
@@ -763,6 +975,7 @@ export class Agent {
         } catch (e) {
           if (ids.size < 2) throw e;
         }
+        if (makesNatively(op === "fillet" ? "filletEdges" : "chamferEdges", "isValid")) return this.roundOneByOneNative(b, op, places, r, label);
         // All at once failed (OpenCascade often can't round every edge of a shape together): one edge at a time — each
         // found again by its middle point, the edges' numbers change with every round — the ones that work kept, the
         // others named by where they are
@@ -787,7 +1000,8 @@ export class Agent {
         const b = this.brep(a.target), d = num(a.distance, "distance");
         const picked = await this.pick(b, a.face, "face"), ids = this.hashes(b, "face", picked);
         // (kernel=native: one face in the doc kernel — several stay kernel.ts's: each push renumbers the faces)
-        if (picked.length === 1 && makesNatively("extrudeFace", "pushPull")) return this.changed(b, await natShape(b.kind === "face" ? "extrudeFace" : "pushPull", [await refArg(b.shape as Shape), picked[0], d]), label);
+        if ((picked.length === 1 || b.kind === "face") && makesNatively("extrudeFace", "pushPull")) return this.changed(b, await natShape(b.kind === "face" ? "extrudeFace" : "pushPull", [await refArg(b.shape as Shape), picked[0], d]), label);
+        if (makesNatively("pushPull", "sameFaces")) return this.changed(b, await this.pushPullEachNative(b, picked, d), label);
         if (b.kind === "face") return this.changed(b, extrudeFace(b.shape, ids[0], d), label);
         let s = b.shape as Solid;
         for (const id of ids) s = pushPull(s, id, d);
@@ -826,6 +1040,7 @@ export class Agent {
         // (booleanOp works on copies: a failed try inside it changes the solids it was given — a refused result must
         // leave the target as it was, in this step and the undo steps sharing its shape; kept tools likewise)
         const validIn = (await validOf(b.shape as Solid)) && (await Promise.all(tools.map((t) => validOf(t.shape as Solid)))).every(Boolean);
+        if (makesNatively("booleanOp", "isValid")) return this.booleanNative(op, b, tools, validIn, !!a.keepTools, label);
         const text = (x: Body) => serializeShape(x.shape as Solid), back = (t: string) => deserialize(t) as Solid;
         // (the tools as text-round-tripped copies too, always — as the target: shapes built up through a long session (a
         // bottle after split, 8 wrap cuts, a sweep) overflowed the stack inside OpenCascade in the boolean, and broke its
@@ -954,8 +1169,11 @@ export class Agent {
       }
       case "sweep": {
         const p = this.brep(a.profile), path = this.path(a.path);
-        const id = this.hashes(p, "face", await this.pick(p, a.face ?? (isFaceShape(p.shape) ? "all" : undefined), "face"))[0];
-        return this.added([{ shape: sweepFace(p.shape, id, path, !!a.toPath, !!a.round), name: typeof a.name === "string" ? a.name : "Sweep", kind: "solid", exact: typeof a.name === "string" }], label);
+        const place = (await this.pick(p, a.face ?? (isFaceShape(p.shape) ? "all" : undefined), "face"))[0];
+        // (kernel=native: in the doc kernel — the path, a replicad wire, read into it)
+        const swept = makesNatively("sweepFace") ? await natShape("sweepFace", [await refArg(p.shape), place, await refArg(path as unknown as Shape), !!a.toPath, !!a.round])
+          : sweepFace(p.shape, this.hashes(p, "face", [place])[0], path, !!a.toPath, !!a.round);
+        return this.added([{ shape: swept, name: typeof a.name === "string" ? a.name : "Sweep", kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "loft": {
         if (!Array.isArray(a.outlines) || a.outlines.length < 2) throw new Error("loft: outlines — 2 or more closed paths / flat faces, in order (a solid), or 2 or more open paths (a face)");
@@ -966,15 +1184,20 @@ export class Agent {
           throw new Error(`loft: "${b.name}" is a ${b.kind} — give closed paths or flat faces`);
         });
         // (open paths: a face through them — the skin from one curve to the next, to thicken or cut with)
-        if (outs.every((o) => isWire(o as Geom) && !(o as Wire).isClosed))
-          return this.added([{ shape: loftFace(outs as Wire[], !!a.smooth), name: typeof a.name === "string" ? a.name : "Loft face", kind: "face", exact: typeof a.name === "string" }], label);
-        return this.added([{ shape: loftOutlines(outs, !!a.smooth), name: typeof a.name === "string" ? a.name : "Loft", kind: "solid", exact: typeof a.name === "string" }], label);
+        const open = outs.every((o) => isWire(o as Geom) && !(o as Wire).isClosed);
+        // (kernel=native: in the doc kernel — paths read into it, face objects its own)
+        const fn = open ? "loftFace" : "loftOutlines";
+        const lofted = makesNatively(fn) ? await natShape(fn, [await Promise.all(outs.map((o) => refArg(o as Shape))), !!a.smooth])
+          : open ? loftFace(outs as Wire[], !!a.smooth) : loftOutlines(outs, !!a.smooth);
+        if (open) return this.added([{ shape: lofted, name: typeof a.name === "string" ? a.name : "Loft face", kind: "face", exact: typeof a.name === "string" }], label);
+        return this.added([{ shape: lofted, name: typeof a.name === "string" ? a.name : "Loft", kind: "solid", exact: typeof a.name === "string" }], label);
       }
       case "scrape": {
         // As Scrape in the app: the blade slid along the route without turning; each solid it cuts right through split
         // there, the largest piece kept (or only `targets`)
         const blade = this.path(a.blade), route = this.path(a.route);
         const targets = (a.targets === undefined ? this.doc.bodies.filter((b) => b.kind === "solid" && !b.locked) : (Array.isArray(a.targets) ? a.targets : [a.targets]).map((x) => this.solid(x))) as ShapeBody[];
+        if (makesNatively("scrapeSurface", "scrapeSplit", "extendStraight")) return this.scrapeNative(a, blade, route, targets);
         // (removeBigger: the biggest piece taken away, the rest kept — the next biggest the solid, any others new solids)
         const extra: { id: number; p: Solid }[] = [];
         const cutBy = (sf: Shape) => {
@@ -1006,10 +1229,13 @@ export class Agent {
       case "thicken": {
         // Faces: a face object's own, or a solid's faces picked by name / ids
         const b = this.brep(a.target);
-        const faces = this.hashes(b, "face", await this.pick(b, a.faces ?? (b.kind === "face" ? "all" : undefined), "face")).map((id) => findFace(b.shape, id)!).filter(Boolean);
+        const places = await this.pick(b, a.faces ?? (b.kind === "face" ? "all" : undefined), "face");
         const sides = { out: 0, in: 1, both: 2 } as const;
         const side = sides[(a.side as keyof typeof sides) ?? "out"] ?? 0;
-        return this.added(thickenFaces(faces, num(a.thickness, "thickness"), side).map((s) => ({ shape: s, name: typeof a.name === "string" ? a.name : "Thicken", kind: "solid" as const, exact: typeof a.name === "string" })), label);
+        // (kernel=native: in the doc kernel, the faces by place)
+        const thick = makesNatively("thickenFaces") ? await natShapes("thickenFaces", [await refArg(b.shape), places, num(a.thickness, "thickness"), side])
+          : thickenFaces(this.hashes(b, "face", places).map((id) => findFace(b.shape, id)!).filter(Boolean), num(a.thickness, "thickness"), side);
+        return this.added(thick.map((s) => ({ shape: s, name: typeof a.name === "string" ? a.name : "Thicken", kind: "solid" as const, exact: typeof a.name === "string" })), label);
       }
       case "array":
       case "circular": {
@@ -1132,47 +1358,81 @@ export class Agent {
         const tipDeg = a.tip === true ? 118 : a.tip === undefined || a.tip === false ? 0 : num(a.tip, "tip");
         if (tipDeg && !(tipDeg > 30 && tipDeg < 180)) throw new Error("hole: tip is the drill's angle, 30…180° (true: 118°)");
         if (tipDeg && (a.depth === undefined || wall)) throw new Error("hole: tip is for a blind hole — give depth");
-        const tools: Solid[] = [];
+        // (kernel=native: the drills made and cut in the doc kernel — T: kernel.ts's makers, or the doc kernel's rows)
+        const native = makesNatively("makeCylinder", "makeCone", "booleanOp", "solidPieces", "threadCutter", "rotateShape", "translateShape", "bounds");
+        type Tool = Solid | ShapeRef;
+        const made: ShapeRef[] = [];
+        const nr = async (fn: string, args: unknown[]) => {
+          const r = await natRef(fn, args);
+          made.push(r);
+          return r;
+        };
+        const target = native ? await refArg(b.shape as Shape) : null;
+        const T = {
+          cyl: (fr: Frame, at: V3, r: number, h: number): Promise<Tool> => (native ? nr("makeCylinder", [fr, at, r, h]) : Promise.resolve(makeCylinder(fr, at, r, h))),
+          cone: (fr: Frame, at: V3, r1: number, r2: number, h: number): Promise<Tool> => (native ? nr("makeCone", [fr, at, r1, r2, h]) : Promise.resolve(makeCone(fr, at, r1, r2, h))),
+          /** the drill's pieces inside the solid: each one's box */
+          inside: async (cyl: Tool): Promise<[V3, V3][]> => {
+            if (!native) return solidPieces(booleanOp("intersect", b.shape as Solid, [cyl as Solid])).map((x) => x.boundingBox.bounds as [V3, V3]);
+            const pieces = await natRefs("solidPieces", [await nr("booleanOp", ["intersect", target, [cyl]])]);
+            made.push(...pieces);
+            return Promise.all(pieces.map((x) => kn.bounds(x)));
+          },
+          thread: async (size: (typeof METRIC_SIZES)[number], len: number, clearance: number, ang: number, ax: V3, at: V3): Promise<Tool> => {
+            const axis: V3 = Math.hypot(...ax) > 1e-9 ? ax : [1, 0, 0];
+            if (!native) {
+              let cut: Solid = threadCutter({ size, length: len, thread: len, clearance });
+              if (ang > 1e-6) cut = rotateShape(cut, ang, [0, 0, 0], axis);
+              return translateShape(cut, at);
+            }
+            let cut = await nr("threadCutter", [size.name, len, len, clearance, [0, 0, 0]]);
+            if (ang > 1e-6) cut = await nr("rotateShape", [cut, ang, [0, 0, 0], axis]);
+            return nr("translateShape", [cut, at]);
+          },
+        };
+        try {
+        const tools: Tool[] = [];
         for (const p of ats) {
           // (started a little outside the surface: a cut face lying exactly on it is a poor boolean)
           const st = add(p, mul(dir, -lead)), fr = frameAlong(st, dir);
-          let len = depth + lead, cyl: Solid = makeCylinder(fr, st, dia / 2, len);
+          let len = depth + lead, cyl: Tool = await T.cyl(fr, st, dia / 2, len);
           if (wall) {
             // (the long drill's piece inside the solid that starts at the surface: the first wall only)
-            const pieces = solidPieces(booleanOp("intersect", b.shape as Solid, [cyl]));
-            const first = pieces.map((s) => ({ s, k: dot(add(s.boundingBox.center as V3, mul(st, -1)), dir) })).sort((x, y) => x.k - y.k)[0];
+            const boxes = await T.inside(cyl);
+            const first = boxes.map((bx) => ({ bx, k: dot(add([0, 1, 2].map((k) => bx[0][k] + (bx[1][k] - bx[0][k]) / 2) as V3, mul(st, -1)), dir) })).sort((x, y) => x.k - y.k)[0];
             if (!first) throw new Error(`hole: at [${p.map(r3)}] the drill doesn't meet the solid`);
-            const [l2, h2] = first.s.boundingBox.bounds, far = Math.max(...[0, 1, 2, 3, 4, 5, 6, 7].map((m) => dot(add([m & 1 ? h2[0] : l2[0], m & 2 ? h2[1] : l2[1], m & 4 ? h2[2] : l2[2]], mul(st, -1)), dir)));
+            const [l2, h2] = first.bx, far = Math.max(...[0, 1, 2, 3, 4, 5, 6, 7].map((m) => dot(add([m & 1 ? h2[0] : l2[0], m & 2 ? h2[1] : l2[1], m & 4 ? h2[2] : l2[2]], mul(st, -1)), dir)));
             // (the wall's far side, as far as the drill reaches, plus a little: its own cylinder, cleaner than the piece)
             len = Math.min(len, far + 0.2);
-            cyl = makeCylinder(fr, st, dia / 2, len);
+            cyl = await T.cyl(fr, st, dia / 2, len);
           }
           if (thread) {
             // (the thread's cutter turned from +Z onto the hole's direction and moved to its start)
             const z: V3 = [0, 0, 1], ax = cross(z, dir), ang = (Math.acos(Math.max(-1, Math.min(1, dir[2]))) * 180) / Math.PI;
-            let cut: Solid = threadCutter({ size: thread, length: len, thread: len, clearance: num(a.clearance, "clearance", 0.3) });
-            if (ang > 1e-6) cut = rotateShape(cut, ang, [0, 0, 0], Math.hypot(...ax) > 1e-9 ? ax : [1, 0, 0]);
-            tools.push(translateShape(cut, st));
+            tools.push(await T.thread(thread, len, num(a.clearance, "clearance", 0.3), ang, ax, st));
           } else tools.push(cyl);
           if (tipDeg) {
             const half = (tipDeg * Math.PI) / 360, end = add(st, mul(dir, depth + lead));
-            tools.push(makeCone(frameAlong(end, dir), end, dia / 2, 0, dia / 2 / Math.tan(half)));
+            tools.push(await T.cone(frameAlong(end, dir), end, dia / 2, 0, dia / 2 / Math.tan(half)));
           }
           if (a.countersink) {
             const cs = a.countersink as Args, D = num(cs.diameter, "countersink.diameter"), half = (num(cs.angle, "countersink.angle", 90) * Math.PI) / 360;
             if (!(D > dia)) throw new Error("hole: countersink diameter must be more than the hole's");
             const r1 = D / 2 + lead * Math.tan(half);
-            tools.push(makeCone(fr, st, r1, dia / 2, (r1 - dia / 2) / Math.tan(half)));
+            tools.push(await T.cone(fr, st, r1, dia / 2, (r1 - dia / 2) / Math.tan(half)));
           }
           if (a.counterbore) {
             const cb = a.counterbore as Args, D = num(cb.diameter, "counterbore.diameter");
             if (!(D > dia)) throw new Error("hole: counterbore diameter must be more than the hole's");
-            tools.push(makeCylinder(fr, st, D / 2, num(cb.depth, "counterbore.depth") + lead));
+            tools.push(await T.cyl(fr, st, D / 2, num(cb.depth, "counterbore.depth") + lead));
           }
         }
-        const s2 = booleanOp("subtract", b.shape as Solid, tools);
-        if (!s2.faces.length) throw new Error("hole: nothing would be left");
+        const s2: Shape = native ? await natShape("booleanOp", ["subtract", target, tools]) : booleanOp("subtract", b.shape as Solid, tools as Solid[]);
+        if (!readerOf(s2).faceCount) throw new Error("hole: nothing would be left");
         return { ...this.changed(b, s2, label), holes: ats.length, diameter: r3(dia), ...(fit ? { thread: String(a.thread).toUpperCase(), fit } : {}) };
+        } finally {
+          dropRefs(made);
+        }
       }
       case "offset": {
         // The whole solid grown (> 0) / shrunk (< 0) square to its faces — a fit's clearance, glass standing clear of a body
@@ -1189,8 +1449,10 @@ export class Agent {
         if (a.face !== undefined) {
           src = this.brep(a.face);
           if (src.kind !== "face") throw new Error(`emboss: "${src.name}" is a solid — give a flat face object (create sketch without extrude, or trace)`);
-          face = src.shape.faces[0];
-        } else face = sketchFace(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, a.holes);
+        }
+        if (makesNatively("faceCopy", "faceFromSegments", "embossProject", "curveFacesOnto", "booleanOp")) return this.embossNative(a, b, src, height, cut);
+        if (src) face = (src.shape as Shape).faces[0];
+        else face = sketchFace(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, a.holes);
         const n = unit(face.normalAt().toTuple() as V3);
         const mode = String(a.mode ?? "project");
         let panels: Solid[];
@@ -1230,7 +1492,12 @@ export class Agent {
         if (a.face !== undefined) {
           const f = this.body(a.face), b = this.solid(a.target);
           if (f.kind !== "face") throw new Error(`split: face — "${f.name}" is a ${f.kind}, give a face object (e.g. edit loft through open paths)`);
-          const pieces = scrapeSplit(b.shape as Solid, f.shape as Shape);
+          // (kernel=native: in the doc kernel — the pieces made bodies, or let go of)
+          const pieces: Geom[] = makesNatively("scrapeSplit") ? await (async () => {
+            const refs = await natRefs("scrapeSplit", [await refArg(b.shape as Shape), await refArg(f.shape as Shape)]);
+            if (refs.length < 2) return dropRefs(refs), [];
+            return Promise.all(refs.map(asBody));
+          })() : scrapeSplit(b.shape as Solid, f.shape as Shape);
           if (pieces.length < 2) throw new Error(`split: "${f.name}" doesn't cut right through "${b.name}" — its edge ends inside (or it misses): make it bigger`);
           const [big, ...rest] = pieces;
           const parts = rest.map((p, i) => ({ ...this.doc.makeBody(p, `${b.name} part`, "solid"), ...(i === 0 && typeof a.name === "string" ? { name: a.name } : {}) }) as Body);
@@ -1247,7 +1514,12 @@ export class Agent {
           return { changed: this.info(this.doc.get(mb.id)!), made: [this.info(part)] };
         }
         const b = this.solid(a.target), point = vec(a.point ?? [0, 0, 0], "point"), normal = vec(a.normal ?? [0, 0, 1], "normal");
-        const { above, below } = splitByPlane(b.shape as Solid, point, normal);
+        // (kernel=native: in the doc kernel, both sides made as bodies are)
+        const { above, below } = makesNatively("splitByPlane") ? await (async () => {
+          const r = await natMadeAny<{ above: ShapeRef | null; below: ShapeRef | null }>("splitByPlane", [await refArg(b.shape as Shape), point, normal]);
+          if (!r.above || !r.below) return dropRefs([r.above, r.below]), { above: null, below: null };
+          return { above: await asBody(r.above), below: await asBody(r.below) };
+        })() : splitByPlane(b.shape as Solid, point, normal);
         if (!above || !below) throw new Error("split: the plane doesn't cut through it");
         const part = this.doc.makeBody(above, `${b.name} part`, "solid");
         this.doc.commit([...this.doc.bodies.map((x) => (x.id === b.id ? withShape(x, below) : x)), part], "AI: split");
@@ -1528,11 +1800,26 @@ export class Agent {
         const s = b.shape as Solid, [lo, hi] = boxOf(s), issues: string[] = [];
         // (separate pieces all on the bed are fine — letters of a text; one not reaching down to the rest's bed floats)
         // (each floating piece told by its size and centre — a sliver left between two cuts, found without sections)
-        const pieces = solidPieces(s), floats = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05);
-        const where = floats.map((x) => {
-          const [l, h] = x.boundingBox.bounds;
-          return { size: [0, 1, 2].map((k) => r3(h[k] - l[k])), center: [0, 1, 2].map((k) => r3((l[k] + h[k]) / 2)), volume: r3(solidVolume(x)) };
-        }).sort((p, q) => q.volume - p.volume);
+        // (kernel=native: the pieces in the doc kernel — their boxes, the floating ones' volumes — then let go of)
+        const { pieces, where } = makesNatively("solidPieces", "bounds", "solidVolume") ? await (async () => {
+          const refs = await natRefs("solidPieces", [await refArg(s)]);
+          try {
+            const boxes = await Promise.all(refs.map((x) => kn.bounds(x)));
+            const fl = refs.map((x, i) => ({ x, bx: boxes[i] })).filter((p) => p.bx[0][2] > lo[2] + 0.05);
+            const vols = await Promise.all(fl.map((p) => kn.solidVolume(p.x)));
+            return { pieces: refs, where: fl.map(({ bx: [l, h] }, i) => ({ size: [0, 1, 2].map((k) => r3(h[k] - l[k])), center: [0, 1, 2].map((k) => r3((l[k] + h[k]) / 2)), volume: r3(vols[i]) })).sort((p, q) => q.volume - p.volume) };
+          } finally {
+            dropRefs(refs);
+          }
+        })() : (() => {
+          const pieces = solidPieces(s), floats = pieces.filter((x) => x.boundingBox.bounds[0][2] > lo[2] + 0.05);
+          const where = floats.map((x) => {
+            const [l, h] = x.boundingBox.bounds;
+            return { size: [0, 1, 2].map((k) => r3(h[k] - l[k])), center: [0, 1, 2].map((k) => r3((l[k] + h[k]) / 2)), volume: r3(solidVolume(x)) };
+          }).sort((p, q) => q.volume - p.volume);
+          return { pieces, where };
+        })();
+        const floats = where;
         if (!(await validOf(s))) issues.push("not a valid solid");
         if (floats.length) {
           const tell = where.slice(0, 4).map((w) => `${w.size.join(" × ")} at (${w.center.join(", ")})`).join("; ");
@@ -1697,6 +1984,24 @@ export class Agent {
     const segs = smoothLoop(pts);
     if (output === "path") return { ...this.added([{ shape: sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
     if (output !== "face") throw new Error('trace: output "face", "path" or "top"');
+    if (makesNatively("sketchFaces", "translateShape", "extrudeFace")) {
+      // (kernel=native: the face, and its extrusion, in the doc kernel)
+      const faces = await natRefs("sketchFaces", [{ kind: "path", segs: segs.map(seg3) }, [], normal]);
+      const made: ShapeRef[] = [...faces];
+      try {
+        if (!faces.length) throw new Error("trace: no face from the outline");
+        if (a.extrude !== undefined) {
+          const dd = num(a.extrude, "extrude");
+          const base = a.symmetric ? await natRef("translateShape", [faces[0], mul(normal, -dd / 2)]) : faces[0];
+          made.push(base);
+          return { ...this.added([{ shape: await natShape("extrudeFace", [base, 0, dd]), name: name ?? "Trace", kind: "solid", exact: !!name }], "trace"), ...report };
+        }
+        made.shift();
+        return { ...this.added([{ shape: await asBody(faces[0]), name: name ?? "Trace", kind: "face", exact: !!name }], "trace"), ...report };
+      } finally {
+        dropRefs(made);
+      }
+    }
     let face = sketchFaces({ kind: "path", segs: segs.map(seg3) }, [], normal)[0];
     if (a.extrude !== undefined) {
       const dd = num(a.extrude, "extrude");
@@ -1711,7 +2016,7 @@ export class Agent {
    * `axis` at `at`, with their size (u, v: the other two axes in order — x: Y, Z; y: X, Z; z: X, Y), area, and at each
    * of `levels` (v) the spans across (u) — e.g. a cabin's width at several heights, to compare with a trace.
    */
-  section(a: Args): Args {
+  async section(a: Args): Promise<Args> {
     const axis = String(a.axis ?? "x"), k = "xyz".indexOf(axis);
     if (k < 0) throw new Error('section: axis "x", "y" or "z"');
     const at = num(a.at, "at"), [ku, kv] = k === 0 ? [1, 2] : k === 1 ? [0, 2] : [0, 1];
@@ -1732,6 +2037,20 @@ export class Agent {
           name: b.name, area: r3(area),
           across: [r3(Math.min(...us)), r3(Math.max(...us))], up: [r3(Math.min(...vs)), r3(Math.max(...vs))],
           ...(Array.isArray(a.levels) ? { spans: spansOf(lines, a.levels.map((x) => num(x, "levels"))) } : {}),
+        });
+        continue;
+      }
+      if (makesNatively("sectionCut")) {
+        // (kernel=native: the cut, its flat faces and their edges' points read in the doc kernel — rustocc sectionCut)
+        const r = await kn.sectionCut(await refArg((b as ShapeBody).shape as Shape), k, at);
+        if (!r) continue;
+        const pieces: [P2, P2][] = [];
+        for (const l of r.lines) for (let i = 1; i < l.length; i++) pieces.push([l[i - 1], l[i]]);
+        const us = pieces.flatMap((s) => [s[0][0], s[1][0]]), vs = pieces.flatMap((s) => [s[0][1], s[1][1]]);
+        out.push({
+          name: b.name, area: r3(r.area),
+          across: [r3(Math.min(...us)), r3(Math.max(...us))], up: [r3(Math.min(...vs)), r3(Math.max(...vs))],
+          ...(Array.isArray(a.levels) ? { spans: spansOf(pieces, a.levels.map((x) => num(x, "levels"))) } : {}),
         });
         continue;
       }
@@ -2035,7 +2354,7 @@ export class Agent {
       case "check": return this.check(a);
       case "trace": return await this.trace(a);
       case "look": return await this.look(a);
-      case "section": return this.section(a);
+      case "section": return await this.section(a);
       case "save": return await this.save(a);
       case "open": return await this.open(a);
       case "new": return this.newModel(a);

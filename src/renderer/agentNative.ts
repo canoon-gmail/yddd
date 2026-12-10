@@ -10,9 +10,9 @@
 import type { Edge, Face } from "replicad";
 import { faceSegments, isValidShape, listHoles, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, type Shape, type Solid, type V3 } from "./kernel";
 import { measureArea, measureDistanceBetween } from "replicad";
-import { call, isNative, twinView, whenFull } from "./kernelClient";
+import { call, info, isNative, mesh, twinView, whenFull } from "./kernelClient";
 import { makesNatively, nativeMade, nativeMadeAll } from "./macrosNative";
-import { drop, refFor } from "./mainNative";
+import { drop, nshape, refFor } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import type { ShapeRef } from "./shapeRef";
 
@@ -286,4 +286,20 @@ export const dropRefs = (refs: (ShapeRef | null | undefined)[]): void => drop(re
 /** A ShapeRef row result (not a body yet). */
 export const natRef = (fn: string, args: unknown[]): Promise<ShapeRef> => call<ShapeRef>(fn, args, { mesh: "none", info: null });
 export const natRefs = (fn: string, args: unknown[]): Promise<ShapeRef[]> => call<ShapeRef[]>(fn, args, { mesh: "none", info: null });
+/** A row's result with full facts and no mesh / BREP text (an intermediate whose faces, box … are read: emboss's face). */
+export const natFacts = (fn: string, args: unknown[]): Promise<ShapeRef> => call<ShapeRef>(fn, args, { mesh: "none", info: "full", brep: false });
+/** A row's result holding ShapeRefs (splitByPlane's { above, below }) made as bodies would be: meshes, full facts, BREP texts. */
+export const natMadeAny = <T>(fn: string, args: unknown[]): Promise<T> => call<T>(fn, args, { mesh: "auto", info: "full" });
+/**
+ * A doc-kernel shape made without its mesh / facts (natRef: a piece that may be thrown away) as a body's shape: its
+ * display mesh and full facts asked for first, then its BREP text (mainNative nshape). A natMadeAny result: as it is.
+ */
+export async function asBody(ref: ShapeRef): Promise<Shape> {
+  await Promise.all([ref.root.mesh ? null : mesh(ref), info(ref)]);
+  return nshape(ref);
+}
+/** A doc-kernel shape with its full facts here. */
+export const withFacts = async (ref: ShapeRef): Promise<ShapeRef> => (await info(ref), ref.root);
+/** kernel.ts isValidShape of a doc-kernel shape. */
+export const refValid = (ref: ShapeRef): Promise<boolean> => kn.isValid(ref);
 export { makesNatively };

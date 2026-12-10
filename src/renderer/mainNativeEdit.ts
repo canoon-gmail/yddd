@@ -10,14 +10,15 @@
  * face, the handles' axes) are asked for once before the panel opens (`*Async`) and then read from the cache
  * (`cached*`: undefined while not asked for yet). Callers check mainNativeOps `goesNative` first.
  */
-import type { Shape, V3 } from "./kernel";
+import type { Shape, TextSource, V3 } from "./kernel";
 import { call, mesh } from "./kernelClient";
-import { bodyWant, idAt, isNShape, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
+import { bodyWant, drop, idAt, isNShape, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
+import { nativeTextFaces, withTexts } from "./toolsNative";
 import { timed } from "./mainNativeOps";
 import type { ShapeRef } from "./shapeRef";
 
 /** Places of the ids on a body shape (throws if one isn't on it any more). */
-function places(s: Shape, kind: "face" | "edge", ids: Iterable<number>): number[] {
+export function places(s: Shape, kind: "face" | "edge", ids: Iterable<number>): number[] {
   return [...ids].map((id) => {
     const p = placeOf(s, kind, id);
     if (p < 0) throw new Error(`that ${kind} isn't there any more`);
@@ -26,7 +27,7 @@ function places(s: Shape, kind: "face" | "edge", ids: Iterable<number>): number[
 }
 
 /** A made shape as a body shape: kept (BREP text fetched — Apply) or a preview (drawn only). */
-async function asBody(r: ShapeRef, keep: boolean): Promise<Shape> {
+export async function asBody(r: ShapeRef, keep: boolean): Promise<Shape> {
   if (keep) return nshape(r);
   // (a heavy preview's quick stand-in mesh would need the replicad shape to draw a real one — which it hasn't the text
   // for: a "preview" quality mesh instead, asked for now)
@@ -35,7 +36,7 @@ async function asBody(r: ShapeRef, keep: boolean): Promise<Shape> {
 }
 
 /** Want for a result about `faces` big: kept — bodyWant (its BREP text in the reply); a preview — no text. */
-const wantFor = (faces: number, keep: boolean) => bodyWant(faces, "auto", keep);
+export const wantFor = (faces: number, keep: boolean) => bodyWant(faces, "auto", keep);
 
 /** A preview stand-in kept after all (Apply took the preview's shape): its BREP text fetched first. */
 export async function withText(s: Shape): Promise<Shape> {
@@ -215,4 +216,43 @@ export const cutBody = (shape: Shape, point: V3, normal: V3, loose: boolean): Pr
     const r = await call<{ above: ShapeRef[] | null; below: ShapeRef[] | null }>("cutBody", [src, point, normal, loose], bodyWant(src.info.counts.faces));
     const side = async (x: ShapeRef[] | null) => (x ? Promise.all(x.map((p) => nshape(p))) : null);
     return { above: await side(r.above), below: await side(r.below) };
+  });
+
+// ---------------------------------------------------------------- text letters made again
+
+/**
+ * kernel.ts textLetters natively: the text's letters (toolsNative nativeTextFaces — the makeTextFaces row, kernel::text,
+ * Legacy shaping; a system font sent first) each pushed `push` along frame.z (the extrudeFace row) — kernel::text
+ * text_letters' steps. null: not natively (kernel=wasm, or flat letters turned over: no row for that) — kernel.ts then.
+ */
+export async function textLettersNative(src: TextSource, push: number | null, flip: boolean): Promise<Shape[] | null> {
+  if (flip && push === null) return null;
+  const faces = nativeTextFaces({ text: src.text, o: { height: src.height, align: src.align, lineSpacing: src.lineSpacing, letterSpacing: src.letterSpacing, font: src.font }, frame: src.frame, anchor: src.frame.origin, curved: null });
+  if (!faces) return null;
+  return timed("textLetters", async () => {
+    const fs = await faces;
+    if (push === null) return withTexts(fs);
+    const out = await Promise.all(fs.map(async (f) => nshape(await call<ShapeRef>("extrudeFace", [nativeView(f)!, 0, push], bodyWant(3)))));
+    drop(fs.map((f) => nativeView(f)));
+    return out;
+  });
+}
+
+// ---------------------------------------------------------------- revolve
+
+/**
+ * kernel.ts revolveFace (the face by id, axis: origin + dir), joined to `joinTo` (booleanOp union: main.ts
+ * profileOutcome's join) if given — as the background kernel's "revolve" job, in the doc kernel. A preview unless `keep`.
+ */
+export const revolved = (shape: Shape, faceId: number, axis: { origin: V3; dir: V3 }, angle: number, joinTo: Shape | null, keep: boolean): Promise<Shape> =>
+  timed(keep ? "revolve" : "revolve preview", async () => {
+    const src = await refFor(shape), p = places(shape, "face", [faceId])[0];
+    if (!joinTo) return asBody(await call<ShapeRef>("revolveFace", [src, p, axis.origin, axis.dir, angle], wantFor(8, keep)), keep);
+    const solid = await call<ShapeRef>("revolveFace", [src, p, axis.origin, axis.dir, angle], { mesh: "none", info: null });
+    try {
+      const target = await refFor(joinTo);
+      return await asBody(await call<ShapeRef>("booleanOp", ["union", target, [solid]], wantFor(target.info.counts.faces + 8, keep)), keep);
+    } finally {
+      drop([solid]);
+    }
   });

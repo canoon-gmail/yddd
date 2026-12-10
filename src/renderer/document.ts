@@ -342,12 +342,12 @@ export class Doc {
   }
 
   /** Fold a change into the last undo step (e.g. placing a fresh copy right after Duplicate). */
-  amend(next: Snapshot): void {
-    if (!this.undoStack.length) return this.commit(next, "Edit");
+  amend(next: Snapshot, arrays: readonly ArrayRecord[] = this.arrayList): void {
+    if (!this.undoStack.length) return this.commit(next, "Edit", this.guideList, this.dimList, arrays);
     next = this.followed(next, "Edit");
     this.redoStack = [];
     this.dimList = this.relinked(this.dimList, next);
-    this.arrayList = liveArrays(this.arrayList, next);
+    this.arrayList = liveArrays(arrays, next);
     this.lookMap = liveLooks(this.lookMap, next);
     this.snapshot = next;
     this.dirty = true;
