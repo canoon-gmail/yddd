@@ -185,6 +185,13 @@ body.pro .op-help, body.pro #measure-panel .tip, body.pro #measure-panel .intro 
 .ol-group.hidden .ol-name { opacity: 0.45; }
 /* dragging rows into / out of a group: where they'll go */
 .ol-row.drop-before, .ol-group.drop-before { box-shadow: inset 0 2px 0 var(--accent-2); }
+/* Bodies panel drag: our own small see-through label beside the cursor (main.ts olGhostStart), the browser's image blank */
+#ol-drag-blank { position: fixed; left: -10px; top: -10px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+#ol-ghost {
+  position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none; max-width: 220px;
+  padding: 2px 8px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: var(--text); background: rgba(45, 48, 53, 0.72); border: 1px solid var(--accent-2); border-radius: 10px;
+}
 .ol-row.drop-after { box-shadow: inset 0 -2px 0 var(--accent-2); }
 .ol-group.drop-into { outline: 1px dashed var(--accent-2); outline-offset: -1px; }
 .ol-caret { width: 16px; background: none; border: none; color: var(--muted); cursor: pointer; padding: 0; font-size: 11px; }

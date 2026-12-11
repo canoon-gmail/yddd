@@ -10742,6 +10742,39 @@ export class App implements ToolHost {
   private olDragGroup: string | null = null;
   /** A Kept row being dragged (its objects' places in kept — a group: all of them). */
   private olDragKept: number[] | null = null;
+
+  /**
+   * The Bodies panel's drag label: small, see-through, to the right of the cursor — instead of the browser's own drag
+   * image (WebKitGTK, the Tauri build: a big opaque copy of the row that hid the rows and the drop line below it).
+   */
+  private olGhostStart(e: DragEvent, label: string): void {
+    let blank = document.getElementById("ol-drag-blank");
+    if (!blank) {
+      blank = document.createElement("div");
+      blank.id = "ol-drag-blank"; // (the browser's image: nothing to see)
+      document.body.appendChild(blank);
+    }
+    e.dataTransfer!.setDragImage(blank, 0, 0);
+    document.getElementById("ol-ghost")?.remove();
+    const ghost = document.createElement("div");
+    ghost.id = "ol-ghost";
+    ghost.textContent = label;
+    document.body.appendChild(ghost);
+    const at = (x: number, y: number) => {
+      if (x || y) ghost.style.transform = `translate(${x + 16}px, ${y - 10}px)`;
+    };
+    at(e.clientX, e.clientY);
+    const move = (ev: DragEvent) => at(ev.clientX, ev.clientY);
+    const end = () => {
+      ghost.remove();
+      document.removeEventListener("dragover", move, true);
+      document.removeEventListener("dragend", end, true);
+      document.removeEventListener("drop", end, true);
+    };
+    document.addEventListener("dragover", move, true);
+    document.addEventListener("dragend", end, true);
+    document.addEventListener("drop", end, true);
+  }
   private olKeptHead: HTMLElement | null = null;
   private olKeptRows = new Map<Body, { row: HTMLElement; html: string }>();
 
@@ -11060,6 +11093,8 @@ export class App implements ToolHost {
           this.olDragKept = kr.dataset.kept!.split(",").map(Number);
           e.dataTransfer.effectAllowed = "move";
           e.dataTransfer.setData("text/plain", this.kept[this.olDragKept[0]]?.name ?? "");
+          const n = this.olDragKept.length;
+          this.olGhostStart(e, `${this.kept[this.olDragKept[0]]?.name ?? ""}${n > 1 ? ` +${n - 1}` : ""}`);
           return;
         }
         // (a group's header: the whole group — e.g. into Kept, or next to a row)
@@ -11069,7 +11104,9 @@ export class App implements ToolHost {
           this.olDragIds = this.doc.bodies.filter((x) => this.olGroupOf(x) === g).map((x) => x.id);
           this.olDragGroup = g;
           e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", isAutoGroup(g) ? (g === AUTO_PATHS ? "Paths" : "Pictures") : g);
+          const gname = isAutoGroup(g) ? (g === AUTO_PATHS ? "Paths" : "Pictures") : g;
+          e.dataTransfer.setData("text/plain", gname);
+          this.olGhostStart(e, `${gname} (${this.olDragIds.length})`);
           return;
         }
         const b = bodyOf(e);
@@ -11079,6 +11116,8 @@ export class App implements ToolHost {
         this.olDragIds = sel.includes(b.id) ? this.doc.bodies.filter((x) => sel.includes(x.id)).map((x) => x.id) : [b.id];
         e.dataTransfer.effectAllowed = "move";
         e.dataTransfer.setData("text/plain", this.olDragIds.map((id) => this.doc.get(id)?.name ?? "").join(", "));
+        const n = this.olDragIds.length;
+        this.olGhostStart(e, `${this.doc.get(this.olDragIds[0])?.name ?? ""}${n > 1 ? ` +${n - 1}` : ""}`);
       });
       panel.addEventListener("dragover", (e) => {
         if (!this.olDragIds && this.olDragKept === null) return;
