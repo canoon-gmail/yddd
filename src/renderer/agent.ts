@@ -999,6 +999,8 @@ export class Agent {
       }
       case "pushpull": {
         const b = this.brep(a.target), d = num(a.distance, "distance");
+        // (as the app: pictures stay flat — move / rotate / scale them)
+        if (b.picture) throw new Error(`pushpull: "${b.name}" is a picture — pictures stay flat: move, rotate or scale them (Push/Pull works on faces and flat face objects)`);
         const picked = await this.pick(b, a.face, "face"), ids = this.hashes(b, "face", picked);
         // (kernel=native: one face in the doc kernel — several stay kernel.ts's: each push renumbers the faces)
         if ((picked.length === 1 || b.kind === "face") && makesNatively("extrudeFace", "pushPull")) return this.changed(b, await natShape(b.kind === "face" ? "extrudeFace" : "pushPull", [await refArg(b.shape as Shape), picked[0], d]), label);

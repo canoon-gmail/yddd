@@ -66,6 +66,8 @@ export async function mainSelftest(app: any, out: string): Promise<void> {
 async function runMode(app: any, out: string): Promise<void> {
   if (out.startsWith("bg")) return bgJobs(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("extend")) return extendPathCheck(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("picture")) return pictureCheck(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("shell")) return shellCheck(app, Number(out.slice(5) || 8)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out === "probe") return probe(app);
   if (out === "bench") return bench(app);
   if (out === "editbench") return editBench(app).catch((e) => log(`FAIL ${e?.message ?? e}`));
@@ -1148,4 +1150,73 @@ async function extendPathCheck(app: any): Promise<void> {
   const after = app.doc.bodies.find((b: any) => b.id === path.id) ?? app.doc.bodies.find((b: any) => b.name === path.name);
   log(`extend: after ${after ? len(after) : "?"} mm (want +10), undo label "${app.doc.undoLabel ?? ""}"`);
   log("extend: done");
+}
+
+
+/**
+ * Mode `shell<place>`: the open file's first solid shelled through the Shell panel (thickness 5) with the face at that
+ * place (default 8) opened — what the app does over time (busy, op panel, selection, toasts) — a user saw it go on and on.
+ */
+async function shellCheck(app: any, place: number): Promise<void> {
+  for (let k = 0; k < 300 && !app.doc.bodies.length; k++) await sleep(100);
+  await sleep(2000);
+  const b = app.doc.bodies.find((x: any) => x.kind === "solid");
+  if (!b) return log("shell: no solid");
+  const { idAt } = await import("./mainNative");
+  const fid = idAt(b.shape, "face", place);
+  app.setMode("face");
+  app.setSelection([{ kind: "face", body: b.id, id: fid }]);
+  const toasts: string[] = [];
+  const orig = app.toast.bind(app);
+  app.toast = (m: string, k?: string) => (toasts.push(`${k ?? "info"}: ${m}`), orig(m, k));
+  const t0 = performance.now();
+  const at = () => `${Math.round(performance.now() - t0)} ms`;
+  app.opShell();
+  for (let k = 0; k < 300 && !app.op; k++) await sleep(10);
+  if (!app.op) return log(`shell: no panel (${toasts.join(" | ")})`);
+  const t = app.op.inputs.find((i: any) => i.dataset.key === "t");
+  t.value = "5";
+  t.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(500);
+  log(`shell: panel open, applying at ${at()}`);
+  let settled = false;
+  void app.applyOpWhenReady().then(() => (settled = true), (e: any) => ((settled = true), log(`shell: apply threw ${e?.message ?? e} at ${at()}`)));
+  for (let s = 0; s < 120; s++) {
+    await sleep(1000);
+    if (s % 5 === 4 || settled) log(`shell: ${at()} busy ${!!app.busyNow} op ${app.op ? app.op.def?.title ?? "open" : "none"} sel ${app.selection.length} ${app.mode} toasts ${toasts.length}`);
+    if (settled && !app.busyNow) break;
+  }
+  log(`shell: toasts: ${toasts.join(" | ") || "none"}`);
+  log("shell: done");
+}
+
+
+/** Mode `picture`: the first picture selected (as a click would), then Push/Pull — what opens, and whether Move started. */
+async function pictureCheck(app: any): Promise<void> {
+  for (let k = 0; k < 300 && !app.doc.bodies.length; k++) await sleep(100);
+  await sleep(2000);
+  const p = app.doc.bodies.find((b: any) => b.picture);
+  if (!p) return log("picture: none in the file");
+  const toasts: string[] = [];
+  const orig = app.toast.bind(app);
+  app.toast = (m: string, k?: string) => (toasts.push(`${k ?? "info"}: ${m}`), orig(m, k));
+  log(`picture: "${p.name}" kind ${p.kind} native ${!!(p.shape as any)?.__nshape || typeof (p.shape as any)?.faces} xf before ${app.xf ? app.xf.mode : "none"}`);
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: p.id, id: 0 }]);
+  await sleep(300);
+  log(`picture: selected — xf ${app.xf ? app.xf.mode : "none"} (want translate: pictures bring up the move gizmo), op ${app.op ? "open" : "none"}`);
+  // (back to a solid: the gizmo a picture brought up goes)
+  const solid = app.doc.bodies.find((b: any) => b.kind === "solid");
+  if (solid) {
+    app.setSelection([{ kind: "body", body: solid.id, id: 0 }]);
+    await sleep(200);
+    log(`picture: a solid selected after — xf ${app.xf ? app.xf.mode : "none"} (want none)`);
+    app.setSelection([{ kind: "body", body: p.id, id: 0 }]);
+    await sleep(200);
+  }
+  app.opPushPull();
+  for (let k = 0; k < 200 && !app.op; k++) await sleep(10);
+  await sleep(500);
+  log(`picture: after Push/Pull (want refused) — op ${app.op ? (app.op.def?.title ?? "open") : "none"}, toasts ${toasts.join(" | ") || "none"}`);
+  log("picture: done");
 }

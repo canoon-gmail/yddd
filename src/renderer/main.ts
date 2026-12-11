@@ -416,6 +416,8 @@ export class App implements ToolHost {
   /** Move/rotate gizmo session; with `edges` it moves those edges (reshaping their solids) instead of whole bodies. */
   /** The move / rotate gizmo session; `frame`: a move along turned axes (G / Shift+G on a round or slanted edge: Z along its circle's axis / along the edge). */
   private xf: { mode: "translate" | "rotate"; ids: number[]; pivot?: V3; frame?: GizmoFrame; edges?: SelItem[]; guide?: number } | null = null;
+  /** The move gizmo came up by itself for a picture selected (see setSelection): it goes again when something else is. */
+  private xfForPictures = false;
   /** Latest edge-move drag offset waiting for its (once per frame) preview. */
   private edgePreview: V3 | null = null;
   /**
@@ -1277,9 +1279,22 @@ export class App implements ToolHost {
       else this.stopTransform();
     } else if (this.xf) {
       const ids = this.selectedBodyIds();
-      if (ids.length) this.startTransform(this.xf.mode, true);
+      // (the gizmo a picture brought up: gone when the selection isn't only pictures any more)
+      if (this.xfForPictures && !this.onlyPicturesSelected()) {
+        this.xfForPictures = false;
+        this.stopTransform();
+      } else if (ids.length) this.startTransform(this.xf.mode, true);
       else this.stopTransform();
+    } else if (!this.op && !this.tool && this.onlyPicturesSelected()) {
+      // Pictures are placed, not modelled: selected, the move gizmo comes up at once (its own move session)
+      this.startTransform("translate");
+      this.xfForPictures = !!this.xf;
     }
+  }
+
+  /** The selection is only pictures (selected whole — a picture always is). */
+  private onlyPicturesSelected(): boolean {
+    return this.selection.length > 0 && this.selection.every((s) => s.kind === "body" && !!this.doc.get(s.body)?.picture);
   }
 
   selectedBodyIds(): number[] {
@@ -2792,6 +2807,8 @@ export class App implements ToolHost {
       return;
     }
     const { bodyId, faceId } = target;
+    const pic = this.doc.get(bodyId);
+    if (pic?.picture) return this.toast(`Push/Pull: "${pic.name}" is a picture — pictures stay flat: move, rotate or scale them (Push/Pull works on faces and flat face objects)`, "error");
     const body = this.shapeBody(bodyId, "Push/Pull");
     if (!body) return;
     // (kernel=native: the face's axis asked for first — the handle; the faces it moves (the instant preview) and the depth
@@ -3351,6 +3368,7 @@ export class App implements ToolHost {
     for (const s of this.selection) {
       const b = this.doc.get(s.body);
       if (!b) continue;
+      if (b.picture) return this.toast(`Push/Pull: "${b.name}" is a picture — pictures stay flat: move, rotate or scale them (Push/Pull works on faces and flat face objects)`, "error");
       if (b.kind === "face") {
         if (!flats.includes(b)) flats.push(b);
       } else if (s.kind === "face") {
@@ -8690,6 +8708,7 @@ export class App implements ToolHost {
   }
 
   private stopTransform(): void {
+    this.xfForPictures = false;
     if (!this.xf) return;
     if (this.xf.edges) {
       this.edgePreview = null;
