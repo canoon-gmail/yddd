@@ -80,8 +80,17 @@ function launch() {
   return starting;
 }
 
-// (the YDDD answered last: another one taking the agent port — a second window, a restart — is told to the agent)
+// (the YDDD answered last: another one taking the agent port — a second window, a restart — is told to the agent; the
+// command line keeps it in a file between its one-call runs)
+const LAST_FILE = join(homedir(), ".config", "yddd-agent-last.json");
+const CLI = process.argv[2] === "call";
 let lastPid = null;
+if (CLI)
+  try {
+    lastPid = JSON.parse(readFileSync(LAST_FILE, "utf8")).pid ?? null;
+  } catch {
+    /* (first run) */
+  }
 
 async function call(tool, args) {
   let notice;
@@ -93,6 +102,12 @@ async function call(tool, args) {
         const r = await post(a, tool, args);
         if (a.pid && lastPid && a.pid !== lastPid)
           notice = `a different YDDD answers now (pid ${lastPid} → ${a.pid}: another window took the agent port, or YDDD restarted) — its model isn't the one you were building in; check scene before going on`;
+        if (a.pid && a.pid !== lastPid && CLI)
+          try {
+            writeFileSync(LAST_FILE, JSON.stringify({ pid: a.pid }));
+          } catch {
+            /* (no ~/.config) */
+          }
         if (a.pid) lastPid = a.pid;
         if (!/still starting/.test(r.error ?? "") || tries > 120) return told(r);
         await sleep(500);

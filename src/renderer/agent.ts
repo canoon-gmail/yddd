@@ -2253,14 +2253,24 @@ export class Agent {
 
   async open(a: Args): Promise<Args> {
     const file = String(a.file ?? "");
-    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("open: the open model has unsaved changes — save it first, or give discard: true");
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error(`open: the open model has unsaved changes${this.lastChange()} — save it first, or give discard: true`);
     await this.host.openFrom(file);
     return { opened: file, objects: this.doc.bodies.length };
   }
 
+  /**
+   * What the unsaved change was, for open / new / quit's refusal: the last undo step, and whether an agent made it or
+   * someone in YDDD's window ("AI: …" steps are an agent's) — a model found unsaved with no edit sent is then explained.
+   */
+  private lastChange(): string {
+    const l = this.doc.undoLabel;
+    if (!l) return " (no undo step: a recovered model, or one thrown out of Kept)";
+    return ` (last change: "${l}"${l.startsWith("AI") ? "" : ", made in YDDD's window"})`;
+  }
+
   /** A new empty model (File → New): refused with unsaved changes unless `discard`; no file yet — save then needs one. */
   newModel(a: Args): Args {
-    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("new: the open model has unsaved changes — save it first, or give discard: true");
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error(`new: the open model has unsaved changes${this.lastChange()} — save it first, or give discard: true`);
     this.host.newModel();
     return { new: true, note: "an empty model, no file yet — save with file" };
   }
@@ -2270,7 +2280,7 @@ export class Agent {
    * while the model has unsaved changes, unless `discard`. Closed a moment after the answer is sent.
    */
   quit(a: Args): Args {
-    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error("quit: the model has unsaved changes — save it first, or give discard: true");
+    if (this.doc.dirty && this.doc.bodies.length && !a.discard) throw new Error(`quit: the model has unsaved changes${this.lastChange()} — save it first, or give discard: true`);
     setTimeout(() => (window as unknown as { yddd: { closeNow(): void } }).yddd.closeNow(), 200);
     return { quitting: true };
   }

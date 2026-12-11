@@ -487,10 +487,25 @@ function booleanOnce(kind: "fuse" | "cut" | "common", a: Shape3D, b: Shape3D[], 
 
 /** OpenCascade's BRepCheck: false if the shape is broken (bad topology / geometry). */
 export function isValidShape(shape: Shape): boolean {
-  const check = new oc.BRepCheck_Analyzer(shape.wrapped, true, false);
-  const ok = check.IsValid();
-  check.delete();
-  return ok;
+  const valid = (s: typeof shape.wrapped) => {
+    const check = new oc.BRepCheck_Analyzer(s, true, false);
+    const ok = check.IsValid();
+    check.delete();
+    return ok;
+  };
+  if (valid(shape.wrapped)) return true;
+  // (failing: again on a copy without the display mesh — the check takes the mesh's polygons in too, and on a solid
+  // made at a larger fuzz they can stray past an edge's tolerance though the solid is sound: a pipe elbow's bores (993)
+  // refused once meshed; the copy is what's saved)
+  const t = new oc.gp_Trsf(), mk = new oc.BRepBuilderAPI_Transform(shape.wrapped, t, true);
+  try {
+    return valid(mk.Shape());
+  } catch {
+    return false;
+  } finally {
+    mk.delete();
+    t.delete();
+  }
 }
 
 /** Human-readable message for errors thrown by JS or by the wasm kernel. */
@@ -8827,7 +8842,10 @@ export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
   const parts = [target, ...tools];
   // (and with every solid touching the target: one piece — two unjoined pieces mean it missed where they cross)
   let allTouch: boolean | null = null;
-  const good = (r: Solid) => isValidShape(r) && (op !== "union" || (unionHoldsAll(r, parts) && (solidPieces(r).length === 1 || !(allTouch ??= tools.every((t) => shapesTouch(target, t))))));
+  // (a subtract leaving nothing: tried again below — OpenCascade can drop everything where tools meet each other end to
+  // end; kept in the end if every way agrees)
+  const good = (r: Solid) =>
+    isValidShape(r) && (op === "subtract" ? r.faces.length > 0 : op !== "union" || (unionHoldsAll(r, parts) && (solidPieces(r).length === 1 || !(allTouch ??= tools.every((t) => shapesTouch(target, t))))));
   let first: Solid | null = null, failed: unknown = null;
   try {
     first = booleanOpOnce(op, target, tools);
@@ -8905,6 +8923,20 @@ export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
       // (the first try's result / error below)
     }
   }
+  // A subtract that came back empty or broken: again on copies at a larger fuzz — a pipe elbow's three bores (993), each
+  // meeting the next end to end at the same radius, left nothing at 1e-5 and a broken solid at 1e-4 / 1e-3
+  if (op === "subtract" && tools.length && (!first || !good(first)))
+    for (const fuzz of [1e-4, 1e-3, 1e-2]) {
+      booleanFuzz = fuzz;
+      try {
+        const r = booleanOpOnce(op, deepCopy(target) as Solid, tools.map((t) => deepCopy(t) as Solid));
+        if (good(r)) return r;
+      } catch {
+        // (the next fuzz)
+      } finally {
+        booleanFuzz = BOOLEAN_FUZZ;
+      }
+    }
   // A union broken or missed every way: done on halves (see splitBoolean)
   if (op === "union" && tools.length && (!first || !good(first))) {
     const r = splitBoolean(op, target, tools);
