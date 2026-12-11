@@ -2,7 +2,8 @@
 import { isMesh, matchCircleEdge, matchStraightEdge, type Geom, type Shape, type V3 } from "./kernel";
 import { isBrep, type Body, type Dimension, type Look } from "./document";
 import * as THREE from "three";
-import { twinView } from "./kernelClient";
+import { twinOf } from "./kernelClient";
+import { refFor } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 
 /** Linked dimensions follow their edge / circle into the bodies' new shapes (unlinked if it can't be found). */
@@ -23,9 +24,10 @@ export function relinkDimensions(dims: readonly Dimension[], prev: readonly Body
 }
 
 /**
- * relinkDimensions in the native kernel (setting kernel=native: both shapes ShapeRefs or replicad shapes with native
- * twins — rustocc matchStraightEdge / matchCircleEdge, the same rules), else as relinkDimensions. For when the bodies
- * hold ShapeRefs (main.ts's migration): the relink is async then.
+ * relinkDimensions in the native kernel (setting kernel=native — rustocc matchStraightEdge / matchCircleEdge, the same
+ * rules): a body whose shape (before or after) is native — a ShapeRef, mainNative.ts's stand-in, a replicad shape with
+ * a twin — is matched in the doc kernel, the other shape read into it if it has none (refFor: no replicad view of a
+ * native one made); bodies with no native shape as relinkDimensions.
  */
 export function relinkDimensionsAsync(dims: readonly Dimension[], prev: readonly Body[], next: readonly Body[]): Promise<readonly Dimension[]> {
   return Promise.all(
@@ -35,9 +37,10 @@ export function relinkDimensionsAsync(dims: readonly Dimension[], prev: readonly
       if (before && after && before.shape === after.shape) return d;
       const { body: _, ...unlinked } = d;
       if (!before || !after || !isBrep(before) || !isBrep(after)) return unlinked;
-      const s = twinView(after.shape), old = twinView(before.shape);
-      if (!s || !old) return relinkDimensions([d], prev, next)[0];
+      if (!twinOf(after.shape) && !twinOf(before.shape)) return relinkDimensions([d], prev, next)[0];
       try {
+        // (ids don't matter here — the rows answer points —: the shapes' own refs, no twin views with hashCode lists)
+        const [s, old] = await Promise.all([refFor(after.shape), refFor(before.shape)]);
         const e = d.kind === "radius" ? await kn.matchCircleEdge(s, old, d.a, d.b, d.n!) : await kn.matchStraightEdge(s, old, d.a, d.b);
         return e ? { ...d, a: e[0], b: e[1] } : unlinked;
       } catch {

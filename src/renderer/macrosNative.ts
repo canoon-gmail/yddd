@@ -8,7 +8,9 @@
  * replicad answers a hover until it's come), faceSegments (Random waits for it before it uses the face), gearPlace.
  */
 import { faceSegments, findFace, gearPlace, hasBoxRim, type Gear, type GearPlace, type Shape, type Solid, type V3 } from "./kernel";
-import { call, nativeFunctions, twinOf, twinView, type Want } from "./kernelClient";
+import { call, nativeFunctions, release, twinOf, twinView, type Want } from "./kernelClient";
+import type { Doc } from "./document";
+import { replaceShape, roleBody, type TutCtx } from "./tutorials";
 import { BODY, nativeBodies, nshape, nshapes, placeOf, refFor } from "./mainNative";
 import * as kernelApi from "./kernelApi.gen";
 import type { ShapeRef } from "./shapeRef";
@@ -136,4 +138,74 @@ export function faceArg(shape: Shape, faceId: number): number {
   const p = placeOf(shape, "face", faceId);
   if (p < 0) throw new Error("the face isn't there any more");
   return p;
+}
+
+// ---------------------------------------------------------------- the example builders (Help walkthroughs), natively
+
+export type StepRun = (doc: Doc, ctx: TutCtx, label: string) => void | Promise<void>;
+type NativeRun = (doc: Doc, ctx: TutCtx, label: string) => Promise<void>;
+
+/** Native steps run one after another (main.ts tutorialDo doesn't wait for a step yet: Do all calls them at once). */
+let stepsDone: Promise<unknown> = Promise.resolve();
+
+/**
+ * A walkthrough step's run (tutorials.ts TutStep): natively — kernel=native with the rows `fns`; native bodies, after
+ * the steps before it — else `wasm` (kernel.ts, as before). Both kept on it (`wasm`, `native`: web/macros-selftest.ts
+ * runs each and compares).
+ */
+export function nativeStep(fns: string[], wasm: StepRun, native: NativeRun): StepRun & { wasm: StepRun; native: NativeRun } {
+  const run = (doc: Doc, ctx: TutCtx, label: string): void | Promise<void> => {
+    if (!makesNatively(...fns)) return wasm(doc, ctx, label);
+    const p = stepsDone.then(() => native(doc, ctx, label));
+    stepsDone = p.catch(() => {});
+    return p;
+  };
+  return Object.assign(run, { wasm, native });
+}
+
+/** Shapes made on the way in the doc kernel (a drill, an offset face — no mesh, no facts), let go of by `done`. */
+export class Scratch {
+  private refs: ShapeRef[] = [];
+  async make(fn: string, args: unknown[]): Promise<ShapeRef> {
+    const r = await call<ShapeRef>(fn, args, { mesh: "none", info: null, brep: false });
+    this.refs.push(r);
+    return r;
+  }
+  async makeAll(fn: string, args: unknown[]): Promise<ShapeRef[]> {
+    const r = await call<ShapeRef[]>(fn, args, { mesh: "none", info: null, brep: false });
+    this.refs.push(...r);
+    return r;
+  }
+  done(): void {
+    release(this.refs.splice(0));
+  }
+}
+
+/** tutorials.ts faceWith in a body's doc-kernel shape: the flat face with normal `n` (fast facts), its place. */
+export function placeWith(ref: ShapeRef, n: V3): number {
+  const p = ref.root.info.faces.findIndex((f) => f.type === "PLANE" && !!f.normal && f.normal.every((k, i) => Math.abs(k - n[i]) < 1e-6));
+  if (p < 0) throw new Error("Face not found — go Back or start again");
+  return p;
+}
+
+/** Places of a doc-kernel shape's edges whose ends pass `test` (fast facts). */
+export function edgePlaces(ref: ShapeRef, test: (a: V3, b: V3) => boolean): number[] {
+  return ref.root.info.edges.flatMap((e, k) => (e.start && e.end && test(e.start, e.end) ? [k] : []));
+}
+
+/** Body `role`'s shape replaced by row `fn`'s result (`args`: its arguments, from the body's doc-kernel shape). */
+export async function replaceNative(doc: Doc, ctx: TutCtx, role: string, fn: string, args: (ref: ShapeRef) => unknown[] | Promise<unknown[]>, label: string): Promise<void> {
+  const b = roleBody(doc, ctx, role), ref = await refFor(b.shape);
+  replaceShape(doc, b.id, await nativeMade(fn, await args(ref)), label);
+}
+
+/** Body `role` with a tool made by row `fn` added / taken away (kind: booleanOp's). */
+export async function toolNative(doc: Doc, ctx: TutCtx, role: string, kind: "union" | "subtract", fn: string, args: unknown[], label: string): Promise<void> {
+  const tmp = new Scratch();
+  try {
+    const tool = await tmp.make(fn, args);
+    await replaceNative(doc, ctx, role, "booleanOp", (ref) => [kind, ref, [tool]], label);
+  } finally {
+    tmp.done();
+  }
 }

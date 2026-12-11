@@ -285,26 +285,43 @@ export class Doc {
 
   /**
    * The same in the native kernel (set by the app, kernel=native): a promise of the relinked dimensions, or null (then
-   * relinkDims). The step is made with the dimensions as they were; they're changed in place when the answer comes, if
-   * that step is still the current one (undone meanwhile: dropped).
+   * relinkDims). The step is made with the dimensions as they were; they're changed in place when the answer comes —
+   * in the current step, or in the undo / redo step holding them (undone meanwhile). `after`: the step before's answer
+   * still to come — these dimensions are relinked from it (a promise always given then).
    */
-  relinkDimsAsync: ((dims: readonly Dimension[], prev: Snapshot, next: Snapshot) => Promise<readonly Dimension[]> | null) | null = null;
+  relinkDimsAsync: ((dims: readonly Dimension[], prev: Snapshot, next: Snapshot, after?: Promise<readonly Dimension[]>) => Promise<readonly Dimension[]> | null) | null = null;
+
+  /** The last async relink out (see relinkDimsAsync): the step it's for, the dimensions it was made with, its answer. */
+  private relinking: { next: Snapshot; dims: readonly Dimension[]; answer: Promise<readonly Dimension[]> } | null = null;
+
+  /** Resolves when the dimensions' async relinks so far have answered (save, the agent: read them after). */
+  async whenRelinked(): Promise<void> {
+    for (let r = this.relinking; r; r = this.relinking === r ? null : this.relinking) await r.answer.catch(() => undefined);
+  }
 
   private relinked(dims: readonly Dimension[], next: Snapshot): readonly Dimension[] {
     if (next === this.snapshot || !dims.some((d) => d.body !== undefined)) return dims;
-    const later = this.relinkDimsAsync?.(dims, this.snapshot, next);
+    // (the step before still waiting for its answer, with these dimensions: this relink starts from it, not from them)
+    const prev = this.snapshot, out = this.relinking, after = out && out.next === prev && out.dims === dims ? out.answer : undefined;
+    const later = this.relinkDimsAsync?.(dims, prev, next, after) ?? (after && after.then((r) => (this.relinkDims ? this.relinkDims(r, prev, next) : r)));
     if (later) {
-      void later
-        .then((r) => {
-          if (r === dims || this.snapshot !== next || this.dimList !== dims) return;
-          this.dimList = r;
-          this.version++;
-          this.emit();
-        })
-        .catch((e) => console.warn("relinking dimensions:", e));
+      const answer = later.catch((e) => {
+        console.warn("relinking dimensions:", e);
+        return dims;
+      });
+      this.relinking = { next, dims, answer };
+      void answer.then((r) => {
+        if (this.relinking?.answer === answer) this.relinking = null;
+        if (r === dims) return;
+        for (const e of [...this.undoStack, ...this.redoStack]) if (e.bodies === next && e.dims === dims) e.dims = r;
+        if (this.snapshot !== next || this.dimList !== dims) return;
+        this.dimList = r;
+        this.version++;
+        this.emit();
+      });
       return dims;
     }
-    return this.relinkDims ? this.relinkDims(dims, this.snapshot, next) : dims;
+    return this.relinkDims ? this.relinkDims(dims, prev, next) : dims;
   }
 
   /**

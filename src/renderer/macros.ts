@@ -32,11 +32,12 @@ import {
   type Solid,
   type Shape,
   type Geom,
+  type Wire,
 } from "./kernel";
 import { randomCopies, randomCopiesAsync, type RandomCopy, type RandomCopyAsync } from "./randomCopies";
 import { boxRim, boxRimsSoon, faceArg, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace, makesNatively, nativeMade, nativeMadeAll, shapeArg } from "./macrosNative";
 import { call, release } from "./kernelClient";
-import { BODY, nshape } from "./mainNative";
+import { BODY, nshape, nshapeOf } from "./mainNative";
 import * as kn from "./kernelApi.gen";
 import type { ShapeRef } from "./shapeRef";
 import { isBrep, withShape, type Body } from "./document";
@@ -373,8 +374,8 @@ export function openNutBolt(app: App): void {
     extra?.dispose();
     extra = null;
   };
-  const outcome = (o: NutBolt, solids: Shape[]): OpOutcome => ({
-    ghost: new Map([...solids, nutBoltCoil(o, places(o)[4]) as unknown as Shape].map((s, i) => [-1 - i, s])),
+  const outcome = (o: NutBolt, solids: Shape[], coil: Shape = nutBoltCoil(o, places(o)[4]) as unknown as Shape): OpOutcome => ({
+    ghost: new Map([...solids, coil].map((s, i) => [-1 - i, s])),
     commit: () => ((applying = true), { select: [], then: () => make(o) }),
   });
   const make = (o: NutBolt) =>
@@ -398,8 +399,9 @@ export function openNutBolt(app: App): void {
       const { name } = o.size, group = app.uniqueGroupName(`Nut and bolt ${name}`);
       const names = [`Bolt ${name}×${fmt(o.length)}`, `Nut ${name}`, `Thread cutter ${name}`, `Nut trap ${name}`];
       const made = solids.map((s, i) => ({ ...app.doc.makeBody(s, names[i]), group }) as Body);
-      // (and a coil path for a spring: quick, made here)
-      made.push({ ...app.doc.makeBody(nutBoltCoil(o, places(o)[4]), `Coil ${name}`, "path"), group } as Body);
+      // (and a coil path for a spring: quick, made here — kernel=native: in the doc kernel, a native path body)
+      const coil = makesNatively("nutBoltCoil") ? ((await nativeMade("nutBoltCoil", [o, places(o)[4]])) as unknown as Wire) : nutBoltCoil(o, places(o)[4]);
+      made.push({ ...app.doc.makeBody(coil, `Coil ${name}`, "path"), group } as Body);
       app.doc.commit([...app.doc.bodies, ...made], `Nut and bolt ${name}`);
       app.setMode("body");
       app.setSelection(made.map((b) => ({ kind: "body", body: b.id, id: 0 })));
@@ -419,6 +421,12 @@ export function openNutBolt(app: App): void {
       const o = params(v);
       return outcome(o, nutBoltPreview(o, places(o)));
     },
+    // (kernel=native: the stand-ins and the coil from the doc kernel — drawn only, no BREP text)
+    computeAsync: makesNatively("nutBoltPreview", "nutBoltCoil") ? async (v) => {
+      const o = params(v), at = places(o), want = { mesh: "auto", info: "fast", brep: false } as const;
+      const [parts, coil] = await Promise.all([call<ShapeRef[]>("nutBoltPreview", [o, at.slice(0, 4)], want), call<ShapeRef>("nutBoltCoil", [o, at[4]], want)]);
+      return outcome(o, parts.map((r) => nshapeOf(r, null, null, false)), nshapeOf(coil, null, null, false));
+    } : undefined,
     remember: (v) => (app.nutBoltDefaults = { ...d, ...v }),
     // (Cancel / another tool: the second kernel ended; Apply ends it when its parts are made)
     closed: () => {

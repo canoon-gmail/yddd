@@ -484,12 +484,14 @@ export class App implements ToolHost {
     this.viewport.onViewChange = () => this.positionHud();
     // (a change a preview showed: its dimensions where the preview had them, so they're found again — a rotated edge isn't where it was)
     this.doc.relinkDims = (dims, prev, next) => relinkDimensions(this.liveDims(dims), prev, next);
-    // (native bodies: their edges found again in the doc kernel — the dimensions change when the answer comes)
-    this.doc.relinkDimsAsync = (dims, prev, next) => {
+    // (native bodies: their edges found again in the doc kernel — the dimensions change when the answer comes; after a
+    // relink still out, from its answer — as the preview had them now: the mover is taken before the step bumps version)
+    this.doc.relinkDimsAsync = (dims, prev, next, after) => {
       if (!nativeBodies()) return null;
-      const byId = new Map(prev.map((b) => [b.id, b]));
+      const byId = new Map(prev.map((b) => [b.id, b])), live = this.dimsMover();
       const native = next.some((b) => dims.some((d) => d.body === b.id) && byId.get(b.id)?.shape !== b.shape && (isNShape(b.shape) || isNShape(byId.get(b.id)?.shape)));
-      return native ? relinkDimensionsAsync(this.liveDims(dims), prev, next) : null;
+      const relink = (d: readonly Dimension[]) => (native ? relinkDimensionsAsync(live(d), prev, next) : relinkDimensions(live(d), prev, next));
+      return after ? after.then(relink) : native ? relinkDimensionsAsync(live(dims), prev, next) : null;
     };
     this.viewport.onBodiesMoved = (ids, m) => {
       if (m) this.setDimMove(new Map(ids.map((id) => [id, { matrix: m }])), true);
@@ -8040,8 +8042,13 @@ export class App implements ToolHost {
 
   /** The dimensions as shown: linked ones moved with a preview (see dimMove). */
   private liveDims(dims = this.doc.dimensions): readonly Dimension[] {
+    return this.dimsMover()(dims);
+  }
+
+  /** liveDims as the preview is now (kept for a relink answered later: see relinkDimsAsync). */
+  private dimsMover(): (dims: readonly Dimension[]) => readonly Dimension[] {
     const m = this.dimMove;
-    return m && m.version === this.doc.version ? movedDims(dims, m.moves) : dims;
+    return m && m.version === this.doc.version ? (dims) => movedDims(dims, m.moves) : (dims) => dims;
   }
 
   /** Push/Pull's linked dimensions follow the pushed faces (`perBody`: per solid) `d` mm. */
@@ -11834,7 +11841,8 @@ export class App implements ToolHost {
     this.endInteractions();
     try {
       for (let k = 0; k < count && tut.step < tut.def.steps.length; k++) {
-        tut.def.steps[tut.step].run(this.doc, tut.ctx, this.tutorialLabel(tut.step));
+        // (native steps answer later: waited for, so an error toasts and the fit sees the shapes)
+        await tut.def.steps[tut.step].run(this.doc, tut.ctx, this.tutorialLabel(tut.step));
         tut.step++;
       }
     } catch (e) {
@@ -12233,6 +12241,8 @@ export class App implements ToolHost {
 
   /** Save to `path` as File → Save would (AI agents: agent.ts). */
   async saveTo(path: string): Promise<void> {
+    // (dimensions of native bodies relinked in the doc kernel: their answers in first — a save right after an edit wrote the old points)
+    await this.doc.whenRelinked();
     await window.yddd.writeFile(path, this.modelText());
     this.doc.filePath = path;
     this.doc.dirty = false;

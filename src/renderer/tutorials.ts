@@ -13,7 +13,7 @@ export interface TutStep {
   /** What to do in yddd (HTML: keys in <kbd>). */
   how: string;
   /** Do the step on `doc` (one commit, named `label`). Throws if the bodies it needs are gone. */
-  run(doc: Doc, ctx: TutCtx, label: string): void;
+  run(doc: Doc, ctx: TutCtx, label: string): void | Promise<void>;
 }
 
 export interface Tutorial {
