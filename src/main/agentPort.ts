@@ -78,6 +78,17 @@ export function startAgentPort(window: () => BrowserWindow | null): void {
   server.listen(0, "127.0.0.1", () => {
     const addr = server.address();
     if (!addr || typeof addr === "string") return;
+    // (the newest YDDD takes the port, as before — said out loud when another is still running: agents talking to that
+    // one come here from now on; yddd-mcp.mjs tells them too)
+    try {
+      const before = (JSON.parse(readFileSync(AGENT_FILE, "utf8")) as { pid?: number }).pid;
+      if (before && before !== process.pid) {
+        process.kill(before, 0);
+        console.warn(`agent port: taken over from the YDDD still running as pid ${before} — AI agents talk to this window now`);
+      }
+    } catch {
+      /* (no file, or its YDDD gone) */
+    }
     try {
       writeFileSync(AGENT_FILE, JSON.stringify({ port: addr.port, token, pid: process.pid }), { mode: 0o600 });
     } catch {

@@ -2,15 +2,16 @@
 /**
  * YDDD MCP server (stdio): AI assistants build in the open YDDD window. YDDD writes its agent port to
  * ~/.config/yddd-agent.json (src/main/agentPort.ts); the commands are src/renderer/agent.ts's. If YDDD isn't running,
- * the first call starts it: $YDDD_LAUNCH (a shell command) if set, else this checkout's built app (electron .).
+ * the first call starts it: $YDDD_LAUNCH (a shell command) if set, else the Rust build (yddd on PATH, or the release build
+ * in ../rustocc beside this checkout), else this checkout's built app (electron .).
  *   claude mcp add yddd -- node /path/to/yddd/scripts/yddd-mcp.mjs
  * Also a command line (testing, scripts):
  *   node scripts/yddd-mcp.mjs call <tool> '<json args>' [out.png]   (view / look: the picture saved to out.png)
  */
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -34,15 +35,31 @@ async function post(a, tool, args) {
   return await res.json();
 }
 
+/** The Rust build (rustocc's Tauri app) to start: yddd on PATH, else ../rustocc's release build; null: none. */
+function rustBuild() {
+  const exe = process.platform === "win32" ? "yddd.exe" : "yddd";
+  const dirs = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), join(REPO, "..", "rustocc", "apps", "yddd-tauri", "target", "release")];
+  for (const d of dirs) {
+    try {
+      if (statSync(join(d, exe)).isFile()) return join(d, exe);
+    } catch {
+      /* (not there) */
+    }
+  }
+  return null;
+}
+
 // (one start at a time: calls arriving while it starts wait for the same one)
 let starting = null;
 function launch() {
   starting ??= (async () => {
     let cmd, argv, opts = { detached: true, stdio: "ignore", env: process.env };
+    const rust = process.env.YDDD_LAUNCH ? null : rustBuild();
     if (process.env.YDDD_LAUNCH) [cmd, argv, opts] = ["/bin/sh", ["-c", process.env.YDDD_LAUNCH], opts];
+    else if (rust) [cmd, argv, opts] = [rust, [], opts];
     else {
       const electron = join(REPO, "node_modules", ".bin", process.platform === "win32" ? "electron.cmd" : "electron");
-      if (!existsSync(join(REPO, "dist", "main", "main.js")) || !existsSync(electron)) throw new Error(`YDDD isn't running and ${REPO} has no built app (npm run build) — open YDDD, or set YDDD_LAUNCH`);
+      if (!existsSync(join(REPO, "dist", "main", "main.js")) || !existsSync(electron)) throw new Error(`YDDD isn't running: no yddd (Rust build) found and ${REPO} has no built app (npm run build) — open YDDD, or set YDDD_LAUNCH`);
       [cmd, argv, opts] = [electron, ["."], { ...opts, cwd: REPO }];
     }
     spawn(cmd, argv, opts).unref();
@@ -63,13 +80,21 @@ function launch() {
   return starting;
 }
 
+// (the YDDD answered last: another one taking the agent port — a second window, a restart — is told to the agent)
+let lastPid = null;
+
 async function call(tool, args) {
+  let notice;
+  const told = (r) => (notice && r && typeof r === "object" ? { ...r, notice } : r);
   for (let tries = 0; ; tries++) {
     const a = agent();
     if (a) {
       try {
         const r = await post(a, tool, args);
-        if (!/still starting/.test(r.error ?? "") || tries > 120) return r;
+        if (a.pid && lastPid && a.pid !== lastPid)
+          notice = `a different YDDD answers now (pid ${lastPid} → ${a.pid}: another window took the agent port, or YDDD restarted) — its model isn't the one you were building in; check scene before going on`;
+        if (a.pid) lastPid = a.pid;
+        if (!/still starting/.test(r.error ?? "") || tries > 120) return told(r);
         await sleep(500);
         continue;
       } catch (e) {
@@ -95,7 +120,7 @@ const GUIDE = {
 - view returns one picture from 4 sides (or views: back, left, bottom too, or { turn, up } from any angle); focus to zoom; check before export.
 - Restarting YDDD: save, then quit (quit refuses unsaved work unless discard). If YDDD isn't running, the next call starts it (≤ 90 s).`,
   mechanical: `Parts from a dimensioned drawing (brackets, boxes, mounts)
-- Read the numbers; don't trace. Rounded corners: write the corner point as [u, v, r] (R8 → [0, 51.5, 8]); arcs by their radius: { arc: { to, r } } (R200 between two points; cw for the other way, large for the long way round) or by their centre: { arc: { center, to } } — lines tangent to a circle (a lug's R9 end, an arm from an end boss to a hub): { around: { center, r } } instead of working out tangent points.
+- Read the numbers; don't trace. Rounded corners: write the corner point as [u, v, r] (R8 → [0, 51.5, 8]); arcs by their radius: { arc: { to, r } } (R200 between two points; cw for the other way, large for the long way round) or by their centre: { arc: { center, to } } — lines tangent to a circle (a lug's R9 end, an arm from an end boss to a hub): { around: { center, r } } instead of working out tangent points — it goes round counter-clockwise: on an outline drawn clockwise (the lug's top point, around, its bottom point) give it cw: true, else the outline crosses itself (refused). Two bosses joined by a concave neck (a figure-8, a gear pump's seat): around, { fillet: r }, around, { fillet: r } — no tangent points worked out.
 - Curved adjusting slots: { arcSlot: { center, r, from, to, width } } as an outline (extrude it as a cutter, or a hole in holes); a raised rim round it: the same with the rim's width.
 - Parts that stand on another (a rib, a rim, a boss on a plate): let them reach a little into it, not just touch face to face — a union of faces only touching, or of edges running exactly along each other, can come out invalid (refused, naming the part).
 - Pockets with even walls (ribs, an I-section arm, a box's inside): create sketch from the solid's face with inset = the wall, extrude − into it (holes in the face grow by the wall too: bosses round them for free).
@@ -152,7 +177,7 @@ const TURNED = { type: "object", properties: { turn: { type: "number" }, up: { t
 const V3 = { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 };
 const PLANE = { description: '"xy" (normal +Z; u = X, v = Y), "xz" (normal −Y, seen from the front; u = X, v = Z), "yz" (normal +X; u = Y, v = Z), or { origin, normal, x }' };
 const OUTLINE = {
-  description: "A start point [u, v], then items: a point [u, v] (a straight line to it) — [u, v, r]: that corner rounded r (between two straight lines; a closed outline's start too), { arc: [via, to] } (an arc through via) or { arc: { center: [cu, cv], to: [u, v] | angle: degrees, cw } } (round a centre from where the outline is, counter-clockwise in u, v unless cw), or { arc: { to: [u, v], r, cw, large } } (a drawing's R200 between two points, no centre worked out: the short way round unless large, counter-clockwise unless cw; an end within 0.02 of the circle counts as on it), or { curve: [p1, …, to] } (a smooth curve through the points), or { around: { center: [cu, cv], r, cw } } (on a tangent onto that circle, round it counter-clockwise unless cw, off on a tangent to the next item — a point or another around: a lug, an arm from an end boss to a hub, no tangent points worked out; an outline may be only arounds). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes). A curved slot: { arcSlot: { center: [cu, cv], r, from, to, width } } (round center on radius r from angle from to to — degrees from +u, counter-clockwise — width across, round ends; a whole outline or a hole; its rim: the same with a bigger width).",
+  description: "A start point [u, v], then items: a point [u, v] (a straight line to it) — [u, v, r]: that corner rounded r (between two straight lines; a closed outline's start too), { arc: [via, to] } (an arc through via) or { arc: { center: [cu, cv], to: [u, v] | angle: degrees, cw } } (round a centre from where the outline is, counter-clockwise in u, v unless cw), or { arc: { to: [u, v], r, cw, large } } (a drawing's R200 between two points, no centre worked out: the short way round unless large, counter-clockwise unless cw; an end within 0.02 of the circle counts as on it), or { curve: [p1, …, to] } (a smooth curve through the points), or { around: { center: [cu, cv], r, cw } } (on a tangent onto that circle, round it counter-clockwise unless cw (an outline drawn clockwise: cw: true, else it crosses itself), off on a tangent to the next item — a point or another around: a lug, an arm from an end boss to a hub, no tangent points worked out; { fillet: r } between two arounds: from one onto the next round a circle of radius r touching both instead of along their tangent — a figure-8's neck, R2.5 between two Ø27 bosses; an outline may be only arounds). Closed outlines close themselves with a line. A whole circle: { circle: [cu, cv, r] } (e.g. a hole in holes). A curved slot: { arcSlot: { center: [cu, cv], r, from, to, width } } (round center on radius r from angle from to to — degrees from +u, counter-clockwise — width across, round ends; a whole outline or a hole; its rim: the same with a bigger width).",
 };
 const SELECT = 'A name — faces: top, bottom, sides, "+x" "-x" "+y" "-y" "+z" "-z" (the outermost flat face facing that way), "facing +y" … (every face, curved too, turned within ~45° of that way — e.g. the outer face of a glass, to thicken); edges: top_rim, bottom_rim, vertical, holes, sharp — or "all", or ids (from scene with detail)';
 
@@ -271,7 +296,7 @@ const TOOLS = [
   },
   {
     name: "check",
-    description: "Ready to print? Per solid or mesh (a mesh: closed — no gaps — instead of valid; holes: solids only): valid, one piece (else the floating pieces, each with its size and centre — a sliver left between cuts: cut it out or join it), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256), and overhang area past 45° (needs support). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length) and a count by size (\"4 × Ø3 along Z\") to tick off against a drawing. Check before export.",
+    description: "Ready to print? Per solid or mesh (a mesh: closed — no gaps — instead of valid; holes: solids only): valid, one piece (else the floating pieces, each with its size and centre — a sliver left between cuts: cut it out or join it), sitting on the bed (lowest Z = 0), fits the bed (bed mm, default 256) — ok when all of these hold; overhang area past 45° comes as a warning (prints with support, ok stays true). together: true — the objects as ONE print (a model in parts): the bed under the lowest, a part floats if nothing joins it to the bed. holes: true — every round hole (diameter, axis, centre, length; a counterbore with its hole: counterbore { diameter, depth }; one Ø on one axis with a gap between — ports facing across a chamber, a pin's bore through both cheeks — each piece listed, onAxis: how many) and a count by size (\"14 × Ø3.5 counterbore Ø6 × 1.5 along Z, 1 × Ø15 along Y (2 pieces on one axis)\") to tick off against a drawing. Check before export.",
     inputSchema: { type: "object", properties: { objects: {}, bed: { type: "number" }, together: { type: "boolean" }, holes: { type: "boolean" } } },
   },
   {
@@ -309,7 +334,7 @@ async function toolResult(name, args) {
     return { content: [{ type: "text", text: t === "all" ? Object.values(GUIDE).join("\n\n") : GUIDE[t] ?? `topics: ${Object.keys(GUIDE).join(", ")}, all` }] };
   }
   const r = await call(name, args ?? {});
-  if (r.error) return { content: [{ type: "text", text: r.error }], isError: true };
+  if (r.error) return { content: [{ type: "text", text: r.notice ? `${r.error}\n(${r.notice})` : r.error }], isError: true };
   if (r.png) {
     const { png, ...rest } = r;
     return { content: [{ type: "image", data: png, mimeType: "image/png" }, ...(Object.keys(rest).length ? [{ type: "text", text: JSON.stringify(rest) }] : [])] };

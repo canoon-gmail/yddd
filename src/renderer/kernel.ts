@@ -2949,29 +2949,41 @@ function roundKey(w: { origin: V3; axis: V3; radius: number }): string {
  * length on the axis, and that length; concave part-rounds (a fillet, a pocket's corner) left out.
  */
 export function listHoles(shape: Shape): { diameter: number; axis: V3; center: V3; length: number }[] {
-  const groups = new Map<string, { w: { origin: V3; axis: V3; radius: number }; turn: number; lo: number; hi: number }>();
+  // (per axis line and radius: its wall, and each face's turn and range along the line from the first face's origin —
+  // each piece's own origin mixed the ranges up: two half-round arches on one axis came out a 25 mm hole where neither was)
+  const groups = new Map<string, { w: { origin: V3; axis: V3; radius: number }; pieces: { turn: number; lo: number; hi: number }[] }>();
   for (const f of shape.faces) {
     const w = cylinderOf(f);
     if (!w || !w.hole) continue;
     const ad = new oc.BRepAdaptor_Surface(f.wrapped, true);
     const turn = ad.LastUParameter() - ad.FirstUParameter();
     ad.delete();
-    const k = roundKey(w), g = groups.get(k) ?? { w, turn: 0, lo: Infinity, hi: -Infinity };
-    g.turn += turn;
-    // (along the group's own axis line from its first piece's origin: each piece's own origin mixed the ranges up — two
-    // half-round arches on one axis came out a 25 mm hole where neither was)
+    const k = roundKey(w), g = groups.get(k) ?? { w, pieces: [] };
+    let lo = Infinity, hi = -Infinity;
     for (const e of f.edges)
       for (const t of [0, 0.5, 1]) {
         const h = dot3(sub3(e.pointAt(t).toTuple() as V3, g.w.origin), g.w.axis);
-        g.lo = Math.min(g.lo, h), g.hi = Math.max(g.hi, h);
+        lo = Math.min(lo, h), hi = Math.max(hi, h);
       }
+    g.pieces.push({ turn, lo, hi });
     groups.set(k, g);
   }
+  // (pieces on one axis with a gap between them along it are holes of their own — two ports facing across a pump's
+  // chamber, a pin's bore through both cheeks of a clevis — joined only where they overlap or meet; a run all the way
+  // round is a hole)
   const out: { diameter: number; axis: V3; center: V3; length: number }[] = [];
-  for (const { w, turn, lo, hi } of groups.values()) {
-    if (turn < 2 * Math.PI - 1e-3) continue;
-    const m = (lo + hi) / 2;
-    out.push({ diameter: 2 * w.radius, axis: w.axis, center: [w.origin[0] + m * w.axis[0], w.origin[1] + m * w.axis[1], w.origin[2] + m * w.axis[2]], length: hi - lo });
+  for (const { w, pieces } of groups.values()) {
+    const runs: { turn: number; lo: number; hi: number }[] = [];
+    for (const p of pieces.sort((a, b) => a.lo - b.lo)) {
+      const r = runs[runs.length - 1];
+      if (r && p.lo <= r.hi + 1e-6) (r.turn += p.turn), (r.hi = Math.max(r.hi, p.hi));
+      else runs.push({ ...p });
+    }
+    for (const { turn, lo, hi } of runs) {
+      if (turn < 2 * Math.PI - 1e-3) continue;
+      const m = (lo + hi) / 2;
+      out.push({ diameter: 2 * w.radius, axis: w.axis, center: [w.origin[0] + m * w.axis[0], w.origin[1] + m * w.axis[1], w.origin[2] + m * w.axis[2]], length: hi - lo });
+    }
   }
   return out;
 }
@@ -8791,6 +8803,7 @@ export function sewFaces(shapes: Shape[]): Shape {
 export type BooleanOp = "union" | "subtract" | "intersect";
 
 export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
+  const given = { target, tools };
   // A union: each solid's separate pieces joined too (a bolt of an older version: head, shank and thread only touching
   // — one argument's pieces aren't fused with each other, so the thread stayed apart and the union was refused)
   if (op === "union") {
@@ -8898,8 +8911,13 @@ export function booleanOp(op: BooleanOp, target: Solid, tools: Solid[]): Solid {
     if (r) return r;
   }
   // (a union that dropped a solid every way: refused, rather than kept without it)
-  if (first && op === "union" && isValidShape(first) && !good(first))
+  if (first && op === "union" && isValidShape(first) && !good(first)) {
+    // (an input not valid to begin with — e.g. made from an outline crossing itself: no hair's move helps)
+    const i = [given.target, ...given.tools].findIndex((x) => !isValidShape(x));
+    if (i >= 0)
+      throw new Error(`Union: ${i === 0 ? "the target" : `tool ${i} of ${given.tools.length}`} isn't a valid solid to begin with (check shows it — e.g. made from an outline crossing itself) — nothing changed`);
     throw new Error("Union: OpenCascade left part of a solid out (they meet almost exactly, edge to edge) — nothing changed; move one a hair (e.g. 0.01 mm) and try again");
+  }
   if (first) return first;
   throw failed;
 }

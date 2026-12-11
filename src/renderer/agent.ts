@@ -245,8 +245,9 @@ function arcByCenter(at: P2, given: Args, w: string): { via: P2; to: P2 } {
  * a point, or another around (the tangent between two circles: an arm from an end boss to a hub). Closed: the last item
  * leads back to the start; an outline may be nothing but arounds (it starts where the first is come onto).
  */
-function expandAround(items: unknown[], closed: boolean): unknown[] {
+function expandAround(items0: unknown[], closed: boolean): unknown[] {
   const isAround = (x: unknown): x is { around: Args } => !!x && typeof x === "object" && !Array.isArray(x) && "around" in x;
+  const items = resolveFillets(items0, closed);
   if (!items.some(isAround)) return items;
   type Node = { c: P2; rho: number };
   const circle = (x: { around: Args }, w: string): Node => {
@@ -268,8 +269,9 @@ function expandAround(items: unknown[], closed: boolean): unknown[] {
   // (the tangent from one circle to the next, each centre on the left of the way along if counter-clockwise, right if cw)
   const tangent = (P: Node, Q: Node, w: string): [P2, P2] => {
     const dx = Q.c[0] - P.c[0], dy = Q.c[1] - P.c[1], d = Math.hypot(dx, dy), s = (Q.rho - P.rho) / d;
-    if (!(d > 1e-9) || !(Math.abs(s) < 1 - 1e-12)) throw new Error(`${w}: no tangent line that way — a point inside the circle, or circles overlapping (try cw on one)`);
-    const t = Math.atan2(dy, dx) - Math.asin(s), nl: P2 = [-Math.sin(t), Math.cos(t)];
+    // (|s| = 1: the circles touch — a fillet's — and the tangent is the point where)
+    if (!(d > 1e-9) || !(Math.abs(s) < 1 + 1e-9)) throw new Error(`${w}: no tangent line that way — a point inside the circle, or circles overlapping (try cw on one)`);
+    const t = Math.atan2(dy, dx) - Math.asin(Math.max(-1, Math.min(1, s))), nl: P2 = [-Math.sin(t), Math.cos(t)];
     return [[P.c[0] - P.rho * nl[0], P.c[1] - P.rho * nl[1]], [Q.c[0] - Q.rho * nl[0], Q.c[1] - Q.rho * nl[1]]];
   };
   const n = items.length, out: unknown[] = [];
@@ -289,6 +291,38 @@ function expandAround(items: unknown[], closed: boolean): unknown[] {
     const r = Math.abs(C.rho), mid = a0 + sweep / 2;
     out.push(on1);
     if (Math.abs(sweep) > 1e-9) out.push({ arc: [[C.c[0] + r * Math.cos(mid), C.c[1] + r * Math.sin(mid)], off] });
+  }
+  return out;
+}
+
+/**
+ * Outline items { fillet: r } between two arounds made arounds of their own: a circle of radius r touching both from
+ * outside, on the side their tangent would run (right of the way from one centre to the next if counter-clockwise, left
+ * if cw), turning the other way — the outline goes from one circle round it onto the next (a figure-8's neck).
+ */
+function resolveFillets(items: unknown[], closed: boolean): unknown[] {
+  const isFillet = (x: unknown): x is { fillet: unknown } => !!x && typeof x === "object" && !Array.isArray(x) && "fillet" in x;
+  const isAround = (x: unknown): x is { around: Args } => !!x && typeof x === "object" && !Array.isArray(x) && "around" in x;
+  if (!items.some(isFillet)) return items;
+  const n = items.length, out = items.slice();
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (!isFillet(it)) continue;
+    const w = `outline[${i}]`, r = num(it.fillet, `${w}: fillet`);
+    if (!(r > 0)) throw new Error(`${w}: fillet > 0`);
+    const pi = i > 0 ? i - 1 : closed ? n - 1 : -1, ni = i < n - 1 ? i + 1 : closed ? 0 : -1;
+    const A = pi >= 0 ? items[pi] : null, B = ni >= 0 ? items[ni] : null;
+    if (!isAround(A) || !isAround(B)) throw new Error(`${w}: a fillet goes between two arounds`);
+    const a1 = A.around ?? {}, a2 = B.around ?? {}, cw = !!a1.cw;
+    if (cw !== !!a2.cw) throw new Error(`${w}: a fillet goes between arounds turning the same way (both cw or neither)`);
+    const c1 = p2(a1.center, `${w}: around.center`), c2 = p2(a2.center, `${w}: around.center`);
+    const a = num(a1.r, `${w}: around.r`) + r, b = num(a2.r, `${w}: around.r`) + r;
+    const dx = c2[0] - c1[0], dy = c2[1] - c1[1], d = Math.hypot(dx, dy);
+    if (!(d > 1e-9) || d > a + b || d < Math.abs(a - b))
+      throw new Error(`${w}: no fillet of r ${r3(r)} touches both circles${d > a + b ? ` — they're too far apart: r ${r3((d - a - b) / 2 + r)} at least` : ""}`);
+    const x = (a * a - b * b + d * d) / (2 * d), h = Math.sqrt(Math.max(0, a * a - x * x)), ux = dx / d, uy = dy / d;
+    const [nx, ny] = cw ? [-uy, ux] : [uy, -ux];
+    out[i] = { around: { center: [c1[0] + x * ux + h * nx, c1[1] + x * uy + h * ny], r, cw: !cw } };
   }
   return out;
 }
@@ -360,13 +394,19 @@ function outlineEdges(f: Frame, items0: unknown, closed: boolean): Edge[] {
 
 /** A flat face from an outline (and holes), facing the plane's normal. */
 function sketchFace(f: Frame, outline: unknown, holes: unknown): Face {
-  const flat = (items: unknown) => {
+  // (an outline crossing itself makes a face — and a solid — that isn't valid, refused here rather than at a later
+  // boolean; an around going the wrong way round is the usual cause)
+  const flat = (items: unknown, what: string) => {
     const face = makeFace(assembleWire(outlineEdges(f, items, true)));
+    if (!isValidShape(face)) {
+      const around = Array.isArray(items) && items.some((x) => !!x && typeof x === "object" && !Array.isArray(x) && "around" in x);
+      throw new Error(`sketch: ${what} crosses itself${around ? " — an around goes round counter-clockwise unless cw: true (an outline drawn clockwise needs cw on it)" : ""}`);
+    }
     return dot(face.normalAt().toTuple() as V3, f.z) < 0 ? face.flipOrientation() : face;
   };
   // (holes cut out of the face, as the app's Sketch does — wires added as holes kept the outline's turn and made a
   // broken face: a bracket's base with its three holes extruded into an invalid solid)
-  const cut = faceWithHoles(flat(outline), Array.isArray(holes) ? holes.map(flat) : [], f.z);
+  const cut = faceWithHoles(flat(outline, "the outline"), Array.isArray(holes) ? holes.map((h, i) => flat(h, `holes[${i}]`)) : [], f.z);
   if (cut.length !== 1) throw new Error("sketch: a hole cuts the outline in two — keep holes inside it");
   return cut[0];
 }
@@ -403,12 +443,53 @@ function fillIn(v: unknown, vars: Record<string, unknown>): unknown {
   return v;
 }
 
+/**
+ * check holes' report from the kernel's round holes: a wider hole meeting a narrower one's end on its axis is its
+ * counterbore (one hole: Ø, length all through, counterbore { diameter, depth }); holes of one Ø on one axis line with
+ * a gap between (two ports across a chamber, a pin's bore through a clevis's cheeks) are listed each, marked onAxis,
+ * and counted once in the summary as pieces on one axis.
+ */
+function holeReport(raw: { diameter: number; axis: V3; center: V3; length: number }[]): Args {
+  const ax = (v: V3) => ["X", "Y", "Z"].find((_, k) => Math.abs(Math.abs(v[k]) - 1) < 1e-6) ?? v.map(r3).join(",");
+  // (each on its axis line: the direction one way round, the line's foot, and its ends along it)
+  const hs = raw.map((h) => {
+    const k = h.axis.findIndex((x) => Math.abs(x) > 1e-9), a = (h.axis[k] < 0 ? mul(h.axis, -1) : h.axis) as V3, t = dot(h.center, a);
+    return { ...h, a, foot: add(h.center, mul(a, -t)) as V3, lo: t - h.length / 2, hi: t + h.length / 2, cb: undefined as undefined | { diameter: number; depth: number }, gone: false };
+  });
+  const sameLine = (p: (typeof hs)[0], q: (typeof hs)[0]) => Math.abs(dot(p.a, q.a)) > 1 - 1e-9 && Math.hypot(...add(p.foot, mul(q.foot, -1))) < 1e-4;
+  for (const n of [...hs].sort((p, q) => p.diameter - q.diameter))
+    for (const w of hs) {
+      if (w === n || w.gone || n.gone || n.cb || !(w.diameter > n.diameter + 1e-6) || !sameLine(n, w)) continue;
+      const atHi = Math.abs(w.lo - n.hi) < 1e-4, atLo = Math.abs(w.hi - n.lo) < 1e-4;
+      if (!atHi && !atLo) continue;
+      n.cb = { diameter: r3(w.diameter), depth: r3(w.length) };
+      [n.lo, n.hi] = [Math.min(n.lo, w.lo), Math.max(n.hi, w.hi)];
+      const m = (n.lo + n.hi) / 2;
+      n.center = add(n.foot, mul(n.a, m)) as V3;
+      n.length = n.hi - n.lo;
+      w.gone = true;
+    }
+  const kept = hs.filter((h) => !h.gone);
+  const label = (h: (typeof hs)[0]) => `Ø${r3(h.diameter)}${h.cb ? ` counterbore Ø${h.cb.diameter} × ${h.cb.depth}` : ""} along ${ax(h.axis)}`;
+  const on = kept.map((h) => kept.filter((q) => Math.abs(q.diameter - h.diameter) < 1e-6 && label(q) === label(h) && sameLine(h, q)).length);
+  const list = kept
+    .map((h, i) => ({ diameter: r3(h.diameter), axis: ax(h.axis), center: h.center.map(r3), length: r3(h.length), ...(h.cb ? { counterbore: h.cb } : {}), ...(on[i] > 1 ? { onAxis: on[i] } : {}) }))
+    .sort((p, q) => p.diameter - q.diameter || p.center[0] - q.center[0] || p.center[1] - q.center[1] || p.center[2] - q.center[2]);
+  // (the summary: a line's pieces counted once)
+  const count = new Map<string, number>();
+  kept.forEach((h, i) => {
+    const k = label(h) + (on[i] > 1 ? ` (${on[i]} pieces on one axis)` : "");
+    count.set(k, (count.get(k) ?? 0) + 1 / on[i]);
+  });
+  return { holes: list, summary: [...count].map(([k, n]) => `${Math.round(n)} × ${k}`).join(", ") || "no round holes" };
+}
+
 /** What a step did, in a line or two (a batch's report: not every box and volume). */
 function brief(r: Args): unknown {
   const names = (x: unknown) => (Array.isArray(x) ? x.map((b) => (b && typeof b === "object" ? (b as Args).name : b)) : x && typeof x === "object" ? [(x as Args).name] : undefined);
   const out: Args = {};
   for (const k of ["made", "changed", "removed", "colored", "renamed", "saved", "file"]) if (r[k] !== undefined) out[k] = k === "made" || k === "changed" ? names(r[k]) : r[k];
-  for (const k of ["spans", "sections", "issues", "ok", "up", "across"]) if (r[k] !== undefined) out[k] = r[k];
+  for (const k of ["spans", "sections", "issues", "warnings", "ok", "up", "across"]) if (r[k] !== undefined) out[k] = r[k];
   return Object.keys(out).length ? out : r;
 }
 
@@ -1799,7 +1880,7 @@ export class Agent {
 
   /** check for one mesh: closed (no gaps), its pieces (floating ones with size and centre), on the bed, fits, overhangs. */
   private checkMesh(b: Body, bed: number): Args {
-    const m = b.shape as TriMesh, [lo, hi] = m.boundingBox.bounds, issues: string[] = [];
+    const m = b.shape as TriMesh, [lo, hi] = m.boundingBox.bounds, issues: string[] = [], warnings: string[] = [];
     const r = meshReport(m, lo[2], `"${b.name}"`);
     if (r.open) issues.push(`not closed — ${r.open} open edge${r.open === 1 ? "" : "s"} (gaps in the mesh: a slicer may refuse it or print it wrong)`);
     const floats = (r.pieces ?? []).filter((x) => x.lo[2] > lo[2] + 0.05);
@@ -1810,8 +1891,9 @@ export class Agent {
     }
     if (Math.abs(lo[2]) > 0.01) issues.push(lo[2] > 0 ? `floats ${r3(lo[2])} mm above the bed` : `goes ${r3(-lo[2])} mm below the bed`);
     if (hi[0] - lo[0] > bed || hi[1] - lo[1] > bed || hi[2] - lo[2] > bed) issues.push(`bigger than the ${bed} mm bed`);
-    if (r.overhang > 1) issues.push(`${r3(r.overhang)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
-    return { name: b.name, kind: "mesh", triangles: m.triangleCount, ...(r.pieces && r.pieces.length > 1 ? { pieces: r.pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(r.volume), ok: !issues.length, issues };
+    // (overhang: a warning — it prints with support; ok is about what can't print as it is)
+    if (r.overhang > 1) warnings.push(`${r3(r.overhang)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
+    return { name: b.name, kind: "mesh", triangles: m.triangleCount, ...(r.pieces && r.pieces.length > 1 ? { pieces: r.pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(r.volume), ok: !issues.length, issues, ...(warnings.length ? { warnings } : {}) };
   }
 
   /** check for one solid (see check). */
@@ -1858,17 +1940,13 @@ export class Agent {
           if (p.every((q) => q[2] < lo[2] + 0.05)) continue;
           over += len / 2;
         }
-        if (over > 1) issues.push(`${r3(over)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`);
+        const warnings = over > 1 ? [`${r3(over)} mm² faces down past 45° — overhangs / bridges (support, or turn it over)`] : [];
         // (holes: every round hole — to tick off against a drawing — and a count by size and axis)
         let holes: Args | undefined;
         if (a.holes) {
-          const ax = (v: V3) => (["X", "Y", "Z"].find((_, k) => Math.abs(Math.abs(v[k]) - 1) < 1e-6) ?? v.map(r3).join(","));
-          const list = (await holesOf(s)).map((h) => ({ diameter: r3(h.diameter), axis: ax(h.axis), center: h.center.map(r3), length: r3(h.length) })).sort((p, q) => p.diameter - q.diameter || p.center[0] - q.center[0] || p.center[1] - q.center[1] || p.center[2] - q.center[2]);
-          const count = new Map<string, number>();
-          for (const h of list) count.set(`Ø${h.diameter} along ${h.axis}`, (count.get(`Ø${h.diameter} along ${h.axis}`) ?? 0) + 1);
-          holes = { holes: list, summary: [...count].map(([k, n]) => `${n} × ${k}`).join(", ") || "no round holes" };
+          holes = holeReport(await holesOf(s));
         }
-        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(volumeOf(s)), ok: !issues.length, issues, ...holes };
+        return { name: b.name, ...(pieces.length > 1 ? { pieces: pieces.length } : {}), ...(where.length ? { floating: where.slice(0, 20) } : {}), size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), volume: r3(volumeOf(s)), ok: !issues.length, issues, ...(warnings.length ? { warnings } : {}), ...holes };
     })))[0];
   }
 
@@ -2161,8 +2239,8 @@ export class Agent {
     if (Math.abs(ground) > 0.01) issues.push(ground > 0 ? `the lowest part is ${r3(ground)} mm above the bed` : `goes ${r3(-ground)} mm below the bed`);
     const over = bodies.map((b) => ({ name: b.name, area: r3(this.overhang(b.shape as Solid, ground)) })).filter((x) => x.area > 1).sort((x, y) => y.area - x.area);
     const total = over.reduce((t, x) => t + x.area, 0);
-    if (total > 1) issues.push(`${r3(total)} mm² faces down past 45° (support, or print in parts) — most: ${over.slice(0, 4).map((x) => `${x.name} ${x.area}`).join(", ")}`);
-    return { together: bodies.length, size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), ok: !issues.length, issues, note: "parts overlapping or touching print as one piece only if joined (union) — or print them apart" };
+    const warnings = total > 1 ? [`${r3(total)} mm² faces down past 45° (support, or print in parts) — most: ${over.slice(0, 4).map((x) => `${x.name} ${x.area}`).join(", ")}`] : [];
+    return { together: bodies.length, size: [0, 1, 2].map((k) => r3(hi[k] - lo[k])), ok: !issues.length, issues, ...(warnings.length ? { warnings } : {}), note: "parts overlapping or touching print as one piece only if joined (union) — or print them apart" };
   }
 
   async save(a: Args): Promise<Args> {
