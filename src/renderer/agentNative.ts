@@ -8,7 +8,7 @@
  * the same BREP); `hash(kind, place)` gives the replicad hashCode kernel.ts's ops still take.
  */
 import type { Edge, Face } from "replicad";
-import { faceSegments, isMesh, isValidShape, listHoles, meshForExport, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, TriMesh, type IndexedMesh, type Shape, type Solid, type V3 } from "./kernel";
+import { faceSegments, isMesh, isValidShape, listHoles, meshForExport, nearestOnEdge, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, TriMesh, type IndexedMesh, type Shape, type Solid, type V3 } from "./kernel";
 import { measureArea, measureDistanceBetween } from "replicad";
 import { call, info, isNative, mesh, twinView, whenFull } from "./kernelClient";
 import { makesNatively, nativeMade, nativeMadeAll } from "./macrosNative";
@@ -247,6 +247,12 @@ export async function holesOf(shape: Solid): Promise<{ diameter: number; axis: V
 export async function faceSegmentsAt(shape: Shape, place: number): Promise<{ normal: V3; point: V3; segs: [V3, V3][] } | null> {
   const n = nativeOf(shape);
   return n ? kn.faceSegments(n, place) : faceSegments(shape, readerOf(shape).hash("face", place));
+}
+
+/** kernel.ts nearestOnEdge by place. */
+export async function nearestOnEdgeAt(shape: Shape, place: number, p: V3): Promise<V3 | null> {
+  const n = nativeOf(shape);
+  return n ? kn.nearestOnEdge(n, place, p) : nearestOnEdge(shape, readerOf(shape).hash("edge", place), p);
 }
 
 /** kernel.ts nearestOnFace by place. */

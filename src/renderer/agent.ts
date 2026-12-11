@@ -13,7 +13,7 @@ import {
 } from "./kernel";
 import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
-import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
+import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnEdgeAt, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
 import * as kn from "./kernelApi.gen";
 import { nativeReady } from "./kernelClient";
 import { sendFont } from "./toolsNative";
@@ -312,7 +312,11 @@ function resolveFillets(items: unknown[], closed: boolean): unknown[] {
     if (!(r > 0)) throw new Error(`${w}: fillet > 0`);
     const pi = i > 0 ? i - 1 : closed ? n - 1 : -1, ni = i < n - 1 ? i + 1 : closed ? 0 : -1;
     const A = pi >= 0 ? items[pi] : null, B = ni >= 0 ? items[ni] : null;
-    if (!isAround(A) || !isAround(B)) throw new Error(`${w}: a fillet goes between two arounds`);
+    if (!isAround(A) || !isAround(B)) {
+      // (between lines / arcs: filletCorners, once the outline is written out)
+      if (isAround(A) || isAround(B)) throw new Error(`${w}: a fillet next to an around goes between two arounds`);
+      continue;
+    }
     const a1 = A.around ?? {}, a2 = B.around ?? {}, cw = !!a1.cw;
     if (cw !== !!a2.cw) throw new Error(`${w}: a fillet goes between arounds turning the same way (both cw or neither)`);
     const c1 = p2(a1.center, `${w}: around.center`), c2 = p2(a2.center, `${w}: around.center`);
@@ -345,11 +349,177 @@ function arcSlotItems(o: Args, w: string): unknown[] {
   return [at(ro, a0), { arc: [at(ro, am), at(ro, a1)] }, { arc: [end(a1, 1), at(ri, a1)] }, { arc: [at(ri, am), at(ri, a0)] }, { arc: [end(a0, -1), at(ro, a0)] }];
 }
 
+const isFilletItem = (x: unknown): x is { fillet: unknown } => !!x && typeof x === "object" && !Array.isArray(x) && "fillet" in x;
+
+/** A segment of a written-out outline (filletCorners): a line, a circular arc, or a smooth curve left as it is. */
+type FSeg = { k: "line"; a: P2; b: P2 } | { k: "arc"; a: P2; b: P2; via: P2; c: P2; r: number; ccw: boolean } | { k: "raw"; item: unknown; a: P2; b: P2 };
+const vSub = (a: P2, b: P2): P2 => [a[0] - b[0], a[1] - b[1]];
+const vAdd = (a: P2, b: P2, k: number): P2 => [a[0] + k * b[0], a[1] + k * b[1]];
+const vDot = (a: P2, b: P2) => a[0] * b[0] + a[1] * b[1];
+const vCross = (a: P2, b: P2) => a[0] * b[1] - a[1] * b[0];
+const vLen = (a: P2) => Math.hypot(a[0], a[1]);
+const vUnit = (a: P2): P2 => { const l = vLen(a); return [a[0] / l, a[1] / l]; };
+// (the left normal of a direction)
+const vLeft = (a: P2): P2 => [-a[1], a[0]];
+const turn = (x: number) => x - 2 * Math.PI * Math.floor(x / (2 * Math.PI));
+// (how far round an arc a point is from its start, the way it goes)
+const arcAt = (a: P2, c: P2, ccw: boolean, q: P2) => { const qa = Math.atan2(q[1] - c[1], q[0] - c[0]), aa = Math.atan2(a[1] - c[1], a[0] - c[0]); return turn(ccw ? qa - aa : aa - qa); };
+// (the arc's point halfway between its ends: an arc item's via, after it was trimmed)
+const arcMid = (a: P2, b: P2, c: P2, r: number, ccw: boolean): P2 => {
+  const a0 = Math.atan2(a[1] - c[1], a[0] - c[0]), sw = arcAt(a, c, ccw, b), m = ccw ? a0 + sw / 2 : a0 - sw / 2;
+  return [c[0] + r * Math.cos(m), c[1] + r * Math.sin(m)];
+};
+const segDir = (sg: FSeg, q: P2): P2 | null => {
+  if (sg.k === "line") return vUnit(vSub(sg.b, sg.a));
+  if (sg.k === "arc") { const t = vLeft(vUnit(vSub(q, sg.c))); return sg.ccw ? t : [-t[0], -t[1]]; }
+  return null;
+};
+const segHolds = (sg: FSeg, q: P2): boolean => {
+  if (sg.k === "line") { const d = vSub(sg.b, sg.a), t = vDot(vSub(q, sg.a), d) / vDot(d, d); return t >= -1e-9 && t <= 1 + 1e-9; }
+  if (sg.k === "arc") { const sw = arcAt(sg.a, sg.c, sg.ccw, sg.b), at = arcAt(sg.a, sg.c, sg.ccw, q); return at <= sw + 1e-9 || at >= 2 * Math.PI - 1e-9; }
+  return false;
+};
+// (the point of its line or circle nearest q: where a fillet centred at q touches it)
+const segFoot = (sg: FSeg, q: P2): P2 => {
+  if (sg.k === "line") { const u = vUnit(vSub(sg.b, sg.a)); return vAdd(sg.a, u, vDot(vSub(q, sg.a), u)); }
+  if (sg.k === "arc") return vAdd(sg.c, vUnit(vSub(q, sg.c)), sg.r);
+  return sg.a;
+};
+// (a circle through three points: centre, radius — or null, in a line)
+const circle3 = (a: P2, b: P2, c: P2): [P2, number] | null => {
+  const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+  if (Math.abs(d) < 1e-12) return null;
+  const a2 = vDot(a, a), b2 = vDot(b, b), c2 = vDot(c, c);
+  const ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
+  const uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
+  return [[ux, uy], vLen(vSub(a, [ux, uy]))];
+};
+// (a line — point, unit way — or circle — centre, radius — a fillet's centre runs on: the segment moved r to side s)
+type FOff = { k: "line"; p: P2; u: P2 } | { k: "circle"; c: P2; r: number };
+const segOffset = (sg: FSeg, s: number, r: number): FOff | null => {
+  if (sg.k === "line") { const u = vUnit(vSub(sg.b, sg.a)); return { k: "line", p: vAdd(sg.a, vLeft(u), s * r), u }; }
+  if (sg.k === "arc") { const ro = sg.ccw ? sg.r - s * r : sg.r + s * r; return ro > 1e-9 ? { k: "circle", c: sg.c, r: ro } : null; }
+  return null;
+};
+const offCrossings = (p: FOff, q: FOff): P2[] => {
+  if (p.k === "line" && q.k === "line") {
+    const den = vCross(p.u, q.u);
+    return Math.abs(den) < 1e-12 ? [] : [vAdd(p.p, p.u, vCross(vSub(q.p, p.p), q.u) / den)];
+  }
+  if (p.k === "line" || q.k === "line") {
+    const L = (p.k === "line" ? p : q) as { p: P2; u: P2 }, C = (p.k === "line" ? q : p) as { c: P2; r: number };
+    const f = vSub(L.p, C.c), b = vDot(f, L.u), cc = vDot(f, f) - C.r * C.r, disc = b * b - cc;
+    if (disc < -1e-12) return [];
+    const h = Math.sqrt(Math.max(0, disc));
+    return [vAdd(L.p, L.u, -b - h), vAdd(L.p, L.u, -b + h)];
+  }
+  const P = p as { c: P2; r: number }, Q = q as { c: P2; r: number };
+  const dd = vSub(Q.c, P.c), d = vLen(dd), a = P.r, b = Q.r;
+  if (!(d > 1e-9) || d > a + b + 1e-9 || d < Math.abs(a - b) - 1e-9) return [];
+  const x = (a * a - b * b + d * d) / (2 * d), h = Math.sqrt(Math.max(0, a * a - x * x)), u = vUnit(dd), n = vLeft(vUnit(dd));
+  return [vAdd(vAdd(P.c, u, x), n, h), vAdd(vAdd(P.c, u, x), n, -h)];
+};
+
+/**
+ * Each { fillet: r } left between two lines or arcs (lines, arc items, arcs by centre or radius — not a smooth curve)
+ * written out as both trimmed back and an arc of radius r touching both — the corner's inside, the way the outline turns
+ * there. Last in a closed outline (or first, right after the start): the corner at the start. `at`: each fillet's index
+ * in the outline as given (its error texts).
+ */
+function filletCorners(items: unknown[], closed: boolean, at: number[]): unknown[] {
+  if (!items.some(isFilletItem)) return items;
+  const start = p2(items[0], "outline[0]");
+  const same = (a: P2, b: P2) => vLen(vSub(a, b)) < 1e-7;
+  const segs: FSeg[] = [];
+  const corners: { before: number | null; r: number; w: string }[] = [];
+  let cur = start, k = 0;
+  for (let i = 1; i < items.length; i++) {
+    const it = items[i], w = `outline[${i}]`;
+    if (isFilletItem(it)) {
+      const wf = `outline[${at[k] ?? i}]`;
+      k++;
+      const r = num(it.fillet, `${wf}: fillet`);
+      if (!(r > 0)) throw new Error(`${wf}: fillet > 0`);
+      corners.push({ before: segs.length ? segs.length - 1 : null, r, w: wf });
+    } else if (Array.isArray(it)) {
+      const p = p2(it, w);
+      if (!same(cur, p)) segs.push({ k: "line", a: cur, b: p });
+      cur = p;
+    } else if (it && typeof it === "object" && "arc" in it) {
+      const a = (it as { arc: unknown }).arc;
+      let via: P2, to: P2;
+      if (a && typeof a === "object" && !Array.isArray(a)) ({ via, to } = arcByCenter(cur, a as Args, w));
+      else {
+        if (!Array.isArray(a) || a.length !== 2) throw new Error(`${w}: arc is [via, to] or { center, to | angle, cw }`);
+        [via, to] = [p2(a[0], w), p2(a[1], w)];
+      }
+      const cr = circle3(cur, via, to);
+      if (!cr) throw new Error(`${w}: an arc's points lie in a line`);
+      segs.push({ k: "arc", a: cur, b: to, via, c: cr[0], r: cr[1], ccw: vCross(vSub(via, cur), vSub(to, cur)) > 0 });
+      cur = to;
+    } else if (it && typeof it === "object" && "curve" in it) {
+      const c = (it as { curve: unknown }).curve;
+      const to = Array.isArray(c) && c.length ? p2(c[c.length - 1], w) : cur;
+      segs.push({ k: "raw", item: it, a: cur, b: to });
+      cur = to;
+    } else throw new Error(`${w}: a point [u, v], { arc: [via, to] } or { curve: [p1, …, to] }`);
+  }
+  if (closed && !same(cur, start)) segs.push({ k: "line", a: cur, b: start });
+  const n = segs.length;
+  const list: { i: number; j: number; r: number; w: string }[] = [];
+  for (const { before, r, w } of corners) {
+    let i: number;
+    if (before !== null) i = before;
+    else if (closed && n > 0) i = n - 1;
+    else throw new Error(`${w}: an open outline can't start or end with a fillet`);
+    let j: number;
+    if (i + 1 < n) j = i + 1;
+    else if (closed) j = 0;
+    else throw new Error(`${w}: an open outline can't start or end with a fillet`);
+    list.push({ i, j, r, w });
+  }
+  list.sort((x, y) => y.i - x.i);
+  const trim = (sg: FSeg, a: P2, b: P2): FSeg => (sg.k === "line" ? { k: "line", a, b } : sg.k === "arc" ? { ...sg, a, b, via: arcMid(a, b, sg.c, sg.r, sg.ccw) } : sg);
+  for (const { i, j, r, w } of list) {
+    const sa = segs[i], sb = segs[j], p = sa.b;
+    const ta = segDir(sa, p), tb = segDir(sb, p);
+    if (!ta || !tb) throw new Error(`${w}: a fillet goes between two lines or arcs (not a curve)`);
+    const cr = vCross(ta, tb);
+    if (Math.abs(cr) < 1e-9) throw new Error(`${w}: nothing to round there — the two meet tangent or in a straight line`);
+    const s = Math.sign(cr), oa = segOffset(sa, s, r), ob = segOffset(sb, s, r);
+    let best: [P2, P2, P2] | null = null, bestD = Infinity;
+    if (oa && ob)
+      for (const f of offCrossings(oa, ob)) {
+        const fa = segFoot(sa, f), fb = segFoot(sb, f);
+        if (!segHolds(sa, fa) || !segHolds(sb, fb)) continue;
+        const d = vLen(vSub(fa, p)) + vLen(vSub(fb, p));
+        if (d < bestD) (best = [f, fa, fb]), (bestD = d);
+      }
+    if (!best) throw new Error(`${w}: no fillet of r ${r3(r)} fits there — too big for the lines or arcs it joins`);
+    const [f, fa, fb] = best, ccw = s > 0;
+    segs[i] = trim(sa, sa.a, fa);
+    segs[j] = trim(segs[j], fb, sb.b);
+    segs.splice(i + 1, 0, { k: "arc", a: fa, b: fb, via: arcMid(fa, fb, f, r, ccw), c: f, r, ccw });
+  }
+  const out: unknown[] = [segs[0].a];
+  for (const sg of segs) {
+    if (sg.k === "line") { if (!same(sg.a, sg.b)) out.push(sg.b); }
+    else if (sg.k === "arc") { if (!same(sg.a, sg.b)) out.push({ arc: [sg.via, sg.b] }); }
+    else out.push(sg.item);
+  }
+  return out;
+}
+
 function outlineEdges(f: Frame, items0: unknown, closed: boolean): Edge[] {
   const slot = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "arcSlot" in x ? ((x as { arcSlot: Args }).arcSlot ?? {}) : null);
   const sl = slot(items0) ?? (Array.isArray(items0) && items0.length === 1 ? slot(items0[0]) : null);
   if (sl) return outlineEdges(f, arcSlotItems(sl, "outline"), true);
-  const items = Array.isArray(items0) ? roundCorners(expandAround(items0, closed), closed) : items0;
+  let items: unknown = items0;
+  if (Array.isArray(items0)) {
+    const resolved = resolveFillets(items0, closed);
+    const at = resolved.flatMap((x, i) => (isFilletItem(x) ? [i] : []));
+    items = filletCorners(roundCorners(expandAround(resolved, closed), closed), closed, at);
+  }
   // (a whole circle: { circle: [cx, cy, r] } — on its own, or as the outline's only item)
   const circ = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && "circle" in x ? (x as { circle: unknown }).circle : null);
   const c = circ(items) ?? (Array.isArray(items) && items.length === 1 ? circ(items[0]) : null);
@@ -556,7 +726,9 @@ export class Agent {
   private async pick(b: ShapeBody, sel: unknown, kind: Kind): Promise<number[]> {
     const shape = b.shape as Shape, rd = readerOf(shape);
     const byId = (x: unknown) => this.ids.placeOf(b, shape, rd, kind, num(x, `${kind} id`), (id) => this.doc.get(id)?.name);
-    if (Array.isArray(sel)) return sel.map(byId);
+    // (a list: ids and { near / along } picks, together)
+    if (Array.isArray(sel)) return [...new Set((await Promise.all(sel.map(async (x) => (x && typeof x === "object" ? this.pickBy(b, x as Args, kind) : [byId(x)])))).flat())];
+    if (sel && typeof sel === "object") return this.pickBy(b, sel as Args, kind);
     if (typeof sel === "number") return [byId(sel)];
     const s = String(sel ?? "");
     const places = (n: number) => Array.from({ length: n }, (_, i) => i);
@@ -595,6 +767,49 @@ export class Agent {
     if (r.kind !== kind) throw new Error(`"${s}" picks ${r.kind}s, not ${kind}s`);
     if (!r.ids.length) throw new Error(`"${s}" picks nothing on this object`);
     return r.ids.map((h) => rd.placeOf(kind, h));
+  }
+
+  /**
+   * Faces / edges by place: { along: "x" | "y" | "z" } — the straight edges running that way; { near: [x, y, z] } (or a
+   * list of points) — for each point the edge (face) nearest it, within `within` mm (1), refused if two are as near (a
+   * point at a corner); both: the nearest of the edges running that way. The fillets a drawing asks for, without ids.
+   */
+  private async pickBy(b: ShapeBody, o: Args, kind: Kind): Promise<number[]> {
+    const shape = b.shape as Shape, rd = readerOf(shape), what = kind === "face" ? "face" : "edge";
+    if (o.near === undefined && o.along === undefined) throw new Error(`pick ${what}s by { near: [x, y, z] } or { along: "x" | "y" | "z" }`);
+    const seams = kind === "face" ? new Set<number>() : rd.seams();
+    let places = Array.from({ length: kind === "face" ? rd.faceCount : rd.edgeCount }, (_, i) => i).filter((p) => !seams.has(p));
+    if (o.along !== undefined) {
+      if (kind === "face") throw new Error(`along picks edges, not faces`);
+      const k = ["x", "y", "z"].indexOf(String(o.along).toLowerCase());
+      if (k < 0) throw new Error(`along: "x", "y" or "z"`);
+      places = places.filter((p) => {
+        if (rd.edgeType(p) !== "LINE") return false;
+        const d = add(rd.edgeEnd(p), mul(rd.edgeStart(p), -1)), l = Math.hypot(...d);
+        return l > 1e-9 && Math.abs(d[k]) / l > 1 - 1e-6;
+      });
+      if (!places.length) throw new Error(`no straight edge runs along ${"xyz"[k]} on "${b.name}"`);
+      if (o.near === undefined) return places;
+    }
+    const pts: V3[] = Array.isArray(o.near) && Array.isArray(o.near[0]) ? (o.near as unknown[]).map((q) => vec(q, "near")) : [vec(o.near, "near")];
+    const within = num(o.within, "within", 1);
+    const faces = kind === "face" ? (shape as unknown as { faces: Face[] }).faces : [];
+    const out: number[] = [];
+    for (const q of pts) {
+      const ds = await Promise.all(
+        places.map(async (p) => {
+          const on = kind === "face" ? await nearestOnFaceAt(shape, p, q, () => faces[p]) : await nearestOnEdgeAt(shape, p, q);
+          return { p, d: on ? Math.hypot(...add(on, mul(q, -1))) : Infinity };
+        }),
+      );
+      ds.sort((x, y) => x.d - y.d);
+      const [best, next] = ds;
+      const at = `[${q.map(r3).join(", ")}]`;
+      if (!best || !(best.d <= within)) throw new Error(`no ${what} within ${r3(within)} mm of ${at}${best && isFinite(best.d) ? ` — the nearest is ${r3(best.d)} mm away` : ""}`);
+      if (next && next.d - best.d < 1e-3) throw new Error(`${ds.filter((x) => x.d - best.d < 1e-3).length} ${what}s are as near ${at} (a corner where they meet) — give a point along the one you mean`);
+      out.push(best.p);
+    }
+    return [...new Set(out)];
   }
 
   /** kernel.ts's ids (replicad hashCodes) of places in a body's shape — what its ops take. */
