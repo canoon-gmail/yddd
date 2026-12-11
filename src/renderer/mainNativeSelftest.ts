@@ -65,6 +65,7 @@ export async function mainSelftest(app: any, out: string): Promise<void> {
 
 async function runMode(app: any, out: string): Promise<void> {
   if (out.startsWith("bg")) return bgJobs(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("extend")) return extendPathCheck(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out === "probe") return probe(app);
   if (out === "bench") return bench(app);
   if (out === "editbench") return editBench(app).catch((e) => log(`FAIL ${e?.message ?? e}`));
@@ -1112,4 +1113,39 @@ async function bgSession(app: any, out: string, at_: (where: string) => void): P
   log(JSON.stringify({ mode, times, checks, ops: opStats, replicadViews: views, reopenSame: JSON.stringify(rep) === JSON.stringify(reopened) }));
   rep.forEach((b: unknown, i: number) => log(`BG bodies ${i} ${JSON.stringify(b)}`));
   log("done");
+}
+
+
+/**
+ * Mode `extend`: the open file's first path lengthened through Scale (S) — its "Extend end" field, as the orange end
+ * grip sets it — and its length before / after (the user found it not working in the Tauri build).
+ */
+async function extendPathCheck(app: any): Promise<void> {
+  for (let k = 0; k < 300 && !app.doc.bodies.length; k++) await sleep(100);
+  await sleep(1500);
+  const path = app.doc.bodies.find((b: any) => b.kind === "path");
+  if (!path) return log("extend: no path in the file");
+  const len = (b: any) => r6((b.shape.edges as any[]).reduce((n: number, e: any) => n + e.length, 0));
+  log(`extend: "${path.name}" ${len(path)} mm, ${path.shape.edges.length} edges`);
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: path.id, id: 0 }]);
+  app.opScale();
+  for (let k = 0; k < 300 && !app.op; k++) await sleep(10);
+  if (!app.op) return log("extend: FAIL the Scale panel didn't open");
+  const keys = app.op.inputs.map((i: any) => i.dataset.key);
+  log(`extend: panel fields ${keys.join(",")}; grips ${(app.op.drags ?? app.op.def?.drags ?? []).length ?? "?"}`);
+  const e1 = app.op.inputs.find((i: any) => i.dataset.key === "e1");
+  if (!e1) return log("extend: FAIL no Extend end field");
+  e1.value = "10";
+  e1.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(500);
+  try {
+    await app.applyOpWhenReady();
+  } catch (e) {
+    return log(`extend: FAIL apply: ${(e as Error)?.message ?? e}`);
+  }
+  await sleep(500);
+  const after = app.doc.bodies.find((b: any) => b.id === path.id) ?? app.doc.bodies.find((b: any) => b.name === path.name);
+  log(`extend: after ${after ? len(after) : "?"} mm (want +10), undo label "${app.doc.undoLabel ?? ""}"`);
+  log("extend: done");
 }
