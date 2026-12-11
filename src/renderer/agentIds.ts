@@ -6,8 +6,10 @@
  * small numbers the next version of the shape reuses, so a stale place would quietly pick another face. So agent ids
  * are opaque numbers from this per-session table, the same in both kernels (kernel = native | wasm):
  *  - an id names {body, shape version, face | edge, place} and the sub-shape's print (type, centre / middle, area /
- *    length, normal: kernel.ts facePrint / edgePrint) — `1 + hash32(shape serial, kind, place) % (2^31 − 1)`,
- *    collisions bumped; one id per sub-shape per shape version, given again on the next scene.
+ *    length, normal: kernel.ts facePrint / edgePrint) — `1 + hash32(shape serial, kind, print rounded) % (2^31 − 1)`,
+ *    collisions bumped; one id per sub-shape per shape version, given again on the next scene. From the print, not
+ *    the place: the kernels list a shape's faces / edges in their own order after a boolean (native vs WASM), and the
+ *    same face must get the same id in both (a recipe's ids work in either build).
  *  - resolved against the body's current shape: the same version → its place; a later version (an edit since) → the
  *    one sub-shape there with the same print (it didn't change: a far edge after a fillet, as hashCodes of untouched
  *    sub-shapes stayed), else "from an earlier version of … — call scene with detail again"; another body's id, or one
@@ -41,6 +43,14 @@ function hash32(...xs: number[]): number {
   return h;
 }
 
+/** A print as whole numbers for the id's hash: type, centre to 0.001 mm, size to 0.001, normal to 1e-4 (a face in the
+ * other kernel, a last bit off, gets the same id; edges: their ends' order doesn't enter — the middle and length). */
+function printKey(p: Print): number[] {
+  const t = [...p.type].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0, 0x811c9dc5);
+  const q = (x: number, k: number) => Math.round(x * k) | 0;
+  return [t, ...p.at.map((x) => q(x, 1e3)), q(p.size, 1e3), ...(p.dir ? p.dir.map((x) => q(x, 1e4)) : [])];
+}
+
 /** kernel.ts fitsPrint: same type, centre and size to a hair (1e-5 of the size), flat faces' normals parallel. */
 function fits(p: Print, want: Print): boolean {
   if (p.type !== want.type) return false;
@@ -71,10 +81,10 @@ export class AgentIds {
     const key = (kind === "face" ? "f" : "e") + place;
     const have = m.get(key);
     if (have !== undefined) return have;
-    const serial = this.serialOf(shape);
-    let id = 1 + (hash32(serial, kind === "face" ? 1 : 2, place) % MOD);
+    const serial = this.serialOf(shape), pr = print();
+    let id = 1 + (hash32(serial, kind === "face" ? 1 : 2, ...printKey(pr)) % MOD);
     while (this.byId.has(id)) id = id === MOD ? 1 : id + 1;
-    this.byId.set(id, { body, shape: new WeakRef(shape), serial, kind, place, print: print() });
+    this.byId.set(id, { body, shape: new WeakRef(shape), serial, kind, place, print: pr });
     m.set(key, id);
     return id;
   }

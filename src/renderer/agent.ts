@@ -536,13 +536,28 @@ export class Agent {
       out.faces = rd.faceCount;
       out.edges = rd.edgeCount;
       if (detail) {
-        out.faceList = Array.from({ length: Math.min(80, rd.faceCount) }, (_, p) => {
+        // (in a fixed order — by centre / middle, low to high Z, then Y, X, size — not the kernel's: WASM and native list a
+        // shape's faces / edges in their own order after a boolean; the same first 80 / 120 and ids in both builds)
+        const q = (x: number) => Math.round(x * 1e3);
+        const byPos = (a: { at: V3; size: number }, b: { at: V3; size: number }) =>
+          q(a.at[2]) - q(b.at[2]) || q(a.at[1]) - q(b.at[1]) || q(a.at[0]) - q(b.at[0]) || q(a.size) - q(b.size);
+        const facePlaces = Array.from({ length: rd.faceCount }, (_, p) => ({ p, at: rd.faceCenter(p), size: rd.faceArea(p) })).sort(byPos).slice(0, 80);
+        out.faceList = facePlaces.map(({ p }) => {
           const flat = rd.faceType(p) === "PLANE", n = flat ? rd.faceNormal(p) : null;
           return { id: this.ids.idOf(b.id, s, "face", p, () => rd.print("face", p)), type: rd.faceType(p), center: rd.faceCenter(p).map(r3), ...(n ? { normal: mul(n, 1 / (Math.hypot(...n) || 1)).map(r3) } : {}), area: r3(rd.faceArea(p)) };
         });
         const seams = rd.seams();
-        out.edgeList = Array.from({ length: rd.edgeCount }, (_, p) => p).filter((p) => !seams.has(p)).slice(0, 120).map((p) => ({ id: this.ids.idOf(b.id, s, "edge", p, () => rd.print("edge", p)), type: rd.edgeType(p), from: rd.edgeStart(p).map(r3), to: rd.edgeEnd(p).map(r3), length: r3(rd.edgeLength(p)) }));
-        if (rd.faceCount > 80 || rd.edgeCount > 120) out.note = "lists cut short (first 80 faces / 120 edges)";
+        const edgePlaces = Array.from({ length: rd.edgeCount }, (_, p) => p).filter((p) => !seams.has(p)).map((p) => ({ p, at: rd.edgeMid(p), size: rd.edgeLength(p) })).sort(byPos).slice(0, 120);
+        // (an edge's ends in a fixed order too: the kernels may run it either way)
+        const ends = (p: number): [V3, V3] => {
+          const a = rd.edgeStart(p).map(r3) as V3, c = rd.edgeEnd(p).map(r3) as V3;
+          return (a[2] - c[2] || a[1] - c[1] || a[0] - c[0]) <= 0 ? [a, c] : [c, a];
+        };
+        out.edgeList = edgePlaces.map(({ p }) => {
+          const [from, to] = ends(p);
+          return { id: this.ids.idOf(b.id, s, "edge", p, () => rd.print("edge", p)), type: rd.edgeType(p), from, to, length: r3(rd.edgeLength(p)) };
+        });
+        if (rd.faceCount > 80 || rd.edgeCount > 120) out.note = "lists cut short (80 faces / 120 edges, lowest first: by centre Z, Y, X)";
       }
     }
     if (b.kind === "mesh" && b.faceColors) out.coloredFaces = coloredFaces(b.shape, b.faceColors);
