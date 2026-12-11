@@ -76,6 +76,8 @@ async function runMode(app: any, out: string): Promise<void> {
   if (out.startsWith("copy")) return copies(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("holes")) return holes(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("sweep")) return sweeps(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("pathsopen")) return pathsOpen(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("paths")) return paths(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
   const mode = isNative() ? "native" : "wasm";
   log(`start (${mode})`);
@@ -1219,4 +1221,195 @@ async function pictureCheck(app: any): Promise<void> {
   await sleep(500);
   log(`picture: after Push/Pull (want refused) — op ${app.op ? (app.op.def?.title ?? "open") : "none"}, toasts ${toasts.join(" | ") || "none"}`);
   log("picture: done");
+}
+
+// ---------------------------------------------------------------- paths (agent PM)
+
+/** A path body's facts, read with replicad from its BREP text (both kernel settings alike): edges, length, ends, box. */
+async function pathFacts(b: any): Promise<unknown> {
+  const K = await import("./kernel");
+  const w = replicadCopy(b.shape) as any;
+  const r = (x: number) => Math.round(x * 1e6) / 1e6;
+  const p3 = (p: any) => (Array.isArray(p) ? p : p.toTuple()).map(r);
+  const [lo, hi] = w.boundingBox.bounds;
+  return {
+    name: b.name, kind: b.kind, native: isNShape(b.shape),
+    edges: w.edges.length, types: w.edges.map((e: any) => e.geomType).join(","),
+    length: r(w.edges.reduce((n: number, e: any) => n + e.length, 0)),
+    ends: K.pathEnds(w).map((e: any) => p3(e.point)),
+    box: [...lo, ...hi].map(r),
+  };
+}
+
+/** Every body: a path's facts, else report()'s. */
+async function pathReport(app: any): Promise<unknown[]> {
+  const solids = report(app);
+  return Promise.all(app.doc.bodies.map(async (b: any, i: number) => (b.kind === "path" ? pathFacts(b) : solids[i])));
+}
+
+async function pathsOpen(app: any): Promise<void> {
+  for (let k = 0; k < 300 && !app.doc.bodies.length; k++) await sleep(100);
+  await sleep(2000);
+  const mode = isNative() ? "native" : "wasm";
+  const views0 = stats.views;
+  // (what the app reads of them on the way: drawn, snapped to, picked — the viewport's snap points of each)
+  for (const b of app.doc.bodies.filter((b: any) => b.kind === "path")) {
+    const v = app.viewport.views.get(b.id);
+    if (v) app.viewport.snapsOf(v);
+  }
+  const rep = (await pathReport(app)).filter((x: any) => x.kind === "path");
+  log(`PATHSOPEN ${JSON.stringify({ mode, paths: rep.length, native: rep.filter((x: any) => x.native).length, replicadViews: stats.views - views0 })}`);
+  rep.forEach((x: any, i: number) => log(`PATHSOPEN path ${i} ${JSON.stringify({ ...x, native: undefined })}`));
+  log("done");
+}
+
+async function paths(app: any, out: string): Promise<void> {
+  for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
+  const mode = isNative() ? "native" : "wasm";
+  log(`paths start (${mode})`);
+  // (toasts logged: refusals show there)
+  const toast = app.toast.bind(app);
+  app.toast = (m: string, k?: string) => (log(`toast${k ? ` (${k})` : ""}: ${m}`), toast(m, k));
+  const K = await import("./kernel");
+  const THREE = await import("three");
+  const times: Record<string, number> = {};
+  const viewsAt: Record<string, number> = {};
+  const byName = (n: string) => app.doc.bodies.find((b: any) => b.name === n);
+  const last = () => app.doc.bodies.at(-1);
+  const settle = async (v: number) => {
+    for (let k = 0; k < 3000 && app.doc.version === v; k++) await sleep(5);
+    await app.whenIdle();
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (!i) throw new Error(`no field ${key}`);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+    i.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const select = (items: [string, string, number][]) => {
+    app.setMode(items.some(([k]) => k === "edge") ? "edge" : items.some(([k]) => k === "face") ? "face" : "body");
+    app.setSelection(items.map(([kind, n, id]) => ({ kind, body: byName(n).id, id })));
+  };
+  /** Timed till the model changed; `set`: the panel's fields, then Apply. */
+  const step = async (name: string, start: () => unknown, set?: Record<string, number>) => {
+    const v = app.doc.version, t0 = performance.now(), v0 = stats.views;
+    await start();
+    if (set) {
+      for (let k = 0; k < 1000 && !app.op; k++) await sleep(10);
+      if (!app.op) throw new Error(`${name}: the panel didn't open`);
+      for (const [k, x] of Object.entries(set)) setField(k, x);
+      await sleep(150);
+      await app.applyOpWhenReady();
+    }
+    await settle(v);
+    times[name] = Math.round(performance.now() - t0);
+    viewsAt[name] = stats.views - v0;
+    if (app.doc.version === v) log(`step ${name}: no change ${app.op ? `(panel: ${app.opPanel?.querySelector(".op-error")?.textContent})` : ""}`);
+    app.endInteractions?.();
+  };
+  const made = async (name: string, f: () => unknown): Promise<string> => (await step(name, f), last().name);
+  const sketchDone = async (name: string, opens: any[][]) => {
+    await step(name, async () => {
+      app.setSelection([]);
+      app.startSketch();
+      for (let k = 0; k < 500 && app.tool?.name !== "Sketch"; k++) await sleep(10);
+      app.tool.load([], opens);
+      app.tool.finish();
+    });
+  };
+  const S7 = Math.SQRT1_2 * 10;
+  // Made: Sketch Done (a line, a bend), a tool's finish, Edge → Path (a box's top edges, a path's two lines)
+  await sketchDone("sketch_done", [[{ kind: "line", a: [0, 0, 0], b: [20, 5, 0] }], [{ kind: "line", a: [0, 30, 0], b: [0, 50, 0] }, { kind: "arc", a: [0, 50, 0], m: [10 - S7, 50 + S7, 0], b: [10, 60, 0] }]]);
+  const bend = last().name;
+  const zig = await made("finish", () => app.finish(K.sketchPath([{ kind: "line", a: [40, 0, 0], b: [50, 0, 0] }, { kind: "line", a: [50, 0, 0], b: [50, 10, 2] }, { kind: "line", a: [50, 10, 2], b: [60, 10, 2] }]) as never, "Path", "path"));
+  const box = await made("box", () => app.finish(makeBox(Z, [0, -40, 5], 10, 20, 10), "Box", "solid"));
+  {
+    const v = await viewOf(byName(box));
+    const top = v.edges.filter((e: any) => Math.abs(e.startPoint.z - 15) < 1e-6 && Math.abs(e.endPoint.z - 15) < 1e-6).slice(0, 3).map((e: any) => e.hashCode);
+    await step("edge_path_box", () => (select(top.map((id: number) => ["edge", box, id] as [string, string, number])), app.duplicate()));
+  }
+  {
+    const z = byName(zig);
+    await step("edge_path_path", () => (app.setMode("edge"), app.setSelection(z.shape.edges.slice(0, 2).map((e: any) => ({ kind: "edge", body: z.id, id: e.hashCode }))), app.duplicate()));
+  }
+  // Edited: Move, Rotate, Duplicate, Mirror, Scale, Extend end, Array copy, Array along a path
+  select([["body", zig, 0]]);
+  app.startTransform("translate");
+  await step("move", () => app.applyTransform({ type: "translate", vector: [3, 1, 0] }));
+  app.startTransform("rotate");
+  await step("rotate", () => app.applyTransform({ type: "rotate", angleDeg: 30, center: [50, 5, 1], axis: [1, 0, 0] }));
+  app.endInteractions();
+  select([["body", zig, 0]]);
+  await step("duplicate", () => app.duplicate());
+  app.endInteractions();
+  select([["body", bend, 0]]);
+  app.mirrorCopy();
+  await step("mirror", async () => {
+    for (let k = 0; k < 200 && !app.op; k++) await sleep(10);
+    setField("dir", 2);
+    await sleep(200);
+    await app.applyOpWhenReady();
+  });
+  const line = app.doc.bodies.find((b: any) => b.kind === "path" && b.shape.edges.length === 1)?.name;
+  select([["body", line, 0]]);
+  await step("scale", () => app.opScale(), { s: 150 });
+  select([["body", line, 0]]);
+  await step("extend", () => app.opScale(), { e1: 10, e0: -2 });
+  select([["body", zig, 0]]);
+  await step("array", () => app.run("edit.array", false), { n: 3, gap: 5, total: 0, dir: 1 });
+  const ball = await made("sphere", () => app.finish(makeSphereAt([0, 30, 0], 2), "Sphere", "solid"));
+  await step("array_along", () => (select([["body", ball, 0], ["body", bend, 0]]), app.arrayCopy()), { n: 4, fill: 1, gap: 10, turn: 1 });
+  // Used: Sweep, Loft face, Scrape, Cut by a straight path
+  const rect = await made("rect", () => app.finish(makeRectFace({ origin: [0, 30, 0], x: [1, 0, 0], y: [0, 0, 1], z: [0, -1, 0] }, [0, 30, 0], 6, 3), "Rectangle", "face"));
+  await step("sweep", () => (select([["body", rect, 0], ["body", bend, 0]]), app.run("op.sweep", false)), { round: 1 });
+  const p1 = await made("p1", () => app.finish(K.sketchPath([{ kind: "line", a: [0, 100, 0], b: [20, 100, 0] }]) as never, "Path", "path"));
+  const p2 = await made("p2", () => app.finish(K.sketchPath([{ kind: "arc", a: [0, 110, 5], m: [10, 112, 5], b: [20, 110, 5] }]) as never, "Path", "path"));
+  await step("loft_face", () => (select([["body", p1, 0], ["body", p2, 0]]), app.run("op.loft", false)), {});
+  const box3 = await made("box3", () => app.finish(makeBox(Z, [0, -80, 10], 20, 20, 20), "Box", "solid"));
+  const blade = await made("blade", () => app.finish(K.sketchPath([{ kind: "arc", a: [-15, -95, 25], m: [0, -95, 18], b: [15, -95, 25] }]) as never, "Path", "path"));
+  const route = await made("route", () => app.finish(K.sketchPath([{ kind: "line", a: [0, -95, 18], b: [0, -65, 18] }]) as never, "Path", "path"));
+  void box3;
+  await step("scrape", () => (select([["body", blade, 0], ["body", route, 0]]), app.run("op.scrape", false)), { big: 0 });
+  const box4 = await made("box4", () => app.finish(makeBox(Z, [80, 0, 10], 20, 20, 20), "Box", "solid"));
+  const cutter = await made("cutter", () => app.finish(K.sketchPath([{ kind: "line", a: [83, -20, 30], b: [83, 20, 30] }]) as never, "Path", "path"));
+  await step("cut_by_path", () => app.opCut([byName(box4).id], { path: byName(cutter).id }));
+  // Edit in sketch of a path: opened and Done (the path given back, its name kept)
+  await step("edit_in_sketch", async () => {
+    select([["body", zig, 0]]);
+    app.startSketch();
+    for (let k = 0; k < 500 && app.tool?.name !== "Sketch"; k++) await sleep(10);
+    if (app.tool?.name !== "Sketch") throw new Error("edit in sketch: not open");
+    app.tool.finish();
+  });
+  // Read: snapping to a path's ends (the draw tools' frame), the viewport's snap points of every path
+  const v0 = stats.views;
+  const snaps: unknown[] = [];
+  for (const b of app.doc.bodies.filter((b: any) => b.kind === "path")) {
+    const f: any = await pathFacts(b);
+    const e = f.ends[0];
+    const dir = e ? app.pathEndAt(new THREE.Vector3(...e)) : null;
+    const v = app.viewport.views.get(b.id);
+    snaps.push({ name: b.name, endDir: dir ? dir.toArray().map(r6) : null, snaps: v ? app.viewport.snapsOf(v).kinds.length : -1 });
+  }
+  viewsAt.read = stats.views - v0;
+  // Deleted, undo / redo
+  select([["body", route, 0]]);
+  await step("delete", () => app.run("edit.delete", false));
+  await step("undo", () => app.doc.undo());
+  await step("redo", () => app.doc.redo());
+  await step("undo2", () => app.doc.undo());
+  const views = stats.views;
+  const before = await pathReport(app);
+  const path = `${out.slice(5) || "/tmp/pm/paths"}-${mode}.yddd`;
+  await app.saveTo(path);
+  await app.openFrom(path);
+  await sleep(1000);
+  const reopened = await pathReport(app);
+  log(JSON.stringify({ mode, times, viewsAt, replicadViews: views, ops: opStats, same: JSON.stringify(before.map((b: any) => ({ ...b, native: undefined }))) === JSON.stringify(reopened.map((b: any) => ({ ...b, native: undefined }))) }));
+  log(`PATHS snaps ${JSON.stringify(snaps)}`);
+  before.forEach((b: unknown, i: number) => log(`PATHS bodies ${i} ${JSON.stringify(b)}`));
+  log(`PATHS reopened native ${reopened.filter((b: any) => b.kind === "path" && b.native).length} of ${reopened.filter((b: any) => b.kind === "path").length}`);
+  log("done");
 }

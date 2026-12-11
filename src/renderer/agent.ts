@@ -13,7 +13,7 @@ import {
 } from "./kernel";
 import { selectByNameAsync } from "./selectors";
 import { AgentIds } from "./agentIds";
-import { asBody, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnEdgeAt, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
+import { asBody, pathClosed, pathGoesNative, withFacts, boxOf, distanceOf, dropRefs, faceSegmentsAt, holesOf, makesNatively, nativeFacts, natFacts, natMadeAny, natRef, natRefs, natShape, natShapes, nearestOnEdgeAt, nearestOnFaceAt, readerOf, refArg, refValid, trianglesOf, validOf, volumeOf, type Kind, exportsNatively, exportStlNative, exportStepNative, meshForExportNative, solidToMeshNative } from "./agentNative";
 import * as kn from "./kernelApi.gen";
 import { nativeReady } from "./kernelClient";
 import { sendFont } from "./toolsNative";
@@ -957,15 +957,24 @@ export class Agent {
                 if (!(pitch !== 0)) throw new Error("helix.pitch: not 0 (negative: left-handed)");
                 return [[0, dia, 0], [h, dia, h / pitch]];
               })();
-          const w = helixFromRows(vec(hx.center ?? [0, 0, 0], "helix.center"), vec(hx.axis ?? [0, 0, 1], "helix.axis"), rows, num(hx.start, "helix.start", 0));
+          const hargs = [vec(hx.center ?? [0, 0, 0], "helix.center"), vec(hx.axis ?? [0, 0, 1], "helix.axis"), rows, num(hx.start, "helix.start", 0)] as const;
+          // (kernel=native: a native path body — paths below too)
+          const w = (await nat("helixFromRows", [...hargs])) ?? helixFromRows(...hargs);
           return this.added([{ shape: w, name: name ?? "Helix", kind: "path", exact: !!name }], "create helix");
         }
+        const path = (w: Geom) => this.added([{ shape: w, name: name ?? "Path", kind: "path", exact: !!name }], "create path");
         if (Array.isArray(a.points3d)) {
           const pts = a.points3d.map((q, i) => vec(q, `points3d[${i}]`));
           if (pts.length < 2) throw new Error("points3d: 2 points or more");
+          const w = await nat("pointsWire", [pts, !!a.smooth]);
+          if (w) return path(w);
           edges = a.smooth ? [makeBSplineApproximation(pts, { tolerance: 1e-4, degMin: 3, degMax: 3 })] : pts.slice(1).map((q, i) => makeLine(pts[i], q));
-        } else edges = outlineEdges(planeOf(a.plane, num(a.offset, "offset", 0)), a.outline, !!a.closed);
-        return this.added([{ shape: assembleWire(edges), name: name ?? "Path", kind: "path", exact: !!name }], "create path");
+        } else {
+          const offset = num(a.offset, "offset", 0), w = await nat("outlineWire", [a.plane ?? null, offset, a.outline, !!a.closed]);
+          if (w) return path(w);
+          edges = outlineEdges(planeOf(a.plane, offset), a.outline, !!a.closed);
+        }
+        return path(assembleWire(edges));
       }
       case "text": {
         // Letters standing on a plane (default: flat on the bed, reading along +X), extruded `depth` — one solid
@@ -1021,6 +1030,15 @@ export class Agent {
       default:
         throw new Error(`create: type is box, cylinder, cone, sphere, sketch, path, text, gridfinity_bin, gridfinity_baseplate, bolt, nut, nut_trap or storage_box (got "${t}")`);
     }
+  }
+
+  /** edit move / rotate / scale / mirror of a path in the doc kernel (kernel=native): kernel.ts's functions as rows, a native path body. */
+  private async pathMoved(g: Wire, op: string, a: Args, mid: V3, lo: V3): Promise<Shape> {
+    const r = await refArg(g as unknown as Shape);
+    if (op === "move") return natShape("translateShape", [r, vec(a.by, "by")]);
+    if (op === "rotate") return natShape("rotateShape", [r, num(a.angle, "angle"), vec(a.center ?? mid, "center"), vec(a.axis ?? [0, 0, 1], "axis")]);
+    if (op === "scale") return natShape("scaleShape", [r, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center")]);
+    return natShape("mirrorShape", [r, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [1, 0, 0], "normal")]);
   }
 
   /** create sketch from a flat face in the doc kernel (kernel=native): the face (copied, or its outline moved in), extruded / revolved there. */
@@ -1389,7 +1407,9 @@ export class Agent {
         const g = b.shape as Shape | Wire | TriMesh;
         const [lo, hi] = boxOf(g), mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2) as V3;
         // (kernel=native: a solid / face in the doc kernel — mainNativeOps, as the app's Move / Rotate / Scale / Mirror)
-        const s: Geom = mn.goesNative(g as Geom) ? await (op === "move" ? mn.transformed(g as Shape, [{ type: "translate", vector: vec(a.by, "by") }])
+        // (a path: in the doc kernel too — a native path body, kernel.ts's functions as rows)
+        const s: Geom = pathGoesNative(g, "translateShape", "rotateShape", "scaleShape", "mirrorShape") ? await this.pathMoved(g as Wire, op, a, mid, lo)
+          : mn.goesNative(g as Geom) ? await (op === "move" ? mn.transformed(g as Shape, [{ type: "translate", vector: vec(a.by, "by") }])
           : op === "rotate" ? mn.transformed(g as Shape, [{ type: "rotate", angleDeg: num(a.angle, "angle"), center: vec(a.center ?? mid, "center"), axis: vec(a.axis ?? [0, 0, 1], "axis") }])
           : op === "scale" ? mn.scaled(g as Shape, typeof a.factor === "number" ? [a.factor, a.factor, a.factor] : vec(a.factor, "factor"), vec(a.center ?? [mid[0], mid[1], lo[2]], "center"))
           : mn.mirrored(g as Shape, vec(a.point ?? [0, 0, 0], "point"), vec(a.normal ?? [1, 0, 0], "normal")))
@@ -1403,7 +1423,8 @@ export class Agent {
       }
       case "copy": {
         const b = this.body(a.target);
-        const s = mn.goesNative(b.shape as Geom) ? await (a.by ? mn.transformed(b.shape as Shape, [{ type: "translate", vector: vec(a.by, "by") }]) : mn.cloned(b.shape as Shape))
+        const s = pathGoesNative(b.shape, "translateShape", "cloneShape") ? await (a.by ? natShape("translateShape", [await refArg(b.shape as Shape), vec(a.by, "by")]) : natShape("cloneShape", [await refArg(b.shape as Shape)]))
+          : mn.goesNative(b.shape as Geom) ? await (a.by ? mn.transformed(b.shape as Shape, [{ type: "translate", vector: vec(a.by, "by") }]) : mn.cloned(b.shape as Shape))
           : a.by ? translateShape(b.shape as Shape | Wire | TriMesh, vec(a.by, "by")) : b.shape;
         await nativeFacts([s]);
         return this.added([{ shape: s, name: typeof a.name === "string" ? a.name : `${b.name} copy`, kind: b.kind, exact: typeof a.name === "string" }], label);
@@ -1498,7 +1519,8 @@ export class Agent {
           throw new Error(`loft: "${b.name}" is a ${b.kind} — give closed paths or flat faces`);
         });
         // (open paths: a face through them — the skin from one curve to the next, to thicken or cut with)
-        const open = outs.every((o) => isWire(o as Geom) && !(o as Wire).isClosed);
+        // (a native path's from its edges' ends: no replicad view — agentNative pathClosed)
+        const open = outs.every((o) => isWire(o as Geom) && !pathClosed(o as Wire));
         // (kernel=native: in the doc kernel — paths read into it, face objects its own)
         const fn = open ? "loftFace" : "loftOutlines";
         const lofted = makesNatively(fn) ? await natShape(fn, [await Promise.all(outs.map((o) => refArg(o as Shape))), !!a.smooth])
@@ -1561,7 +1583,19 @@ export class Agent {
         const g = b.shape as Shape | Wire, made: { shape: Geom; name: string; kind: Body["kind"] }[] = [];
         // (kernel=native: each copy moved in the doc kernel — mainNativeOps, as the app's Array)
         const native = mn.goesNative(g as Geom);
-        if (op === "array") {
+        if (pathGoesNative(g, "transformCopies")) {
+          // (a path: the copies from one call to the doc kernel — native path bodies; kernel.ts translateShape / rotateShape's steps)
+          let chains: unknown[][];
+          if (op === "array") {
+            const step = vec(a.step, "step");
+            chains = Array.from({ length: n - 1 }, (_, k) => [{ type: "translate", vector: mul(step, k + 1) }]);
+          } else {
+            const total = num(a.angle, "angle", 360), each = Math.abs(Math.abs(total) - 360) < 1e-9 ? total / n : total / (n - 1);
+            const center = vec(a.center ?? [0, 0, 0], "center"), axis = vec(a.axis ?? [0, 0, 1], "axis");
+            chains = Array.from({ length: n - 1 }, (_, k) => [{ type: "rotate", angleDeg: each * (k + 1), center, axis }]);
+          }
+          made.push(...(await natShapes("transformCopies", [await refArg(g as Shape), chains])).map((shape) => ({ shape, name: b.name, kind: b.kind })));
+        } else if (op === "array") {
           const step = vec(a.step, "step");
           const at = (i: number) => (native ? mn.transformed(g as Shape, [{ type: "translate", vector: mul(step, i) }]) : translateShape(g, mul(step, i)));
           made.push(...(await Promise.all(Array.from({ length: n - 1 }, (_, k) => at(k + 1)))).map((shape) => ({ shape, name: b.name, kind: b.kind })));
@@ -2293,10 +2327,11 @@ export class Agent {
       const A = run(iL, iR), B = run(iR, iL).reverse(), mean = (q: P2[]) => q.reduce((t, p) => t + p[1], 0) / q.length;
       const top = mean(A) > mean(B) ? A : B, ext = num(a.extend, "extend", 10);
       const segs: Seg2[] = [{ kind: "line", a: [top[0][0] - ext, top[0][1]], b: top[0] }, ...smoothRun(top, false), { kind: "line", a: top[top.length - 1], b: [top[top.length - 1][0] + ext, top[top.length - 1][1]] }];
-      return { ...this.added([{ shape: sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
+      return { ...this.added([{ shape: (await nat("sketchPath", [segs.map(seg3)])) ?? sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
     }
     const segs = smoothLoop(pts);
-    if (output === "path") return { ...this.added([{ shape: sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
+    // (kernel=native: a native path body)
+    if (output === "path") return { ...this.added([{ shape: (await nat("sketchPath", [segs.map(seg3)])) ?? sketchPath(segs.map(seg3)), name: name ?? "Trace", kind: "path", exact: !!name }], "trace"), ...report };
     if (output !== "face") throw new Error('trace: output "face", "path" or "top"');
     if (makesNatively("sketchFaces", "translateShape", "extrudeFace")) {
       // (kernel=native: the face, and its extrusion, in the doc kernel)
@@ -2653,7 +2688,7 @@ export class Agent {
   /** One tool by name (a batch step, or call). */
   private async run(tool: string, a: Args): Promise<Args> {
     // (kernel=native: the bodies' full native facts here first — boxes, volumes, faces' centres … read from them)
-    await nativeFacts(this.doc.bodies.filter(isBrep).map((b) => b.shape));
+    await nativeFacts(this.doc.bodies.filter((b) => isBrep(b) || b.kind === "path").map((b) => b.shape));
     switch (tool) {
       case "scene": return this.scene(a);
       case "create":

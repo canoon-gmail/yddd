@@ -18,9 +18,9 @@
  * kernel=wasm (and always in the Electron build) nothing here runs: bodies are replicad shapes as before.
  */
 import { Compound, CompSolid, Edge, Face, Shape as OcShape, Shell, Solid, Vertex, Wire } from "replicad";
-import { deserialize, serializeShape, takeMesh, type Geom, type Shape, type Tessellation } from "./kernel";
-import { infoSoon, isNative, read, release, setNative, twinOf, twinView, write, type Want } from "./kernelClient";
-import { meshTessellation, ShapeRef, type MeshView } from "./shapeRef";
+import { deserialize, serializeShape, takeMesh, type Geom, type Shape, type Tessellation, type V3 } from "./kernel";
+import { call, infoSoon, isNative, read, release, setNative, twinOf, twinView, write, type Want } from "./kernelClient";
+import { meshTessellation, Pnt, ShapeRef, type EdgeFacts, type MeshView } from "./shapeRef";
 
 /** The native kernel is running (setting kernel=native, the Tauri build): bodies made natively. */
 export const nativeBodies = (): boolean => isNative();
@@ -164,7 +164,7 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
     if (st.text === null && text !== null) st.text = text;
     return had as Shape;
   }
-  const proto = (CLASS[ref.info.type] ?? (ref.kind === "face" ? Face : Solid)).prototype;
+  const proto = (CLASS[ref.info.type] ?? (ref.kind === "face" ? Face : Solid)).prototype, wire = ref.info.type === "wire";
   const { base, view } = idsFor(ref);
   const st: State = { ref, view, text, real: null, pre: real, base };
   const target = Object.create(proto) as object;
@@ -174,6 +174,12 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
       if (k === "then") return undefined;
       // (its face / edge lists before the replicad shape is made: stand-ins too, see subList)
       if ((k === "faces" || k === "edges") && !st.real) return subList(st, k);
+      // (a path's box and whether it's closed: from its facts — full facts', pathFacts' — when known)
+      if (wire && !st.real) {
+        if (k === "boundingBox" && st.ref.info.bbox) return { bounds: st.ref.info.bbox };
+        const pf = k === "isClosed" ? pathFacts.get(proxy) : undefined;
+        if (pf) return pf.ends.length === 0;
+      }
       return Reflect.get(realOf(st), k, recv);
     },
     set(_t, k, v) {
@@ -192,6 +198,8 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
   // (its full facts — centres, areas, box — asked for now if it's not big: the viewport's gizmo, snapping and the
   // agent read them; until they come those read the replicad shape. Big ones' take seconds in the doc kernel)
   if (fullSoon && !ref.full && ref.info.counts.faces <= FULL_SOON_FACES) infoSoon(ref);
+  // (a path: its ends asked for now — snapping to them, Sweep's begin / end, Scale's end grips read them at once)
+  if (wire) void pathFactsAsync(proxy).catch(() => {});
   return proxy as Shape;
 }
 
@@ -203,15 +211,23 @@ export function nshapeOf(ref: ShapeRef, text: string | null, real: Shape | null 
 function subList(st: State, k: "faces" | "edges"): unknown[] {
   let list = k === "faces" ? st.faces : st.edges;
   if (!list) {
-    const n = k === "faces" ? st.ref.info.counts.faces : st.ref.info.counts.edges, proto = (k === "faces" ? Face : Edge).prototype;
+    const n = k === "faces" ? st.ref.info.counts.faces : st.ref.info.counts.edges, proto = (k === "faces" ? Face : Edge).prototype, wire = st.ref.info.type === "wire";
     list = Array.from({ length: n }, (_, i) => {
       let real: object | null = null;
       const it = () => (real ??= ((k === "faces" ? (st.realFaces ??= realOf(st).faces) : (st.realEdges ??= realOf(st).edges)) as unknown as object[])[i]);
+      // (a path's edges: their type, ends, length and middle from the ShapeRef too — main.ts reads them on paths a lot)
+      const ef = k === "edges" && wire ? st.ref.info.edges[i] : undefined;
       return new Proxy(Object.create(proto) as object, {
         get(_t, p, recv) {
           if (p === "then") return undefined;
           if (p === "hashCode") return st.base + i;
           if (p === "geomType" && k === "faces") return st.ref.info.faces[i]?.type ?? Reflect.get(it(), p, recv);
+          if (ef && !st.real) {
+            const at = edgeFact(ef, p);
+            if (at !== undefined) return at;
+            // (t = 0, ½, 1 — what the facts have; others: the replicad edge's)
+            if (p === "pointAt") return (t = 0) => (t === 0 ? factPoint(ef.start) : t === 1 ? factPoint(ef.end) : t === 0.5 ? factPoint(ef.mid) : undefined) ?? (it() as Edge).pointAt(t);
+          }
           return Reflect.get(it(), p, recv);
         },
         set: (_t, p, v) => Reflect.set(it(), p, v),
@@ -222,6 +238,29 @@ function subList(st: State, k: "faces" | "edges"): unknown[] {
     else st.edges = list;
   }
   return [...list];
+}
+
+/** replicad's Point as a path edge's facts give it (shapeRef Pnt: x / y / z, toTuple; `delete` as replicad's). */
+class FactPoint extends Pnt {
+  delete(): void {}
+}
+const factPoint = (p: V3 | null): FactPoint | undefined => (p ? new FactPoint(p[0], p[1], p[2]) : undefined);
+
+/** What a path edge's EdgeFacts answer of replicad's Edge (undefined: not from them — its replicad edge's then). */
+function edgeFact(ef: EdgeFacts, p: string | symbol): unknown {
+  switch (p) {
+    case "geomType":
+      return ef.type;
+    case "startPoint":
+      return factPoint(ef.start);
+    case "endPoint":
+      return factPoint(ef.end);
+    case "length":
+      return ef.length;
+    case "isClosed":
+      return ef.closed;
+  }
+  return undefined;
 }
 
 /**
@@ -339,6 +378,59 @@ export const BODY: Want = { mesh: "auto", info: "fast", brep: true };
  */
 export const bodyWant = (faces: number, mesh: Want["mesh"] = "auto", brep = true): Want => ({ mesh, info: faces <= FULL_INLINE_FACES ? "full" : "fast", brep });
 
+// ---------------------------------------------------------------- paths
+
+/**
+ * Want for a path made in the doc kernel: its full facts in the reply (a wire's are quick — its box is what main.ts
+ * reads at once: Scrape's middles, Edit in sketch's matching), its display mesh (lines) and BREP text.
+ */
+export const PATH: Want = { mesh: "auto", info: "full", brep: true };
+
+/**
+ * A path body's shape (kernel=native): the stand-in of replicad's Wire for the doc kernel's wire `ref` — what
+ * doc.makeBody(…, "path") / finish(…, "path") take (drawn from its display mesh, saved from its BREP text, handed to
+ * rows by refFor / twinOf; no replicad wire made unless old code reads one).
+ */
+export const pathShape = (ref: ShapeRef): Promise<Wire> => nshape(ref) as unknown as Promise<Wire>;
+
+/** A path body's shape made by the doc kernel's row `fn` (sketchPath, lineWire, extendPath…): see pathShape. */
+export async function nativePath(fn: string, args: unknown[]): Promise<Wire> {
+  return pathShape(await call<ShapeRef>(fn, args, PATH));
+}
+
+/** A path's ends (kernel.ts pathEnds) and Scale's end grips (extendEnds: null — closed or not sketchable). */
+export type PathFacts = { ends: { point: V3; dir: V3 }[]; out: { point: V3; out: V3 }[] | null };
+const pathFacts = new WeakMap<object, PathFacts>();
+const pathFactsP = new WeakMap<object, Promise<PathFacts>>();
+
+/** A native path's PathFacts, asked for once (nshapeOf asks as it's made). */
+export function pathFactsAsync(s: unknown): Promise<PathFacts> {
+  const st = s && typeof s === "object" ? states.get(s) : undefined;
+  if (!st) return Promise.reject(new Error("not a native path"));
+  let p = pathFactsP.get(s as object);
+  if (!p) {
+    p = Promise.all([call<PathFacts["ends"]>("pathEnds", [st.ref]), call<PathFacts["out"]>("extendEnds", [st.ref])]).then(([ends, out]) => {
+      const f = { ends, out };
+      pathFacts.set(s as object, f);
+      return f;
+    });
+    pathFactsP.set(s as object, p);
+    p.catch(() => pathFactsP.delete(s as object));
+  }
+  return p;
+}
+
+/** A native path's PathFacts if here (else null: pathFactsAsync). */
+export const pathFactsNow = (s: unknown): PathFacts | null => (s && typeof s === "object" ? (pathFacts.get(s) ?? null) : null);
+
+/** Whether `s` is a native path body's shape (a Wire stand-in). */
+export const isNPath = (s: unknown): boolean => isNShape(s) && s instanceof Wire;
+
+/** A native path's facts (its view: edges' types / ends / lengths, box once full); null for others. */
+export function pathView(s: unknown): ShapeRef | null {
+  return isNPath(s) ? nativeView(s) : null;
+}
+
 // ---------------------------------------------------------------- meshes moved in place
 
 /**
@@ -358,9 +450,10 @@ export function movedMesh(m: MeshView, R: number[], t: [number, number, number])
   tp(m.positions, P, true);
   tp(m.normals, N, false);
   tp(m.edgeLines, E, true);
-  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < P.length; i += 3) for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], P[i + k])), (hi[k] = Math.max(hi[k], P[i + k]));
-  return { ...m, positions: P, normals: N, edgeLines: E, bbox: P.length ? Float32Array.from([...lo, ...hi]) : m.bbox };
+  // (its box from the moved points — a path's from its lines: it has no triangles)
+  const B = P.length ? P : E, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < B.length; i += 3) for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], B[i + k])), (hi[k] = Math.max(hi[k], B[i + k]));
+  return { ...m, positions: P, normals: N, edgeLines: E, bbox: B.length ? Float32Array.from([...lo, ...hi]) : m.bbox };
 }
 
 /** Rotation matrix (row-major) of `deg` round unit-ish `axis`. */

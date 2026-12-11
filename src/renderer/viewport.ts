@@ -54,7 +54,7 @@ interface Exact {
  * The native facts of a body's shape (a ShapeRef, or a replicad shape's twin), else null (read with replicad). `full`:
  * centres, areas, the box are needed — a twin without them yet is read with replicad meanwhile (they're asked for).
  */
-const nativeOf = (body: Body, full = false): ShapeRef | null => (body.kind === "solid" || body.kind === "face" ? twinView(body.shape, full) : null);
+const nativeOf = (body: Body, full = false): ShapeRef | null => (body.kind === "solid" || body.kind === "face" || body.kind === "path" ? twinView(body.shape, full) : null);
 
 /**
  * A picture's texture coordinates from its face's 4 outline corners (kernel.ts pointCenter): each point of P's place

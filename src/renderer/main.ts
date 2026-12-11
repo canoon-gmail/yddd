@@ -241,6 +241,7 @@ import * as ma from "./mainNativeArray";
 import * as mh from "./mainNativeHoles";
 import * as ms from "./mainNativeSweep";
 import * as mb from "./mainNativeBg";
+import * as mp from "./mainNativePaths";
 import { exportsNatively, exportStepNative, exportStlNative, meshForExportNative, solidToMeshNative, stlTriangleCountNative } from "./agentNative";
 import { cancel as docCancel, info as kinfo, kernelMode, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
@@ -5028,6 +5029,9 @@ export class App implements ToolHost {
       }
       sf = got instanceof Error ? { onPath: null, center: null } : got;
     }
+    // (a native path: its ends from the doc kernel first — mainNativePaths)
+    const op0 = this.op;
+    if (wire && mp.factsFirst([wire], () => this.op === op0 && this.openSweep(profile, spine, startEnd, carry), (e) => this.fail(e))) return;
     const fields: OpField[] = [{ key: "round", label: "Corners", type: "select", options: ["Sharp", "Round"], value: this.defaults.sweepRound }];
     // A profile away from the path always moves onto it (sweeping it where it is would give a solid off to
     // the side); one already at the path's end stays put unless "Centre" is ticked.
@@ -5040,7 +5044,7 @@ export class App implements ToolHost {
       try {
         if (sf && sf.onPath === null) throw new Error("profileOnPath failed");
         onPath = sf ? !!sf.onPath : profileOnPath(body.shape, profile!.faceId, wire);
-        ends = pathEnds(wire).map((e) => e.point);
+        ends = (mp.pathEndsNow(wire as Wire) ?? []).map((e) => e.point);
       } catch {
         // compute reports what is wrong
       }
@@ -5187,6 +5191,11 @@ export class App implements ToolHost {
         if (this.selection === sel) this.opLoft();
       }, (e) => this.fail(e));
       return;
+    }
+    // (native paths: whether each is closed — their ends — from the doc kernel first; their boxes / edge types are their facts')
+    if (picked.length >= 2) {
+      const sel = this.selection;
+      if (mp.factsFirst(picked, () => this.selection === sel && this.opLoft(), (e) => this.fail(e))) return;
     }
     const box = (o: Outline): [V3, V3] => this.outlineFacts.get(o)?.box ?? (o.boundingBox.bounds as [V3, V3]);
     const types = (o: Outline): string[] => this.outlineFacts.get(o)?.types ?? o.edges.map((e) => e.geomType);
@@ -5336,7 +5345,10 @@ export class App implements ToolHost {
       // (kernel=native: in the doc kernel — the draft's surface, the cut (calls_main.rs scrapeCut); latest values win)
       computeAsync: !nativeBodies() ? undefined : async (v) => {
         if (!route) throw new OpWaiting(todo);
-        const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
+        // (the paths turned in the doc kernel too: native paths)
+        const turnedN = async (w: Wire, at: V3, k: "b" | "r"): Promise<Wire> =>
+          !v[k + "a"] ? w : mn.goesNative(w) ? ((await mn.transformed(w as unknown as Shape, [{ type: "rotate", angleDeg: v[k + "a"], center: at, axis: [v[k + "x"], v[k + "y"], v[k + "z"]] }])) as unknown as Wire) : turned(w, at, v, k);
+        const [bw, rw] = await Promise.all([turnedN(blade.shape as Wire, bladeAt, "b"), turnedN(route.shape as Wire, routeAt!, "r")]);
         if (v.draft) {
           const ghost = new Map<number, Shape>([[-1, await ms.scrapeSurfaced(bw, rw)]]);
           if (v.ba) ghost.set(blade.id, bw as unknown as Shape);
@@ -5548,8 +5560,9 @@ export class App implements ToolHost {
       this.toast("Scale: select one or more objects first", "error");
       return;
     }
-    // (native bodies: their boxes from the doc kernel first)
+    // (native bodies: their boxes from the doc kernel first — a native path's ends too: its end grips)
     const native = ids.some((id) => mn.goesNative(this.doc.get(id)?.shape));
+    if (native && ids.length === 1 && mp.factsFirst([this.doc.get(ids[0])!.shape], () => this.opScale(boxes), (e) => this.fail(e))) return;
     if (native && !boxes) {
       const version = this.doc.version;
       void Promise.all(ids.map(async (id) => {
@@ -5573,7 +5586,7 @@ export class App implements ToolHost {
     const text = ids.every((id) => !!this.doc.get(id)!.text);
     // One open path: an orange grip on each end — dragged, that end lengthened (Shift: both ends alike), after the scale
     const one = ids.length === 1 ? this.doc.get(ids[0])! : null;
-    const lone = one && one.kind === "path" ? extendEnds(one.shape as Wire) : null;
+    const lone = one && one.kind === "path" ? (mp.extendEndsNow(one.shape as Wire) ?? null) : null;
     /** How far each end is lengthened (Shift-dragged: both as the end grabbed, ek). */
     const ext = (v: Record<string, number>): [number, number] => (v.eboth ? [v[v.ek ? "e1" : "e0"], v[v.ek ? "e1" : "e0"]] : [v.e0 || 0, v.e1 || 0]);
     // Typed values and the gizmo: about the bottom centre (the base stays put); "From the centre": about the middle. Fixed point per axis: px / py / pz, -1 low side · 0 middle · 1 high side.
@@ -5691,6 +5704,7 @@ export class App implements ToolHost {
         this.setDimMove(new Map(ids.map((id) => [id, { matrix }])));
         const [e0, e1] = ext(v);
         if (lone && (e0 || e1)) {
+          if (native) throw new Error("native kernel: computeAsync");
           // A path end lengthened: the real path previewed (quick), after the scale
           const id = ids[0], made = extendPath(scaled(this.doc.get(id)!.shape) as Wire, e0, e1);
           return { ghost: new Map([[id, made as unknown as Shape]]), commit: () => this.replaceOutcome(new Map([[id, made]]), f.every((k) => Math.abs(k - 1) < 1e-9) && !shifted ? "Extend path" : "Scale").commit() };
@@ -5726,6 +5740,26 @@ export class App implements ToolHost {
           },
         };
       },
+      // (kernel=native, one path with its end grips: an end lengthened in the doc kernel — the scaled path's, extendPath;
+      // the rest as compute's)
+      computeAsync: native && lone ? async (v) => {
+        const [e0, e1] = ext(v);
+        if (!(e0 || e1)) return this.op!.spec.compute(v);
+        const pivot = pivotOf(v), f = factors(v), shift = shiftOf(v), shifted = shift.some((k) => Math.abs(k) > 1e-9);
+        if (f.some((k) => !(k > 1e-6))) throw new Error("Scale must be greater than 0");
+        const id = ids[0], g = this.doc.get(id)!.shape as Shape, same = f.every((k) => Math.abs(k - 1) < 1e-9);
+        let w = same ? g : await mn.scaled(g, f, pivot);
+        if (shifted) w = await mn.transformed(w, [{ type: "translate", vector: shift }]);
+        const made = await mp.extended(w as unknown as Wire, e0, e1);
+        return this.nativeOutcome({
+          ghost: new Map([[id, made as unknown as Shape]]),
+          commitAsync: async () => {
+            if (this.doc.get(id)?.shape !== g) return null;
+            this.doc.replaceShapes(new Map([[id, made]]), same && !shifted ? "Extend path" : "Scale");
+            return { select: [id] };
+          },
+        });
+      } : undefined,
       drag: drags.length ? drags : undefined,
       outline,
       then: ["xf.move", "xf.moveFrom", "xf.scale", "xf.rotate"],
@@ -7697,6 +7731,8 @@ export class App implements ToolHost {
       if (!faces.length && !paths.length && !nextGuides && !taken.size) return this.toast("Sketch closed — nothing drawn to keep");
       try {
         faces = await this.nativeShapes(faces);
+        // (kernel=native: paths the sketch made in WASM — its native finish makes them natively — read in: native path bodies)
+        paths = await this.nativeShapes(paths);
       } catch (e) {
         return this.fail(e);
       }
@@ -7786,6 +7822,8 @@ export class App implements ToolHost {
       const nextGuides = this.sketchGuides(tool, guides);
       try {
         faces = await this.nativeShapes(faces);
+        // (kernel=native: paths the sketch made in WASM — its native finish makes them natively — read in: native path bodies)
+        paths = await this.nativeShapes(paths);
       } catch (e) {
         return this.fail(e);
       }
@@ -7815,7 +7853,8 @@ export class App implements ToolHost {
     const olds = taken.map((id) => this.doc.get(id)).filter((b): b is Body => b?.kind === "path");
     if (!wires.length || olds.length !== wires.length) return wires.map((wire) => ({ wire }));
     const mid = (s: Wire) => {
-      const bb = curveBounds(s);
+      // (native paths: their facts' boxes — mainNativePaths pathBox)
+      const bb = mp.pathBox(s);
       return bb ? new THREE.Vector3(...bb[0]).add(new THREE.Vector3(...bb[1])).multiplyScalar(0.5) : new THREE.Vector3();
     };
     const left = olds.map((b) => ({ b, m: mid(b.shape as Wire) }));
@@ -8162,7 +8201,12 @@ export class App implements ToolHost {
     for (const b of this.doc.bodies) {
       if (b.kind !== "path" || this.hidden.has(b.id)) continue;
       let ends = this.pathEndsOf.get(b.shape);
-      if (!ends) this.pathEndsOf.set(b.shape, (ends = pathEnds(b.shape)));
+      // (a native path: its ends as the doc kernel gave them — asked for as it was made; not here yet: not snapped to)
+      if (!ends) {
+        const got = mp.pathEndsNow(b.shape);
+        if (!got) continue;
+        this.pathEndsOf.set(b.shape, (ends = got));
+      }
       const e = ends.find((x) => Math.hypot(x.point[0] - p.x, x.point[1] - p.y, x.point[2] - p.z) < tol);
       if (e) return new THREE.Vector3(...e.dir).negate(); // (pathEnds: into the path)
     }
@@ -8194,10 +8238,10 @@ export class App implements ToolHost {
   private dropIntoSketch(ids: number[]): void {
     const tool = this.tool;
     if (!(tool instanceof SketchTool)) return;
-    // (kernel=native: face objects' points / outlines asked for first — mainNativeSweep sketchFacts)
-    const ask = ids.map((id) => this.doc.get(id)).filter((b): b is Body => !!b && b.kind === "face" && mn.goesNative(b.shape) && !ms.cachedSketchFacts(b.shape));
+    // (kernel=native: face objects' and paths' points / outlines asked for first — mainNativeSweep sketchFacts)
+    const ask = ids.map((id) => this.doc.get(id)).filter((b): b is Body => !!b && (b.kind === "face" || b.kind === "path") && mn.goesNative(b.shape) && !ms.cachedSketchFacts(b.shape));
     if (ask.length) {
-      void Promise.all(ask.map((b) => ms.sketchFactsAsync(b.shape as Shape, b.name, true))).then(() => this.tool === tool && this.dropIntoSketch(ids), (e) => this.fail(e));
+      void Promise.all(ask.map((b) => ms.sketchFactsAsync(b.shape as Shape, b.name, b.kind === "face"))).then(() => this.tool === tool && this.dropIntoSketch(ids), (e) => this.fail(e));
       return;
     }
     const facts = (b: Body) => (mn.goesNative(b.shape) ? ms.cachedSketchFacts(b.shape) : undefined);
@@ -8855,7 +8899,14 @@ export class App implements ToolHost {
     if (!this.selection.length) return this.toast("Copy: select something first", "error");
     this.clipboard = [...this.selection];
     const whole = this.selection.every((x) => x.kind === "body");
-    const bodies = whole ? this.selectedBodyIds().flatMap((id) => this.doc.get(id) ?? []) : this.partCopies();
+    const parts = whole ? null : this.partCopies();
+    // (kernel=native: edges' paths made in the doc kernel — written when they come)
+    if (parts instanceof Promise) return void parts.then((bodies) => this.writeCopy(bodies, whole), () => this.writeCopy([], whole));
+    this.writeCopy(parts ?? this.selectedBodyIds().flatMap((id) => this.doc.get(id) ?? []), whole);
+  }
+
+  /** copySelection's file for the other windows, of `bodies`. */
+  private writeCopy(bodies: Body[], whole: boolean): void {
     const groups = new Set(bodies.flatMap((b) => (b.group ? [b.group] : [])));
     const looks = Object.fromEntries(Object.entries(this.doc.groupLooks).filter(([g]) => groups.has(g)));
     const pictures = new Set(bodies.flatMap((b) => (b.picture ? [b.picture.img] : [])));
@@ -8875,7 +8926,7 @@ export class App implements ToolHost {
    * The selected faces / edges as Duplicate copies them, for another YDDD window (not added here): a closed loop of
    * edges as a flat face, other edges as paths, faces as face objects. Anything else (or mixed): none.
    */
-  private partCopies(): Body[] {
+  private partCopies(): Body[] | Promise<Body[]> {
     const sel = this.selection, part = (shape: Geom, name: string, kind: "face" | "path"): Body => ({ id: 0, name, kind, shape }) as Body;
     try {
       if (sel.every((x) => x.kind === "face")) {
@@ -8887,7 +8938,12 @@ export class App implements ToolHost {
       }
       if (!sel.every((x) => x.kind === "edge")) return [];
       const one = new Set(sel.map((x) => x.body)).size === 1 ? this.doc.get(sel[0].body) : undefined;
-      if (one && isBrep(one) && isEdgeLoop(one.shape, sel.map((x) => x.id))) return [part(edgeLoopFace(one.shape, sel.map((x) => x.id)), "Face", "face")];
+      if (one && isBrep(one) && (mp.isEdgeLoopNow(one.shape, sel.map((x) => x.id)) ?? isEdgeLoop(one.shape, sel.map((x) => x.id)))) return [part(edgeLoopFace(one.shape, sel.map((x) => x.id)), "Face", "face")];
+      // (kernel=native: the paths made in the doc kernel — mainNativePaths edgePathsOf)
+      const from = [...new Set(sel.map((x) => x.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b && (isBrep(b) || b.kind === "path"));
+      if (from.some((b) => mn.goesNative(b.shape))) {
+        return Promise.all(from.map((b) => mp.edgePathsOf(b.shape as Shape | Wire, sel.filter((x) => x.body === b.id).map((x) => x.id)))).then((ws) => ws.flat().map((w) => part(w, "Path", "path")));
+      }
       return [...new Set(sel.map((x) => x.body))].flatMap((id) => {
         const b = this.doc.get(id);
         if (!b || (!isBrep(b) && b.kind !== "path")) return [];
@@ -8997,7 +9053,7 @@ export class App implements ToolHost {
     const edgeSel = this.selection.filter((x) => x.kind === "edge");
     // A closed loop of edges (a circle, or edges end to end round a face / a hole): copied as a flat face.
     const loopBody = edgeSel.length === this.selection.length && new Set(edgeSel.map((x) => x.body)).size === 1 ? this.doc.get(edgeSel[0].body) : undefined;
-    if (loopBody && isBrep(loopBody) && isEdgeLoop(loopBody.shape, edgeSel.map((x) => x.id))) {
+    if (loopBody && isBrep(loopBody) && (mp.isEdgeLoopNow(loopBody.shape, edgeSel.map((x) => x.id)) ?? isEdgeLoop(loopBody.shape, edgeSel.map((x) => x.id)))) {
       let face: Shape;
       try {
         face = edgeLoopFace(loopBody.shape, edgeSel.map((x) => x.id));
@@ -9017,25 +9073,35 @@ export class App implements ToolHost {
     // Edges (one, or several end to end — of solids, faces or paths): copied as paths, selected, with the move gizmo
     // (e.g. to sweep along a rim); edges in separate runs: a path each
     if (edgeSel.length && edgeSel.length === this.selection.length) {
+      const from = [...new Set(edgeSel.map((x) => x.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b && (isBrep(b) || b.kind === "path"));
+      const failed = (e: unknown) => this.toast(`Duplicate: the edges couldn't be copied as a path — ${errorMessage(e)}`, "error");
+      const done = (paths: Body[]) => {
+        if (!paths.length) return this.toast("Duplicate: could not copy the edges", "error");
+        this.doc.commit([...this.doc.bodies, ...paths], paths.length > 1 ? "Duplicate edges" : "Duplicate edge");
+        this.setMode("body");
+        this.setSelection(paths.map((b) => ({ kind: "body", body: b.id, id: 0 })));
+        this.toast(`${paths.length > 1 ? `${paths.length} paths` : "A path"} copied from the edge${edgeSel.length > 1 ? "s" : ""} — move ${paths.length > 1 ? "them" : "it"}; S W sweeps a face along a path`);
+        this.startTransform("translate");
+        this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
+        this.repeatCopyIds = paths.map((b) => b.id).join();
+        return;
+      };
+      // (kernel=native: the paths made in the doc kernel — native path bodies, mainNativePaths edgePathsOf)
+      if (from.some((b) => mn.goesNative(b.shape))) {
+        const version = this.doc.version;
+        void Promise.all(from.map((b) => mp.edgePathsOf(b.shape as Shape | Wire, edgeSel.filter((x) => x.body === b.id).map((x) => x.id)))).then(
+          (ws) => void (this.doc.version === version && done(ws.flat().map((w) => this.doc.makeBody(w, "Path", "path")))),
+          failed,
+        );
+        return;
+      }
       const paths: Body[] = [];
       try {
-        for (const id of new Set(edgeSel.map((x) => x.body))) {
-          const b = this.doc.get(id);
-          if (!b || (!isBrep(b) && b.kind !== "path")) continue;
-          for (const w of edgePaths(b.shape as Shape | Wire, edgeSel.filter((x) => x.body === id).map((x) => x.id))) paths.push(this.doc.makeBody(w, "Path", "path"));
-        }
+        for (const b of from) for (const w of edgePaths(b.shape as Shape | Wire, edgeSel.filter((x) => x.body === b.id).map((x) => x.id))) paths.push(this.doc.makeBody(w, "Path", "path"));
       } catch (e) {
-        return this.toast(`Duplicate: the edges couldn't be copied as a path — ${errorMessage(e)}`, "error");
+        return failed(e);
       }
-      if (!paths.length) return this.toast("Duplicate: could not copy the edges", "error");
-      this.doc.commit([...this.doc.bodies, ...paths], paths.length > 1 ? "Duplicate edges" : "Duplicate edge");
-      this.setMode("body");
-      this.setSelection(paths.map((b) => ({ kind: "body", body: b.id, id: 0 })));
-      this.toast(`${paths.length > 1 ? `${paths.length} paths` : "A path"} copied from the edge${edgeSel.length > 1 ? "s" : ""} — move ${paths.length > 1 ? "them" : "it"}; S W sweeps a face along a path`);
-      this.startTransform("translate");
-      this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
-      this.repeatCopyIds = paths.map((b) => b.id).join();
-      return;
+      return done(paths);
     }
     const faceSel = this.selection.filter((x) => x.kind === "face");
     if (faceSel.length && faceSel.length === this.selection.length) {
@@ -9826,19 +9892,13 @@ export class App implements ToolHost {
    * curve: turned with it (a circle on a rounded wall stays square to it at its corners too). Fill: from the original
    * to as far from the other end; else Spacing. One undo step; the copies in a group with the originals.
    */
-  private opPathArray(ids: number[], pathId: number, boxed = false): void {
+  private opPathArray(ids: number[], pathId: number, boxed = false, walked?: mp.Walked): void {
     // (native bodies: their boxes from the doc kernel first)
     if (!boxed && ids.some((id) => mn.goesNative(this.doc.get(id)?.shape))) {
       const version = this.doc.version;
       return void ma.boxesAsync(ids.map((id) => this.doc.get(id)!.shape)).then(() => this.doc.version === version && this.opPathArray(ids, pathId, true), (e) => this.fail(e));
     }
-    const path = this.doc.get(pathId)!;
-    let walk: PathWalk;
-    try {
-      walk = walkPath(path.shape as Wire);
-    } catch (e) {
-      return this.toast(`Array along a path: ${errorMessage(e)}`, "error");
-    }
+    const path = this.doc.get(pathId)!, pathWire = path.shape as unknown as Wire;
     const srcs = ids.map((id) => this.doc.get(id)!);
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const b of srcs) {
@@ -9846,6 +9906,24 @@ export class App implements ToolHost {
       for (let i = 0; i < 3; i++) (lo[i] = Math.min(lo[i], a[i])), (hi[i] = Math.max(hi[i], c[i]));
     }
     const mid = [0, 1, 2].map((i) => (lo[i] + hi[i]) / 2) as V3;
+    // (kernel=native, a native path: walked in the doc kernel — its length, plane, the original's place along it and the
+    // frame there first; each copy's place asked for as the panel's values change: computeAsync below)
+    const nativeWalk = mn.goesNative(pathWire);
+    if (nativeWalk && !walked) {
+      const version = this.doc.version;
+      void mp.walked(pathWire, mid, []).then((w) => mp.walked(pathWire, null, [w.s0!]).then((a) => ({ ...w, at: a.at })))
+        .then((w) => this.doc.version === version && this.opPathArray(ids, pathId, true, w), (e) => this.toast(`Array along a path: ${errorMessage(e)}`, "error"));
+      return;
+    }
+    const known = new Map<number, { p: V3; t: V3 }>(walked ? [[walked.s0!, walked.at[0]]] : []);
+    let walk: PathWalk;
+    try {
+      walk = walked
+        ? { length: walked.length, closed: walked.closed, normal: walked.normal, nearest: () => walked.s0!, at: (s: number) => known.get(s) ?? (() => { throw new Error("native path walk: not asked for"); })() }
+        : walkPath(pathWire);
+    } catch (e) {
+      return this.toast(`Array along a path: ${errorMessage(e)}`, "error");
+    }
     const s0 = walk.nearest(mid);
     /** The path's frame at `s`: x along it, z square to its plane (not in a plane: the world Z, made square to x). */
     const frameAt = (s: number): THREE.Matrix4 => {
@@ -9909,6 +9987,12 @@ export class App implements ToolHost {
         { key: "gap", label: "Spacing along the path (mm, centre to centre)", value: prefs.gap, step: 0.5, min: 0, off: (v) => !!v.fill },
         { key: "turn", label: "Turn with the curve", value: prefs.turn, type: "checkbox" },
       ],
+      // (a native path: each copy's place along it from the doc kernel, then compute)
+      computeAsync: nativeWalk ? async (v) => {
+        const want = v.n >= 2 && v.n <= 500 && v.n === Math.round(v.n) ? positions(v.n, !!v.fill, v.gap).filter((s) => !known.has(s)) : [];
+        if (want.length) (await mp.walked(pathWire, null, want)).at.forEach((a, k) => known.set(want[k], a));
+        return this.op!.spec.compute(v);
+      } : undefined,
       compute: ({ n, fill, gap, turn }) => {
         if (!(n >= 2) || n !== Math.round(n)) throw new Error("Copies must be a whole number, 2 or more (the original counts)");
         if (n > 500) throw new Error("At most 500 copies");
@@ -10005,7 +10089,7 @@ export class App implements ToolHost {
       let hit: { bounds: [V3, V3] | null; what: string; item: SelItem | null; guide?: number; at: THREE.Vector3 } | null = null;
       const p = this.viewport.pick(e.clientX, e.clientY, "body");
       const pb = p && this.doc.get(p.body);
-      if (p && pb?.kind === "path") hit = { bounds: curveBounds(pb.shape), what: "Path", item: { kind: "body", body: pb.id, id: 0 }, at: p.point };
+      if (p && pb?.kind === "path") hit = { bounds: mp.pathBox(pb.shape), what: "Path", item: { kind: "body", body: pb.id, id: 0 }, at: p.point };
       else {
         const h = this.viewport.pick(e.clientX, e.clientY, "edge");
         const hb = h && this.doc.get(h.body);
@@ -12043,7 +12127,9 @@ export class App implements ToolHost {
 
   /** geomOf in the doc kernel (kernel=native: paste — no replicad shape made); else geomOf. */
   private async geomOfAsync(kind: string | undefined, text: string): Promise<BodyGeom> {
-    if (!nativeBodies() || kind === "mesh" || kind === "path") return this.geomOf(kind, text);
+    if (!nativeBodies() || kind === "mesh") return this.geomOf(kind, text);
+    // (a path: a native path body too, with its full facts — mainNative pathShape)
+    if (kind === "path") return { kind: "path", shape: nshapeOf(await docRead(text, { mesh: "auto", info: "full" }), text) as unknown as Wire };
     const ref = await docRead(text, { mesh: "auto", info: "fast" });
     const k = kind === "face" || kind === "solid" ? kind : ref.kind === "face" ? "face" : "solid";
     return { kind: k, shape: nshapeOf(ref, text) };

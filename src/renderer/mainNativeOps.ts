@@ -17,8 +17,14 @@ export { replicadOf } from "./mainNative";
 /** A Move / Rotate step (viewport.ts TransformResult). */
 export type Step = { type: "translate"; vector: V3 } | { type: "rotate"; angleDeg: number; axis: V3; center: V3 };
 
-/** This body shape is made natively (kernel=native, a solid / face). */
-export const goesNative = (g: Geom | undefined | null): g is Shape => !!g && nativeBodies() && !isMesh(g) && !isWire(g);
+/**
+ * This body shape is made natively (kernel=native: a solid / face, and a path — a Wire stand-in, mainNative pathShape;
+ * a replicad wire read in on the way: Move / Rotate / Mirror / Scale / Duplicate / Array copies of paths are natively
+ * made path bodies too). Callers meaning only solids / faces check the body's kind (`goesNativeSolid`).
+ */
+export const goesNative = (g: Geom | undefined | null): g is Shape => !!g && nativeBodies() && !isMesh(g);
+/** goesNative, a solid / face (not a path). */
+export const goesNativeSolid = (g: Geom | undefined | null): g is Shape => goesNative(g) && !isWire(g);
 
 /** Timings of the native commands (ms; window.ydddNative.ops). */
 export const opStats: Record<string, { n: number; ms: number }> = {};

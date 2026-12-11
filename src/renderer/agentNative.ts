@@ -8,9 +8,9 @@
  * the same BREP); `hash(kind, place)` gives the replicad hashCode kernel.ts's ops still take.
  */
 import type { Edge, Face } from "replicad";
-import { faceSegments, isMesh, isValidShape, listHoles, meshForExport, nearestOnEdge, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, TriMesh, type IndexedMesh, type Shape, type Solid, type V3 } from "./kernel";
+import { faceSegments, isMesh, isValidShape, isWire, listHoles, meshForExport, nearestOnEdge, nearestOnFace, normalAtUV, seamEdgeIds, solidVolume, tessellate, TriMesh, type Geom, type IndexedMesh, type Shape, type Solid, type V3, type Wire } from "./kernel";
 import { measureArea, measureDistanceBetween } from "replicad";
-import { call, info, isNative, mesh, twinView, whenFull } from "./kernelClient";
+import { call, info, isNative, mesh, twinOf, twinView, whenFull } from "./kernelClient";
 import { makesNatively, nativeMade, nativeMadeAll } from "./macrosNative";
 import { drop, nshape, refFor } from "./mainNative";
 import * as kn from "./kernelApi.gen";
@@ -309,6 +309,26 @@ export const withFacts = async (ref: ShapeRef): Promise<ShapeRef> => (await info
 /** kernel.ts isValidShape of a doc-kernel shape. */
 export const refValid = (ref: ShapeRef): Promise<boolean> => kn.isValid(ref);
 export { makesNatively };
+
+// ---------------------------------------------------------------- paths (kernel=native)
+
+/**
+ * A path body's shape goes to the doc kernel's rows `fns` (kernel=native with them): a native path (mainNative's Wire
+ * stand-in — no replicad view made) or a replicad wire read in; the result a native path body.
+ */
+export const pathGoesNative = (g: unknown, ...fns: string[]): boolean => isWire(g as Geom) && makesNatively(...fns);
+
+/**
+ * replicad Wire.isClosed: a native path's from its edges' ends (fast facts) — no end left over, as kernel::sweep
+ * path_ends (degenerated edges skipped, ends within 1e-6 one point); others replicad's.
+ */
+export function pathClosed(w: Wire): boolean {
+  const v = isNative() ? twinOf(w) : null;
+  if (!v) return w.isClosed;
+  const pts = v.info.edges.filter((e) => e.type !== "DEGENERATED").flatMap((e) => (e.start && e.end ? [e.start, e.end] : []));
+  const near = (p: V3, q: V3) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 1e-6;
+  return pts.length > 0 && pts.every((p) => pts.filter((q) => near(p, q)).length !== 1);
+}
 
 // ---------------------------------------------------------------- exports / meshing solids (kernel=native)
 
