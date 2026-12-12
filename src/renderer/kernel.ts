@@ -7682,11 +7682,18 @@ export function revolveRefusal(shape: Shape, faceId: number, axis: Axis): string
 }
 
 /** A flat face turned `angleDeg` (360 = a full turn; negative = the other way) about `axis` into a new solid. */
+/** A whole revolve's turn about its axis, degrees (off 15° steps and 45°): its seams off the world planes. */
+export const REVOLVE_SEAM_TURN = 7;
+
 export function revolveFace(shape: Shape, faceId: number, axis: Axis, angleDeg: number): Solid {
   const why = revolveRefusal(shape, faceId, axis);
   if (why) throw new Error(why);
   if (Math.abs(angleDeg) < 1e-6) throw new Error("angle must not be 0");
-  const solid = revolution(findFace(shape, faceId)!, axis.origin, norm3(axis.dir), Math.max(-360, Math.min(360, angleDeg)));
+  const a = Math.max(-360, Math.min(360, angleDeg));
+  let solid = revolution(findFace(shape, faceId)!, axis.origin, norm3(axis.dir), a);
+  // (a whole turn looks the same turned about its axis: its seams moved off the profile's plane — a world plane,
+  // mostly — where Cut's plane through the axis would run along them and the splitter fail)
+  if (Math.abs(a) > 360 - 1e-9) solid = solid.rotate(REVOLVE_SEAM_TURN, axis.origin, norm3(axis.dir));
   if (!isValidShape(solid) || solidVolume(solid) <= 1e-9) throw new Error("Revolve: the result is not a valid solid");
   return solid;
 }
