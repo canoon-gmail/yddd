@@ -4868,6 +4868,10 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
   // but it copes with more.
   shellSteps = [];
   let first: unknown = null;
+  // Sharp edges between the walls, on more than SLAB_SHELL_MAX_WALLS walls: neither the sections nor the slabs are tried
+  // — the sections never made such a solid (none of 624 tries over ~/*.yddd's solids, 2026-12-12) and took up to 53 s
+  // doing so (~/bottle.yddd: refused after 40 s); asked first — 5 ms
+  const sharp = hasSharpWallEdges(shape, faceIds), many = sharp && shape.faces.length - faceIds.size > SLAB_SHELL_MAX_WALLS;
   // (the quick ways; the slabs, slow — seconds on curved solids — only after the spheres were made again below)
   const run = (shape: Solid, faceIds: Set<number>, slabs: boolean): Solid | null => {
     const tries: [string, () => Solid | null][] = slabs ? [["slabs", () => slabShell(shape, faceIds, thickness)]] : [
@@ -4876,7 +4880,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
       ["extrusion", () => prismShell(shape, faceIds, thickness)],
       ["shell (intersection)", () => thickSolid(shape, faceIds, thickness, true)],
       ["sewn walls", () => sewnShell(shape, faceIds, thickness)],
-      ["sections", () => sectionShell(shape, faceIds, thickness)],
+      ["sections", () => (many ? (shellSteps.push("sections skipped (sharp edges, many walls)"), null) : sectionShell(shape, faceIds, thickness))],
       ["shell (sharp joins)", () => thickSolid(shape, faceIds, thickness, false, true)],
     ];
     for (const [name, t] of tries) {
@@ -4920,8 +4924,7 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
   // the slabs aren't tried: their union takes minutes (~/test.yddd's bottle, 33 faces: over 2.5 min, the app looking
   // frozen; a bottle loft, its slabs' union 25 s then refused) — the few walls of a loft between rounded rectangles or a
   // capsule cut flat, which only the slabs hollow, still are
-  const sharp = hasSharpWallEdges(shape, faceIds);
-  const r3 = sharp && shape.faces.length - faceIds.size > SLAB_SHELL_MAX_WALLS ? (shellSteps.push(`slabs skipped (sharp edges, over ${SLAB_SHELL_MAX_WALLS} walls)`), null) : run(shape, faceIds, true);
+  const r3 = many ? (shellSteps.push(`slabs skipped (sharp edges, over ${SLAB_SHELL_MAX_WALLS} walls)`), null) : run(shape, faceIds, true);
   if (r3) return r3;
   if (sharp) throw new Error("Shell: the geometry kernel could not hollow this solid — round its sharp edges first (F, e.g. R3 — not the open face's rim), then Shell again: its walls are then thickened as one; or try a smaller thickness");
   // (OpenCascade's own exception — "NCollection_DataMap::Find" on a ruled loft joined to a cone — says nothing useful)
