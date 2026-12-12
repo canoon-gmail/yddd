@@ -1024,6 +1024,17 @@ export class SketchTool implements Tool {
     this.panel.addEventListener("change", (e) => {
       if ((e.target as HTMLInputElement).dataset.round === "r") (e.target as HTMLInputElement).value = num(roundR);
     });
+    // …and the mouse wheel over it, as over an op panel's fields (main.ts: its step, Shift ×10) — a radius stays over 0
+    this.panel.addEventListener("wheel", (e) => {
+      const f = e.target as HTMLInputElement;
+      if (f.dataset?.round !== "r") return;
+      e.preventDefault();
+      const step = Number(f.step || 0.5) * (e.shiftKey ? 10 : 1);
+      const v = +((Number(f.value) || roundR) + (e.deltaY < 0 ? step : -step)).toFixed(6);
+      if (!(v > 0)) return;
+      f.value = num(v);
+      f.dispatchEvent(new Event("input", { bubbles: true })); // (as if typed: the radius set, the preview redrawn)
+    }, { passive: false });
     this.panel.addEventListener("keydown", (e) => {
       const f = e.target as HTMLInputElement;
       if (f.dataset.round !== "r") return;
