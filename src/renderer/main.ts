@@ -4247,8 +4247,8 @@ export class App implements ToolHost {
     // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
     // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
     // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
-    const asMesh = (e: unknown, t: number) => {
-      this.sharpForShell(e, bodyId, ids, t);
+    const asMesh = (e: unknown, t: number, sharp?: { id: number; convex: boolean }[]) => {
+      this.sharpForShell(e, bodyId, ids, t, sharp);
       const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
       const b = this.doc.get(bodyId);
       if (!mesh || !b) throw e;
@@ -4281,8 +4281,10 @@ export class App implements ToolHost {
             } catch (e) {
               // (as the background kernel's: sharp edges between the walls selected — F rounds them; the draft as a
               // mesh with YDDD_MESH_FALLBACK=1)
-              if (this.doc.get(bodyId) === before) return asMesh(e, t);
-              throw e;
+              if (this.doc.get(bodyId) !== before) throw e;
+              // (the sharp edges from the doc kernel — not kernel.ts's on a replicad copy)
+              const sharp = /round its sharp edges/.test(errorMessage(e)) ? await nf.shellSharpEdgesAsync(this.doc.get(bodyId)!.shape as Shape, ids).catch(() => undefined) : undefined;
+              return asMesh(e, t, sharp);
             }
             return made ? put(made) : null;
           },
@@ -4338,9 +4340,10 @@ export class App implements ToolHost {
   /** The R Shell asked for (see sharpForShell): the next fillet on that solid starts with it. */
   private shellRoundR: { body: number; r: number } | null = null;
 
-  private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number): void {
+  private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number, given?: { id: number; convex: boolean }[]): void {
     if (!/round its sharp edges/.test(errorMessage(e)) || !this.doc.get(bodyId)) return;
-    const edges = shellSharpEdges(this.solidOf(bodyId, "Shell"), ids);
+    // (`given`: the doc kernel's — kernel=native)
+    const edges = given ?? shellSharpEdges(this.solidOf(bodyId, "Shell"), ids);
     if (!edges.length) return;
     const ridges = edges.filter((x) => x.convex).length, valleys = edges.length - ridges;
     const r = ridges ? Math.floor(t) + 1 : 1;

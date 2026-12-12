@@ -138,3 +138,7 @@ export function edgeSidesNow(s: Shape, edgeId: number): { faceId: number; ref: R
   }
   return undefined;
 }
+
+/** kernel.ts shellSharpEdges of a native body (Shell refused for sharp edges between the walls): those edges, by id. */
+export const shellSharpEdgesAsync = async (s: Shape, openIds: Iterable<number>, minAngle = 30): Promise<{ id: number; angle: number; convex: boolean }[]> =>
+  (await call<{ edge: number; angle: number; convex: boolean }[]>("shellSharpEdges", [await refFor(s), places(s, "face", openIds), minAngle])).map((x) => ({ id: idAt(s, "edge", x.edge), angle: x.angle, convex: x.convex }));
