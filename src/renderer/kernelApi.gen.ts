@@ -322,8 +322,8 @@ export const edgeSides = (shape: ShapeRef, edge: EdgeRef | number): Promise<{ fa
 export const sideWallFaces = (shape: ShapeRef, face: FaceRef | number): Promise<number[] | null> => call("sideWallFaces", [shape, face]);
 /** main.ts Project's pieces: each face of the shapes (face bodies, in order) projected onto the target by kernel.ts embossProject — along against its normal, else (it doesn't land) along it */
 export const projectFaces = (target: ShapeRef, shapes: ShapeRef[], height: number, cut: boolean, both: boolean): Promise<ShapeRef[]> => call("projectFaces", [target, shapes, height, cut, both]);
-/** kernel.ts shellSharpEdges (Shell refused: the sharp edges between the walls, selected — F rounds them): edges between two walls (faces not open) over minAngle°, else over 2° (places) */
-export const shellSharpEdges = (shape: ShapeRef, open: number[], minAngle: number): Promise<{ edge: number; angle: number; convex: boolean }[]> => call("shellSharpEdges", [shape, open, minAngle]);
+/** kernel.ts shellSharpEdges (Shell refused: the sharp edges between the walls, selected — F rounds them): edges between two walls (faces not open) over minAngle°, else over 2° (places); rim: the open faces' rim edges over 30° too (openRimSharpEdges) */
+export const shellSharpEdges = (shape: ShapeRef, open: number[], minAngle: number, rim: boolean): Promise<{ edge: number; angle: number; convex: boolean }[]> => call("shellSharpEdges", [shape, open, minAngle, rim]);
 /** main.ts selectedFaceMarks for one selected item (face: a place; null: the whole solid) — Move / Rotate from a point's marks: closed outlines' quarter / farthest points, a face's centre */
 export const faceMarks = (shape: ShapeRef, face: unknown): Promise<{ point: V3; kind: "vertex" | "center" }[]> => call("faceMarks", [shape, face]);
 /** kernel.ts textLetters (src: TextSource, its font in the doc kernel already; push: null — flat letters; flip: turned over first) */

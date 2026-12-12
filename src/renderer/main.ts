@@ -50,6 +50,7 @@ import {
   pushPullMany,
   shellSolid,
   shellSharpEdges,
+  openRimSharpEdges,
   shellWallReport,
   sectionShell,
   shellSteps,
@@ -4343,7 +4344,8 @@ export class App implements ToolHost {
   private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number, given?: { id: number; convex: boolean }[]): void {
     if (!/round its sharp edges/.test(errorMessage(e)) || !this.doc.get(bodyId)) return;
     // (`given`: the doc kernel's — kernel=native)
-    const edges = given ?? shellSharpEdges(this.solidOf(bodyId, "Shell"), ids);
+    // (the open face's rim too where it's sharp: Shell may fail on it alone — ~/test28.yddd)
+    const edges = given ?? [...shellSharpEdges(this.solidOf(bodyId, "Shell"), ids), ...openRimSharpEdges(this.solidOf(bodyId, "Shell"), ids)];
     if (!edges.length) return;
     const ridges = edges.filter((x) => x.convex).length, valleys = edges.length - ridges;
     const r = ridges ? Math.floor(t) + 1 : 1;

@@ -4926,7 +4926,8 @@ export function shellSolid(shape: Solid, faceIds: Set<number>, thickness: number
   // capsule cut flat, which only the slabs hollow, still are
   const r3 = many ? (shellSteps.push(`slabs skipped (sharp edges, over ${SLAB_SHELL_MAX_WALLS} walls)`), null) : run(shape, faceIds, true);
   if (r3) return r3;
-  if (sharp) throw new Error("Shell: the geometry kernel could not hollow this solid — round its sharp edges first (F, e.g. R3 — not the open face's rim), then Shell again: its walls are then thickened as one; or try a smaller thickness");
+  // (sharp edges between the walls — or the open face's rim sharp: round them, Shell again — main.ts selects them)
+  if (sharp || openRimSharpEdges(shape, faceIds).length) throw new Error("Shell: the geometry kernel could not hollow this solid — round its sharp edges first (F, e.g. R3 — the open face's rim too where it's sharp), then Shell again: its walls are then thickened as one; or try a smaller thickness");
   // (OpenCascade's own exception — "NCollection_DataMap::Find" on a ruled loft joined to a cone — says nothing useful)
   throw first instanceof Error ? first : new Error("Shell: the geometry kernel could not hollow this solid — try a smaller thickness; for a print, the slicer's 0% infill gives the same hollow walls");
 }
@@ -5021,6 +5022,15 @@ export function shellSharpEdges(shape: Solid, openIds: Set<number>, minAngle = 3
   }
   const sharp = all.filter((x) => x.angle > minAngle);
   return sharp.length ? sharp : all;
+}
+
+/**
+ * The open faces' rim edges where they meet a wall at a sharp edge (over `minAngle`°) — ~/test28.yddd (a bottle opened at
+ * its bottom): its walls rounded, Shell still failed with the rim sharp (each way, the slabs' union empty) and worked once
+ * it was rounded too.
+ */
+export function openRimSharpEdges(shape: Solid, openIds: Set<number>, minAngle = 30): { id: number; angle: number; convex: boolean }[] {
+  return shellSharpEdges(shape, new Set(), 0).filter((x) => x.angle > minAngle && edgeFaceIds(shape, x.id).filter((f) => openIds.has(f)).length === 1);
 }
 
 /** Whether two of the walls (faces not in `openIds`) meet at a sharp edge — the ones Shell then shows (shellSharpEdges). */
@@ -5368,8 +5378,19 @@ function slabShell(shape: Solid, faceIds: Set<number>, thickness: number): Solid
   lap(`thicken ${slabs.length}`);
   if (!slabs.length) return null;
   booleanTrace = [];
-  const walls = slabs.length === 1 ? slabs[0] : booleanOp("union", slabs[0], slabs.slice(1));
-  lap(`union [${booleanTrace.join(", ")}]`);
+  // (one try at their union — not booleanOp's retries: on many walls each try takes a minute or more, and when the first
+  // gives nothing (~/test28.yddd, 63 walls: empty after ~100 s) the others did too, past the app's watchdog)
+  let walls: Solid | null = slabs[0];
+  if (slabs.length > 1) {
+    try {
+      walls = booleanOpOnce("union", slabs[0], slabs.slice(1));
+    } catch {
+      walls = null;
+    }
+    if (walls && (!walls.faces.length || !isValidShape(walls))) walls = null;
+  }
+  lap(`union [${booleanTrace.join(", ")}]${walls ? "" : " — nothing"}`);
+  if (!walls) return (booleanTrace = null);
   booleanTrace = [];
   const r = trimAtOpenPlanes(walls, shape, faceIds) ?? booleanOp("intersect", walls, [shape]);
   lap(`trim [${booleanTrace.join(", ")}]`);
