@@ -1896,6 +1896,13 @@ async function fallbacks(app: any): Promise<void> {
   const ok = await app.divideFace(b5.id, [xMid, tb[0][1], zTop], [xMid, tb[1][1], zTop]);
   const nv5 = nativeView(app.doc.get(b5.id).shape);
   log(`FALLBACKS divide face: ${ok ? `faces ${f0} → ${nv5?.info.counts.faces}, native=${!!nv5}` : "refused"}`);
+  // Cut: a rectangle face body cut by a guide across it (main.ts cutBodies' face part)
+  const r6 = await add("makeRectFace", [XY, [200, 0, 0], 20, 10], "Rectangle", "face");
+  app.doc.setGuides([...app.doc.guides, { a: [200, -20, 0], b: [200, 20, 0], n: [1, 0, 0] }], "Add guide");
+  const n6 = app.doc.bodies.length;
+  await app.cutBodies([r6.id], app.doc.guides.length - 1, null);
+  const cut6 = app.doc.bodies.slice(n6 - 1).filter((b: any) => b.kind === "face");
+  log(`FALLBACKS cut face: bodies ${n6} → ${app.doc.bodies.length}, native=${cut6.every((b: any) => !!nativeView(b.shape))}`);
   log(`FALLBACKS done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
   log("done");
 }

@@ -6668,7 +6668,9 @@ export class App implements ToolHost {
       for (const id of ids) {
         const body = this.doc.get(id)!;
         if (body.kind === "face") {
-          const [first, ...rest] = cutFaceByPlane(body.shape as Parameters<typeof cutFaceByPlane>[0], point, normal);
+          const [first, ...rest] = mn.goesNative(body.shape as Geom | undefined)
+            ? await nf.faceCutByPlane(body.shape as Shape, point, normal)
+            : cutFaceByPlane(body.shape as Parameters<typeof cutFaceByPlane>[0], point, normal);
           kept.set(id, first);
           const made = rest.map((f) => inGroupOf(this.doc.makeBody(f, "Face", "face"), body));
           cutOff.push(...made);

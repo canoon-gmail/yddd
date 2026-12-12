@@ -149,3 +149,10 @@ export const splitByLine = (s: Shape, a: V3, b: V3): Promise<Shape> =>
     const src = await refFor(s);
     return asBody(await call<ShapeRef>("splitFaceByLine", [src, a, b], wantFor(src.info.counts.faces + 2, true)), true);
   });
+
+/** kernel.ts cutFaceByPlane (Cut, a face body): its pieces, largest first. */
+export const faceCutByPlane = (s: Shape, point: V3, normal: V3): Promise<Shape[]> =>
+  timed("cutFaceByPlane", async () => {
+    const made = await call<ShapeRef[]>("cutFaceByPlane", [await refFor(s), point, normal], wantFor(4, true));
+    return Promise.all(made.map((r) => asBody(r, true)));
+  });
