@@ -2122,7 +2122,7 @@ export class DivideFaceTool implements Tool {
   constructor(
     private host: ToolHost,
     /** Split the face under the line; false if it couldn't (the line is dropped, the tool goes on). */
-    private onDivide: (bodyId: number, a: V3, b: V3) => boolean,
+    private onDivide: (bodyId: number, a: V3, b: V3) => boolean | Promise<boolean>,
     /** Why the body can't be divided (e.g. a flat face body, a mesh), or null if it can. */
     private refuse: (bodyId: number) => string | null = () => null,
     private shapeOf: (bodyId: number) => Shape | null = () => null,
@@ -2213,6 +2213,8 @@ export class DivideFaceTool implements Tool {
   }
 
   down(e: PointerEvent): void {
+    // (a line's division still being worked out — kernel=native: the next click once it's in)
+    if (this.dividing) return void this.dividing.then(() => this.down(e));
     const p = this.pointAt(e, true);
     if (this.wait) return void this.wait.then(() => this.down(e));
     if (!p) return this.host.hint("Divide face: click on an edge (corners / midpoints snap)");
@@ -2226,10 +2228,20 @@ export class DivideFaceTool implements Tool {
     }
     if (p.body !== this.a.body) return this.host.toast("Divide face: the end point must be on the same solid as the start", "error");
     const t = (v: THREE.Vector3): V3 => [v.x, v.y, v.z];
-    if (!this.onDivide(p.body, t(this.a.point), t(p.point))) return;
+    const done = this.onDivide(p.body, t(this.a.point), t(p.point));
+    if (done instanceof Promise) {
+      this.dividing = done.then((ok) => {
+        this.dividing = null;
+        if (ok) this.lines++, this.restart();
+      });
+      return;
+    }
+    if (!done) return;
     this.lines++;
     this.restart();
   }
+  /** A division asked of the native kernel, not in yet (see down). */
+  private dividing: Promise<void> | null = null;
 
   /** Ready for the next line's start. */
   private restart(): void {

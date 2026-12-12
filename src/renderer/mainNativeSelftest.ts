@@ -1885,6 +1885,17 @@ async function fallbacks(app: any): Promise<void> {
   app.viewport.canvas.dispatchEvent(new MouseEvent("dblclick", { button: 0, bubbles: true }));
   for (let k = 0; k < 100 && app.selection.length < 2; k++) await sleep(20);
   log(`FALLBACKS side wall: ${app.selection.length} face(s) selected`);
+  // Divide face: a box's top face split along a line across it (the tool's onDivide: main.ts divideFace)
+  const b5 = await add("makeBox", [XY, [100, 100, 0], 20, 10, 10], "Box", "solid");
+  const v5 = nativeView(b5.shape)!;
+  await kc.info(v5);
+  const topF = (v5.info.faces as any[]).find((f) => f.type === "PLANE" && f.normal?.[2] > 0.999);
+  const tb = (v5.info.bbox ?? (await kc.info(v5, "full")).bbox)!;
+  const zTop = topF?.center?.[2] ?? tb[1][2], xMid = (tb[0][0] + tb[1][0]) / 2;
+  const f0 = v5.info.counts.faces;
+  const ok = await app.divideFace(b5.id, [xMid, tb[0][1], zTop], [xMid, tb[1][1], zTop]);
+  const nv5 = nativeView(app.doc.get(b5.id).shape);
+  log(`FALLBACKS divide face: ${ok ? `faces ${f0} → ${nv5?.info.counts.faces}, native=${!!nv5}` : "refused"}`);
   log(`FALLBACKS done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
   log("done");
 }

@@ -7512,9 +7512,9 @@ export class App implements ToolHost {
     };
     const panel = this.toolPanel("Divide face", { label: "Done ⏎", primary: true }, finish);
     const tool = new DivideFaceTool(this, (id, a, b) => {
-      if (!this.divideFace(id, a, b)) return false;
-      made.push({ body: id, a, b });
-      return true;
+      const done = this.divideFace(id, a, b);
+      const took = (ok: boolean) => (ok && made.push({ body: id, a, b }), ok);
+      return done instanceof Promise ? done.then(took) : took(done);
     }, (id) => this.divideRefusal(id), shapeOf, (st) => {
       if (!st) return panel.remove();
       panel.set(
@@ -7593,11 +7593,22 @@ export class App implements ToolHost {
     this.toast(`Face${made.length > 1 ? "s" : ""} divided along the guide${why ? ` (not all: ${why})` : ""} — G moves the guide line`);
   }
 
-  /** Divide face: split the face under the line a–b (one undo step); false (said why) if it can't. */
-  private divideFace(bodyId: number, a: V3, b: V3): boolean {
+  /**
+   * Divide face: split the face under the line a–b (one undo step); false (said why) if it can't. kernel=native: in the
+   * doc kernel (the splitFaceByLine row) — its answer as a promise.
+   */
+  private divideFace(bodyId: number, a: V3, b: V3): boolean | Promise<boolean> {
     const why = this.divideRefusal(bodyId);
     if (why) return this.toast(why, "error"), false;
     const body = this.doc.get(bodyId)!;
+    if (mn.goesNative(body.shape as Geom | undefined)) {
+      const version = this.doc.version;
+      return nf.splitByLine(body.shape as Shape, a, b).then((s) => {
+        if (this.doc.version !== version) return false;
+        this.doc.replaceShapes(new Map([[bodyId, s]]), "Divide face");
+        return true;
+      }, (e) => (this.toast(errorMessage(e), "error"), false)); // (the tool kept: the user can retry)
+    }
     let shape: Solid;
     try {
       shape = splitFaceByLine(body.shape as Solid, a, b);

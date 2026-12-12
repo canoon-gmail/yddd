@@ -142,3 +142,10 @@ export function edgeSidesNow(s: Shape, edgeId: number): { faceId: number; ref: R
 /** kernel.ts shellSharpEdges of a native body (Shell refused for sharp edges between the walls), with the open face's sharp rim edges (openRimSharpEdges): those edges, by id. */
 export const shellSharpEdgesAsync = async (s: Shape, openIds: Iterable<number>, minAngle = 30): Promise<{ id: number; angle: number; convex: boolean }[]> =>
   (await call<{ edge: number; angle: number; convex: boolean }[]>("shellSharpEdges", [await refFor(s), places(s, "face", openIds), minAngle, true])).map((x) => ({ id: idAt(s, "edge", x.edge), angle: x.angle, convex: x.convex }));
+
+/** kernel.ts splitFaceByLine (Divide face): the solid with the flat faces under the line a–b divided along it. */
+export const splitByLine = (s: Shape, a: V3, b: V3): Promise<Shape> =>
+  timed("splitFaceByLine", async () => {
+    const src = await refFor(s);
+    return asBody(await call<ShapeRef>("splitFaceByLine", [src, a, b], wantFor(src.info.counts.faces + 2, true)), true);
+  });
