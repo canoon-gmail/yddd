@@ -11,6 +11,8 @@ import "./style.css";
 import * as THREE from "three";
 import {
   initKernel,
+  lazyKernel,
+  type WasmReport,
   circleOf,
   curveBounds,
   isValidShape,
@@ -230,7 +232,7 @@ import { COMMANDS, dragGesture, eventKey, isDefault, navAction, keyTable, keysPa
 import type { TutCtx, Tutorial } from "./tutorials";
 import * as macros from "./macros";
 import { $, escapeHtml, fmt, inchFields, isPro } from "./ui";
-import { lastUnfinished, logged, opBegin, opEnd } from "./oplog";
+import { lastUnfinished, logged, opBegin, opEnd, openOps, opNote } from "./oplog";
 import { dragsOf, OpWaiting, parsePercent, type OpDrag, type OpField, type OpInput, type OpOutcome, type OpSpec } from "./ops";
 import { extrudedFrom, inGroupOf, LOOK_PRESETS, movedDims, notEditable, notMesh, relinkDimensions, relinkDimensionsAsync, swatchStyle, withTextOf, type DimMove } from "./bodies";
 import { brepText, isNShape, nativeBodies, nativeView, nshapeOf } from "./mainNative";
@@ -242,6 +244,7 @@ import * as mh from "./mainNativeHoles";
 import * as ms from "./mainNativeSweep";
 import * as mb from "./mainNativeBg";
 import * as mp from "./mainNativePaths";
+import * as nf from "./mainNativeFallback";
 import { exportsNatively, exportStepNative, exportStlNative, meshForExportNative, solidToMeshNative, stlTriangleCountNative } from "./agentNative";
 import { cancel as docCancel, info as kinfo, kernelMode, nativeReady, read as docRead, twinOf } from "./kernelClient";
 import { rustBoolean, rustShell } from "./rustmesh";
@@ -321,6 +324,18 @@ const SIDEBAR_KEY = "yddd.sidebarWidth", SIDEBAR_MIN = 180, SIDEBAR_MAX = 600;
 const AUTO_SNAP_KEY = "yddd.autoSnap";
 /** File → Settings → Orbit around: "selection" — orbit and the view keys turn about the selection; else the view's centre. */
 const ORBIT_KEY = "yddd.orbitAround";
+/**
+ * Fillet / Chamfer on a shallow crease (`crease`: roundSome's, the faces' normals that many degrees apart at most): the
+ * round at `r` is a strip about r × angle wide — under 0.3 mm on a crease under 30°: its `width` and the size that makes
+ * it about 1 mm wide (`wide`); else null.
+ */
+function shallowRound(crease: number, r: number): { width: number; wide: number } | null {
+  const a = (crease * Math.PI) / 180, width = r * a;
+  if (crease >= 30 || width >= 0.3 || a <= 0) return null;
+  const s = 1 / a;
+  return { width: Math.round(width * 100) / 100, wide: s >= 2 ? Math.ceil(s) : Math.ceil(s * 10) / 10 };
+}
+
 /** The last custom colours applied (not the presets), newest first — the colour pop-up's Recent row. */
 const RECENT_COLORS_KEY = "yddd.recentColors";
 const RECENT_COLORS_MAX = 10;
@@ -500,6 +515,7 @@ export class App implements ToolHost {
     };
     this.doc.linkCopies = (prev, next, arrays, label) => this.linkCopies(prev, next, arrays, label);
     this.doc.followFits = (prev, next, label) => this.followFits(prev, next, label);
+    this.doc.followFitsAsync = (prev, next, label, after) => this.followFitsAsync(prev, next, label, after);
     this.buildToolbar();
     this.buildCornerTools();
     this.renderRecent();
@@ -1385,12 +1401,21 @@ export class App implements ToolHost {
     const twice = item.kind === "edge" && this.lastEdgeClick?.body === item.body && this.lastEdgeClick.id === item.id && e.timeStamp - this.lastEdgeClick.at < 450;
     this.lastEdgeClick = item.kind === "edge" && !twice ? { body: item.body, id: item.id, at: e.timeStamp } : null;
     if (twice && this.mode === "edge") {
-      const chain = this.edgeChainOf(item);
-      if (chain.length > 1) {
-        const add = e.shiftKey || e.ctrlKey;
+      const add = e.shiftKey || e.ctrlKey;
+      const take = (chain: SelItem[]) => {
         this.setSelection(add ? [...this.selection.filter((s) => !chain.some((c) => sameItem(c, s))), ...chain] : chain);
         this.hint(`${chain.length} connected edges · F fillet · Shift+F chamfer · double-click another edge: add Shift`);
-        return;
+      };
+      const cb = this.doc.get(item.body);
+      if (cb && isBrep(cb) && mn.goesNative(cb.shape)) {
+        // (kernel=native: the chain from the doc kernel — the click selects as usual now, the chain once it has come,
+        // if that edge is still selected)
+        void mp.edgeChainIds(cb.shape, item.id).then((ids) => {
+          if (ids.length > 1 && this.doc.get(item.body) === cb && this.selection.some((s) => sameItem(s, item))) take(ids.map((id) => ({ kind: "edge" as const, body: item.body, id })));
+        }, (err) => console.warn("edge chain:", err));
+      } else {
+        const chain = this.edgeChainOf(item);
+        if (chain.length > 1) return take(chain);
       }
     }
     // Edge mode, on an edge of a hole's rim: the whole rim (Shift: added); a click on an edge of the
@@ -1442,8 +1467,10 @@ export class App implements ToolHost {
   private wholeSolidOf(item: { kind: string; body: number; id: number }): SelItem | null {
     const b = this.doc.get(item.body);
     if (b?.picture) return { kind: "body", body: item.body, id: 0 }; // (a picture: always whole, in any mode)
-    if (item.kind !== "face") return null;
-    return b?.kind === "solid" && isBrep(b) && smoothSurfaceFaces(b.shape).has(item.id) ? { kind: "body", body: item.body, id: 0 } : null;
+    if (item.kind !== "face" || b?.kind !== "solid" || !isBrep(b)) return null;
+    // (kernel=native: from the body's full facts — not here yet: the face now, they're asked for)
+    const smooth = mn.goesNative(b.shape) ? mp.smoothFacesNow(b.shape) : smoothSurfaceFaces(b.shape);
+    return smooth?.has(item.id) ? { kind: "body", body: item.body, id: 0 } : null;
   }
 
   /** The last click in Solid mode: when, on which solid (a double-click's second click may have drilled down to its face / edge since). */
@@ -1566,6 +1593,16 @@ export class App implements ToolHost {
     if (!hit || !body || !isBrep(body)) return null;
     const eye = this.viewport.camera.position;
     let best: SelItem | null = null, bestDot = -Infinity;
+    // (kernel=native: the edge's faces from the facts — mainNativePaths edgeFacesNow)
+    const nat = mp.edgeFacesNow(body.shape, hit.id);
+    if (nat) {
+      for (const f of nat) {
+        const to = new THREE.Vector3(eye.x - f.center[0], eye.y - f.center[1], eye.z - f.center[2]).normalize();
+        const d = f.normal[0] * to.x + f.normal[1] * to.y + f.normal[2] * to.z;
+        if (d > bestDot) [best, bestDot] = [{ kind: "face", body: hit.body, id: f.id }, d];
+      }
+      return best;
+    }
     for (const f of body.shape.faces) {
       if (!faceEdgeIds(body.shape, f.hashCode).has(hit.id)) continue;
       const c = f.center, n = f.normalAt(c);
@@ -1584,7 +1621,7 @@ export class App implements ToolHost {
         const body = this.doc.get(s.body);
         if (s.kind !== "face" || !body || !isBrep(body)) continue;
         const set = edges.get(s.body) ?? new Set<number>();
-        for (const id of faceEdgeIds(body.shape, s.id)) set.add(id);
+        for (const id of mp.faceEdgeIdsNow(body.shape, s.id) ?? faceEdgeIds(body.shape, s.id)) set.add(id);
         edges.set(s.body, set);
       }
       this.selEdgeCache = { sel: this.selection, edges };
@@ -1726,10 +1763,18 @@ export class App implements ToolHost {
       const [one] = this.selection;
       if (this.selection.length !== 1 || one.kind !== "face") return;
       const b = this.doc.get(one.body);
-      const wall = b && isBrep(b) ? sideWallFaceIds(b.shape, one.id) : null;
-      if (!wall) return;
-      this.setSelection(wall.map((id) => ({ kind: "face", body: one.body, id })));
-      this.hint(`Side wall selected (${wall.length} faces) · F rounds its rims · Esc deselects`);
+      const take = (wall: number[] | null) => {
+        if (!wall) return;
+        this.setSelection(wall.map((id) => ({ kind: "face", body: one.body, id })));
+        this.hint(`Side wall selected (${wall.length} faces) · F rounds its rims · Esc deselects`);
+      };
+      if (!b || !isBrep(b)) return;
+      // (kernel=native: asked of the doc kernel — the sideWallFaces row — selected when it comes, if still that face)
+      if (mn.goesNative(b.shape)) {
+        const sel = this.selection;
+        return void nf.sideWallAsync(b.shape as Shape, one.id).then((w) => this.selection === sel && take(w), (err) => console.warn("side wall:", err));
+      }
+      take(sideWallFaceIds(b.shape, one.id));
     });
     c.addEventListener("pointerleave", () => {
       if (this.hover) {
@@ -3172,6 +3217,18 @@ export class App implements ToolHost {
   private fitToPaths(): void {
     const bodies = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b);
     const paths = bodies.filter((b) => b.kind === "path");
+    // (kernel=native: the circles' kinds and their fitted faces from the doc kernel — mainNativePaths fitted)
+    if (nativeBodies() && paths.length === 2 && bodies.some((b) => mn.goesNative(b.shape))) {
+      const others = bodies.filter((b) => b.kind !== "path"), version = this.doc.version;
+      const refuse = () => this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
+      if (!others.length || others.some((b) => b.kind !== "face" || !isBrep(b) || (b.shape as Shape).faces.length !== 1)) return refuse();
+      void mp.fitted(others.map((b) => b.shape as Shape), [paths[0].shape as Wire, paths[1].shape as Wire]).then(({ kinds, made }) => {
+        if (this.doc.version !== version) return;
+        if (kinds.some((k) => !k)) return refuse();
+        this.fitDone(others, paths, made as unknown as Geom[], kinds.every((k) => k === "belt"));
+      }, (e) => this.toast(errorMessage(e), "error"));
+      return;
+    }
     // (circles, or belts — two circles' arcs and their outside tangents: J in the sketch — each end keeping its size)
     const isCircle = (b: Body) => b.kind === "face" && isBrep(b) && (b.shape as Shape).faces.length === 1 && (((b.shape as Shape).faces[0].edges.length === 1 && (b.shape as Shape).faces[0].edges[0].geomType === "CIRCLE") || isBeltFace((b.shape as Shape).faces[0]));
     const circles = bodies.filter(isCircle);
@@ -3183,14 +3240,19 @@ export class App implements ToolHost {
     } catch (e) {
       return this.toast(errorMessage(e), "error");
     }
+    this.fitDone(circles, paths, made as unknown as (Geom | null)[], circles.every((b) => isBeltFace((b.shape as Shape).faces[0])));
+  }
+
+  /** fitToPaths' step: `circles` fitted between `paths` as `made` (null: left as it was) — `belts`: all belts. */
+  private fitDone(circles: Body[], paths: Body[], made: (Geom | null)[], belts: boolean): void {
     const shapes = new Map<number, Geom>(), missed: string[] = [];
-    circles.forEach((b, i) => (made[i] ? shapes.set(b.id, made[i] as unknown as Geom) : missed.push(b.name)));
+    circles.forEach((b, i) => (made[i] ? shapes.set(b.id, made[i]!) : missed.push(b.name)));
     if (!shapes.size) return this.toast("Fit to paths: no circle's plane crosses both paths (or a belt is too short for its ends there) — the paths must run through their planes", "error");
     // (each fitted circle linked to the paths: change one — edit it in the sketch, move it — and they're sized again)
     const fit = { paths: [paths[0].id, paths[1].id] as const };
     this.doc.commit(this.doc.bodies.map((b) => (shapes.has(b.id) ? { ...withShape(b, shapes.get(b.id)!), fit } : b)), "Fit to paths");
     const n = shapes.size, left = missed.length ? ` — ${missed.length} left as they were (their plane misses a path): ${missed.slice(0, 4).join(", ")}${missed.length > 4 ? "…" : ""}` : "";
-    const what = circles.every((b) => isBeltFace((b.shape as Shape).faces[0])) ? "belt" : "circle";
+    const what = belts ? "belt" : "circle";
     this.toast(`Fit to paths: ${n} ${what}${n > 1 ? "s" : ""} sized to touch both paths${left}`, missed.length ? "error" : undefined);
   }
 
@@ -3200,9 +3262,50 @@ export class App implements ToolHost {
    * the circle itself is changed by hand (not with both its paths), is a new copy of one (Duplicate / Paste) or a path is gone.
    */
   private followFits(prev: readonly Body[], next: readonly Body[], label: string): readonly Body[] | null {
+    const f = this.fitsToFollow(prev, next, label);
+    if (!f) return null;
+    // (kernel=native: the circles sized again in the doc kernel — followFitsAsync; here only the links dropped)
+    if (nativeBodies()) return f.changed ? f.out : null;
+    let changed = f.changed;
+    const again = new Map(f.refit.map(({ b, ps }) => {
+      let made: ReturnType<typeof fitCirclesToPaths>[number] = null;
+      try {
+        made = fitCirclesToPaths([(b.shape as Shape).faces[0]], [ps[0].shape as Wire, ps[1].shape as Wire])[0];
+      } catch {
+        made = null;
+      }
+      if (made) changed = true;
+      return [b, made ? withShape(b, made as unknown as Geom) : b];
+    }));
+    return changed ? f.out.map((b) => again.get(b) ?? b) : null;
+  }
+
+  /**
+   * followFits' sizing again in the doc kernel (kernel=native, Doc.followFitsAsync): the circles' new bodies by the body
+   * they replace — fitted after `after`'s (the step before's answer still out: its circles first). Null: none to size.
+   */
+  private followFitsAsync(prev: readonly Body[], next: readonly Body[], label: string, after?: Promise<ReadonlyMap<Body, Body>>): Promise<ReadonlyMap<Body, Body>> | null {
+    if (!nativeBodies()) return null;
+    const refit = this.fitsToFollow(prev, next, label)?.refit;
+    if (!refit?.length) return null;
+    return (after ?? Promise.resolve(new Map<Body, Body>())).then((done) => Promise.all(refit.map(async ({ b, ps }) => {
+      const c = done.get(b) ?? b;
+      const made = (await mp.fitted([c.shape as Shape], [ps[0].shape as Wire, ps[1].shape as Wire]).catch(() => null))?.made[0];
+      return [c, made ? withShape(c, made as unknown as Geom) : c] as const;
+    }))).then((pairs) => new Map(pairs.filter(([c, d]) => c !== d)));
+  }
+
+  /**
+   * Fit to paths circles following their paths (Doc.followFits): one of a circle's two paths changed shape → the circle
+   * sized again to touch both (where its plane now misses one: left as it is, still linked). The link is dropped when
+   * the circle itself is changed by hand (not with both its paths), is a new copy of one (Duplicate / Paste) or a path is gone.
+   * Here: `next` with the links dropped (`changed`: any) and the circles to size again (`refit`, with their two paths).
+   */
+  private fitsToFollow(prev: readonly Body[], next: readonly Body[], label: string): { out: readonly Body[]; changed: boolean; refit: { b: Body; ps: [Body, Body] }[] } | null {
     if (label === "Fit to paths" || !next.some((b) => b.fit)) return null;
     const before = new Map(prev.map((b) => [b.id, b])), now = new Map(next.map((b) => [b.id, b]));
     let changed = false;
+    const refit: { b: Body; ps: [Body, Body] }[] = [];
     const out = next.map((b) => {
       if (!b.fit) return b;
       const was = before.get(b.id), ps = b.fit.paths.map((id) => now.get(id));
@@ -3215,18 +3318,10 @@ export class App implements ToolHost {
       const pathsChanged = ps.filter((p) => before.get(p!.id)?.shape !== p!.shape).length;
       // (moved / turned / scaled together with both its paths: still linked, as it was made)
       if (was.shape !== b.shape) return pathsChanged === 2 ? b : unlink();
-      if (!pathsChanged) return b;
-      let made: ReturnType<typeof fitCirclesToPaths>[number] = null;
-      try {
-        made = fitCirclesToPaths([(b.shape as Shape).faces[0]], [ps[0]!.shape as Wire, ps[1]!.shape as Wire])[0];
-      } catch {
-        made = null;
-      }
-      if (!made) return b;
-      changed = true;
-      return withShape(b, made as unknown as Geom);
+      if (pathsChanged) refit.push({ b, ps: [ps[0]!, ps[1]!] });
+      return b;
     });
-    return changed ? out : null;
+    return { out, changed, refit };
   }
 
   /** Only whole letters of pushed Text tool texts selected (Solid mode — e.g. a text group, after its first P). */
@@ -3670,13 +3765,14 @@ export class App implements ToolHost {
       return { shape, edges };
     };
     /** The bodies' new shapes as the preview; edges it can't do at this size left sharp — the panel says so, with the largest size that does them all. */
-    const outcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>, r: number): OpOutcome => withMeshNotes(solidOutcome(got, r));
-    const solidOutcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>, r: number): OpOutcome => {
-      let skipped = 0, asked = 0, largest: number | null = null;
+    const outcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest" | "crease"> & { skipped: number }>, r: number): OpOutcome => withMeshNotes(solidOutcome(got, r));
+    const solidOutcome = (got: Map<number, Pick<RoundResult, "shape" | "asked" | "largest" | "crease"> & { skipped: number }>, r: number): OpOutcome => {
+      let skipped = 0, asked = 0, largest: number | null = null, crease: number | null = Infinity;
       for (const g of got.values()) {
         skipped += g.skipped;
         asked += g.asked;
         if (g.skipped && g.largest !== null) largest = Math.min(largest ?? Infinity, g.largest);
+        crease = crease === null || g.crease === null || g.crease === undefined ? null : Math.min(crease, g.crease);
       }
       const done = this.replaceOutcome(new Map<number, Geom>([...[...got].map(([id, g]): [number, Geom] => [id, g.shape]), ...meshResults(r)]), title);
       const first = firstLook;
@@ -3685,7 +3781,10 @@ export class App implements ToolHost {
       if (!skipped) {
         const note = switched;
         switched = null;
-        return note ? { ...done, warn: { text: note } } : done;
+        if (note) return { ...done, warn: { text: note } };
+        // (a shallow crease: the round is a thin strip, hard to see — the size that makes it about 1 mm wide offered)
+        const thin = crease !== null && crease !== Infinity ? shallowRound(crease, r) : null;
+        return thin ? { ...done, warn: { text: `These faces meet at only about ${Math.round(crease!)}° here: ${unit}${fmt(r)} makes a strip only ${fmt(thin.width)} mm wide — hard to see. About ${unit}${fmt(thin.wide)} makes it 1 mm wide.`, action: { label: `Use ${unit}${fmt(thin.wide)}`, set: { r: thin.wide } } } } : done;
       }
       if (first && r === startR && largest !== null && largest > 0) {
         const to = largest >= 0.1 ? Math.floor(largest * 10) / 10 : largest; // (a round number, under the largest)
@@ -3722,7 +3821,7 @@ export class App implements ToolHost {
       compute: ({ r, which }) => {
         if (wholeSolids) spec.drag = dragFor(which); // "Edges" can move the handle to another edge
         if (r <= 0) throw new Error("value must be greater than 0");
-        const got = new Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>();
+        const got = new Map<number, Pick<RoundResult, "shape" | "asked" | "largest" | "crease"> & { skipped: number }>();
         try {
           for (const [id, picked] of perBody) {
             const { shape, edges } = checked(id, picked, which);
@@ -3741,7 +3840,7 @@ export class App implements ToolHost {
       computeAsync: async ({ r, which }) => {
         if (wholeSolids) spec.drag = dragFor(which);
         if (r <= 0) throw new Error("value must be greater than 0");
-        const got = new Map<number, Pick<RoundResult, "shape" | "asked" | "largest"> & { skipped: number }>();
+        const got = new Map<number, Pick<RoundResult, "shape" | "asked" | "largest" | "crease"> & { skipped: number }>();
         if (native) {
           try {
             for (const [id, picked] of perBody) {
@@ -3763,7 +3862,7 @@ export class App implements ToolHost {
             if (brep === undefined) breps.set(shape, (brep = serializeShape(shape)));
             const sent = edges ? this.placesFor(shape.edges, edges) : null;
             const res = await this.bgKernel.run({ op: "round", kind, brep, edges: sent?.places ?? null, prints: sent?.prints, size: r });
-            got.set(id, { shape: solidFrom(res), skipped: res.skipped.length, asked: res.asked, largest: res.largest }); // (meshed there too)
+            got.set(id, { shape: solidFrom(res), skipped: res.skipped.length, asked: res.asked, largest: res.largest, crease: res.crease ?? null }); // (meshed there too)
           }
         } catch (e) {
           if (e instanceof JobCancelled) throw e;
@@ -4266,7 +4365,7 @@ export class App implements ToolHost {
       return;
     }
     const logoIds = new Set(logo.map((b) => b.id));
-    const faces = logo.flatMap((b) => (b.shape as Shape).faces);
+    const faces = () => logo.flatMap((b) => (b.shape as Shape).faces);
     // (what's put on stays lit while the tool waits for a click — the face clicked lights up besides it)
     const lit = this.selection.filter((s) => logoIds.has(s.body));
     let target: { bodyId: number; faceId: number; at: V3 } | null = null;
@@ -4282,7 +4381,22 @@ export class App implements ToolHost {
       const el = this.opPanel.querySelector(".op-note");
       if (el) el.textContent = text;
     };
-    this.startOp({
+    // (kernel=native: worked out in the doc kernel — the curveFacesOnto row — no replicad copies of the face objects
+    // and the solid; Apply keeps the preview's solids)
+    const native = nativeBodies() && logo.every((b) => mn.goesNative(b.shape));
+    /** The curved solids `pieces` put in as bodies, where the face objects were (one undo step). */
+    const put = (pieces: Shape[], host: Body): { select: number[]; solidMode: boolean; then: () => void } => {
+      // One solid per face, in a group of their own (one alone: no group), where the face objects were
+      const group = pieces.length > 1 ? this.newGroupName("Curved") : undefined;
+      const made = pieces.map((p) => ({ ...this.doc.makeBody(p, "Curved"), ...(group ? { group } : {}) }));
+      const at = this.doc.bodies.findIndex((b) => logoIds.has(b.id));
+      const rest = this.doc.bodies.filter((b) => !logoIds.has(b.id));
+      this.doc.commit([...rest.slice(0, at), ...made, ...rest.slice(at)], "Curve face");
+      if (group) this.olCollapsed.delete(group);
+      const said = `Curve face: ${made.length} curved solid${made.length > 1 ? `s in "${group}"` : ""} on "${host.name}" — not joined (Union them with it if wanted)`;
+      return { select: made.map((b) => b.id), solidMode: true, then: () => this.toast(said) };
+    };
+    const spec: OpSpec = {
       title: "Curve face",
       label: "Curve face",
       note: "On: —",
@@ -4298,23 +4412,34 @@ export class App implements ToolHost {
         if (!target) throw new OpWaiting(todo);
         const t = target, host = this.doc.get(t.bodyId);
         if (!host || !isBrep(host)) throw new OpWaiting(todo);
-        const pieces = curveFacesOnto(faces, host.shape as Shape, t.faceId, t.at, length, sink, rotate);
+        const pieces = curveFacesOnto(faces(), host.shape as Shape, t.faceId, t.at, length, sink, rotate);
         return {
           ghost: new Map(pieces.map((p, i) => [-(i + 1), p as Shape])),
           hide: [...logoIds],
-          commit: () => {
-            // One solid per face, in a group of their own (one alone: no group), where the face objects were
-            const group = pieces.length > 1 ? this.newGroupName("Curved") : undefined;
-            const made = pieces.map((p) => ({ ...this.doc.makeBody(p, "Curved"), ...(group ? { group } : {}) }));
-            const at = this.doc.bodies.findIndex((b) => logoIds.has(b.id));
-            const rest = this.doc.bodies.filter((b) => !logoIds.has(b.id));
-            this.doc.commit([...rest.slice(0, at), ...made, ...rest.slice(at)], "Curve face");
-            if (group) this.olCollapsed.delete(group);
-            const said = `Curve face: ${made.length} curved solid${made.length > 1 ? `s in "${group}"` : ""} on "${host.name}" — not joined (Union them with it if wanted)`;
-            return { select: made.map((b) => b.id), solidMode: true, then: () => this.toast(said) };
-          },
+          commit: () => put(pieces as Shape[], host),
         };
       },
+      ...(native
+        ? {
+            computeAsync: async ({ length, sink, rotate }: Record<string, number>): Promise<OpOutcome> => {
+              if (!target) throw new OpWaiting(todo);
+              const t = target, host = this.doc.get(t.bodyId);
+              if (!host || !isBrep(host)) throw new OpWaiting(todo);
+              const pieces = await nx.curvedOnto(logo.map((b) => b.shape as Shape), host.shape as Shape, t.faceId, t.at, length, sink, rotate, false);
+              const before = this.doc.bodies;
+              return this.nativeOutcome({
+                ghost: new Map(pieces.map((p, i) => [-(i + 1), p])),
+                hide: [...logoIds],
+                commitAsync: async () => {
+                  const kept = await Promise.all(pieces.map((p) => nx.withText(p)));
+                  // (the model changed meanwhile: nothing put in)
+                  if (this.doc.bodies !== before) return null;
+                  return this.thenAfter(put(kept, host));
+                },
+              });
+            },
+          }
+        : {}),
       remember: ({ length, sink, rotate }) => {
         this.defaults.curveFaceLength = length;
         this.defaults.curveFaceSink = sink;
@@ -4335,7 +4460,8 @@ export class App implements ToolHost {
         this.viewport.setHighlight(lit, t && t !== "bad" ? { kind: "face", body: t.bodyId, id: t.faceId } : null);
         this.viewport.canvas.style.cursor = t === "bad" ? "not-allowed" : t ? "pointer" : "crosshair";
       },
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
     this.viewport.setHighlight(lit, null);
   }
 
@@ -4368,6 +4494,22 @@ export class App implements ToolHost {
       return b.kind === "solid" && isBrep(b) && !outIds.has(b.id) ? b.id : "bad";
     };
     // Each outline straight along the way it looks (into the solid from its side) — drawn facing away: the other way
+    // (kernel=native: worked out in the doc kernel — the projectFaces row; joined / cut there too)
+    const native = nativeBodies() && outl.every((b) => mn.goesNative(b.shape));
+    /** Project's pieces put in (one undo step): joined to / cut out of the host (`joined`: that solid), else as new bodies. */
+    const put = (pieces: Shape[], host: Body, cut: number, joined: Shape | null) => {
+      const rest = this.doc.bodies.filter((b) => !outIds.has(b.id));
+      if (joined) {
+        this.doc.commit(rest.map((b) => (b.id === host.id ? withShape(b, joined) : b)), cut ? "Project (cut)" : "Project");
+        return { select: [host.id], solidMode: true, then: () => this.toast(`Project: ${cut ? "cut into" : "joined to"} "${host.name}"`) };
+      }
+      const group = pieces.length > 1 ? this.newGroupName("Projected") : undefined;
+      const made = pieces.map((p) => ({ ...this.doc.makeBody(p, "Projected"), ...(group ? { group } : {}) }));
+      this.doc.commit([...rest, ...made], "Project");
+      if (group) this.olCollapsed.delete(group);
+      const said = `Project: ${made.length} panel${made.length > 1 ? `s in "${group}"` : ""} on "${host.name}" — not joined (colour them: glass, a badge)`;
+      return { select: made.map((b) => b.id), solidMode: true, then: () => this.toast(said) };
+    };
     const project = (target: Solid, f: Parameters<typeof embossProject>[1], height: number, cut: boolean, both: boolean): Solid[] => {
       const n = f.normalAt().toTuple() as V3;
       try {
@@ -4377,7 +4519,7 @@ export class App implements ToolHost {
         return embossProject(target, f, n, height, cut, !both);
       }
     };
-    this.startOp({
+    const spec: OpSpec = {
       title: "Project",
       label: "Project",
       note: targetId !== null ? `On: "${this.doc.get(targetId)!.name}" · click another solid to change` : "On: —",
@@ -4399,22 +4541,33 @@ export class App implements ToolHost {
           ghost: new Map(pieces.map((p, i) => [-(i + 1), p as Shape])),
           hide: [...outIds],
           commit: () => {
-            const rest = this.doc.bodies.filter((b) => !outIds.has(b.id));
-            if (cut || join) {
-              const res = booleanOp(cut ? "subtract" : "union", this.solidOf(hostId, "Project"), pieces);
-              if (!isValidShape(res)) throw new Error(`the result isn't a valid solid — try ${cut ? "a shallower cut" : "a lower height"}, or leave it unjoined`);
-              this.doc.commit(rest.map((b) => (b.id === hostId ? withShape(b, res) : b)), cut ? "Project (cut)" : "Project");
-              return { select: [hostId], solidMode: true, then: () => this.toast(`Project: ${cut ? "cut into" : "joined to"} "${host.name}"`) };
-            }
-            const group = pieces.length > 1 ? this.newGroupName("Projected") : undefined;
-            const made = pieces.map((p) => ({ ...this.doc.makeBody(p, "Projected"), ...(group ? { group } : {}) }));
-            this.doc.commit([...rest, ...made], "Project");
-            if (group) this.olCollapsed.delete(group);
-            const said = `Project: ${made.length} panel${made.length > 1 ? `s in "${group}"` : ""} on "${host.name}" — not joined (colour them: glass, a badge)`;
-            return { select: made.map((b) => b.id), solidMode: true, then: () => this.toast(said) };
+            if (!(cut || join)) return put(pieces as Shape[], host, cut, null);
+            const res = booleanOp(cut ? "subtract" : "union", this.solidOf(hostId, "Project"), pieces);
+            if (!isValidShape(res)) throw new Error(`the result isn't a valid solid — try ${cut ? "a shallower cut" : "a lower height"}, or leave it unjoined`);
+            return put(pieces as Shape[], host, cut, res);
           },
         };
       },
+      ...(native
+        ? {
+            computeAsync: async ({ height, cut, both, join }: Record<string, number>): Promise<OpOutcome> => {
+              if (targetId === null) throw new OpWaiting(todo);
+              const host = this.doc.get(targetId);
+              if (!host || host.kind !== "solid" || !isBrep(host)) throw new OpWaiting(todo);
+              if (!(height > 0)) throw new Error("the height must be more than 0");
+              const pieces = await nf.projected(outl.map((b) => b.shape as Shape), host.shape as Shape, height, !!cut, !!both, false), before = this.doc.bodies;
+              return this.nativeOutcome({
+                ghost: new Map(pieces.map((p, i) => [-(i + 1), p])),
+                hide: [...outIds],
+                commitAsync: async () => {
+                  const joined = cut || join ? await nf.projectJoined(host.shape as Shape, pieces, !!cut) : null;
+                  const kept = joined ? pieces : await Promise.all(pieces.map((p) => nx.withText(p)));
+                  return this.doc.bodies === before ? this.thenAfter(put(kept, host, cut, joined)) : null;
+                },
+              });
+            },
+          }
+        : {}),
       remember: ({ height, cut, both, join }) => Object.assign(this.defaults, { projectHeight: height, projectCut: !!cut, projectBoth: !!both, projectJoin: !!join }),
       pick: (e) => {
         const t = targetAt(e);
@@ -4430,7 +4583,8 @@ export class App implements ToolHost {
         this.viewport.setHighlight(lit, t && t !== "bad" ? { kind: "body", body: t, id: 0 } : null);
         this.viewport.canvas.style.cursor = t === "bad" ? "not-allowed" : t ? "pointer" : "crosshair";
       },
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
     this.viewport.setHighlight(lit, null);
   }
 
@@ -5479,22 +5633,31 @@ export class App implements ToolHost {
    */
   private opThicken(): void {
     const faces: Shape["faces"][number][] = [];
+    // (kernel=native: the same faces for the doc kernel — face bodies as they are, a solid's face by id)
+    const picks: nf.FacePick[] = [];
     const seen = new Set<string>();
     for (const s of this.selection) {
       const b = this.doc.get(s.body);
       if (!b || !isBrep(b)) continue;
       if (b.kind === "face") {
-        if (!seen.has(`${b.id}`)) faces.push(...(b.shape as Shape).faces);
+        if (!seen.has(`${b.id}`)) faces.push(...(b.shape as Shape).faces), picks.push({ body: b.shape as Shape });
         seen.add(`${b.id}`);
       } else if (s.kind === "face" && !seen.has(`${b.id}:${s.id}`)) {
         seen.add(`${b.id}:${s.id}`);
         const f = findFace(b.shape as Shape, s.id);
-        if (f) faces.push(f);
+        if (f) faces.push(f), picks.push({ shape: b.shape as Shape, faceId: s.id });
       }
     }
+    const native = nativeBodies() && picks.every((p) => mn.goesNative("body" in p ? p.body : p.shape));
+    /** Thicken's solids put in as bodies (one undo step), selected. */
+    const put = (solids: Shape[]) => {
+      const made = solids.map((x) => this.doc.makeBody(x, "Thicken"));
+      this.doc.commit([...this.doc.bodies, ...made], "Thicken");
+      return { select: made.map((b) => b.id), solidMode: true };
+    };
     if (!faces.length) return this.toast("Thicken: select a face — a face object, or a solid's face in Face mode (2), e.g. a loft's curved side", "error");
     const SIDES = ["Out (the way the face points)", "In", "Both sides (half each)"];
-    this.startOp({
+    const spec: OpSpec = {
       title: "Thicken",
       label: "Thicken",
       note: `${faces.length} face${faces.length > 1 ? "s" : ""}`,
@@ -5504,17 +5667,25 @@ export class App implements ToolHost {
       ],
       compute: ({ t, side }) => {
         const solids = thickenFaces(faces, t, side as 0 | 1 | 2);
-        return {
-          ghost: new Map(solids.map((x, i) => [-(i + 1), x])),
-          commit: () => {
-            const made = solids.map((x) => this.doc.makeBody(x, "Thicken"));
-            this.doc.commit([...this.doc.bodies, ...made], "Thicken");
-            return { select: made.map((b) => b.id), solidMode: true };
-          },
-        };
+        return { ghost: new Map(solids.map((x, i) => [-(i + 1), x])), commit: () => put(solids) };
       },
+      ...(native
+        ? {
+            computeAsync: async ({ t, side }: Record<string, number>): Promise<OpOutcome> => {
+              const solids = await nf.thickened(picks, t, side, false), before = this.doc.bodies;
+              return this.nativeOutcome({
+                ghost: new Map(solids.map((x, i) => [-(i + 1), x])),
+                commitAsync: async () => {
+                  const kept = await Promise.all(solids.map((x) => nx.withText(x)));
+                  return this.doc.bodies === before ? put(kept) : null;
+                },
+              });
+            },
+          }
+        : {}),
       remember: ({ t, side }) => Object.assign(this.defaults, { thicken: t, thickenSide: side }),
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
   /**
@@ -5522,30 +5693,49 @@ export class App implements ToolHost {
    * cone, a pill. A heart: a big sphere and a tiny one at the tip (as round as that), Hull, Mirror, Union, Scale Y.
    * The spheres go (Keep: they stay).
    */
-  private opHull(): void {
+  private opHull(given?: ({ center: V3; r: number } | null)[]): void {
     const ids = this.selectedBodyIds();
-    const spheres = ids.map((id) => sphereOf(this.doc.get(id)!.shape));
+    // (kernel=native: the spheres asked of the doc kernel first — then here again with them)
+    const native = nativeBodies() && ids.length === 2 && ids.every((id) => mn.goesNative(this.doc.get(id)?.shape));
+    if (native && !given) {
+      const sel = this.selection;
+      return void Promise.all(ids.map((id) => nf.sphereOfAsync(this.doc.get(id)!.shape as Shape))).then((sp) => this.selection === sel && this.opHull(sp), (e) => this.fail(e));
+    }
+    const spheres = given ?? ids.map((id) => sphereOf(this.doc.get(id)!.shape));
     if (ids.length !== 2 || spheres.some((s) => !s)) {
       return this.toast("Hull: select two spheres (a tiny one makes a point — an ice-cream cone; two the same: a pill)", "error");
     }
     const [a, b] = spheres as { center: V3; r: number }[];
-    this.startOp({
+    const put = (solid: Shape, keep: number) => {
+      const made = this.doc.makeBody(solid, "Hull");
+      this.doc.commit([...this.doc.bodies.filter((x) => keep || !ids.includes(x.id)), made], "Hull");
+      return { select: [made.id], solidMode: true };
+    };
+    const spec: OpSpec = {
       title: "Hull",
       label: "Hull",
       note: `<span class="op-help">The two spheres wrapped in one skin, a cone touching both. A heart: a big sphere and a tiny one at the tip → Hull → Mirror → Union → Scale Y 60 %</span>`,
       fields: [{ key: "keep", label: "Keep the spheres", value: 0, type: "checkbox" }],
       compute: ({ keep }) => {
         const solid = hullSpheres(a, b);
-        return {
-          ghost: new Map([[-1, solid]]),
-          commit: () => {
-            const made = this.doc.makeBody(solid, "Hull");
-            this.doc.commit([...this.doc.bodies.filter((x) => keep || !ids.includes(x.id)), made], "Hull");
-            return { select: [made.id], solidMode: true };
-          },
-        };
+        return { ghost: new Map([[-1, solid]]), commit: () => put(solid, keep) };
       },
-    });
+      ...(native
+        ? {
+            computeAsync: async ({ keep }: Record<string, number>): Promise<OpOutcome> => {
+              const solid = await nf.hulled(a, b, false), before = this.doc.bodies;
+              return this.nativeOutcome({
+                ghost: new Map([[-1, solid]]),
+                commitAsync: async () => {
+                  const kept = await nx.withText(solid);
+                  return this.doc.bodies === before ? put(kept, keep) : null;
+                },
+              });
+            },
+          }
+        : {}),
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
   }
 
   /** Scale the selected objects about the bottom centre of their bounding box (they stay on the ground). */
@@ -6887,11 +7077,23 @@ export class App implements ToolHost {
     /** Union: does solid `id` touch the result so far? (by id; forgotten when the result changes — boxes apart: no, without the kernel) */
     const touching = new Map<number, boolean>();
     let touchFor: Body | undefined;
+    /** The last pointer move (a native answer of `touches` redoes the hover with it). */
+    let lastMove: PointerEvent | null = null;
     const touches = (id: number): boolean => {
       const t = this.doc.get(targetId), b = this.doc.get(id);
       if (!t || !b || !isBrep(t) || !isBrep(b)) return true; // (not a solid: applyBoolean says why)
       if (t !== touchFor) touching.clear(), (touchFor = t);
       let yes = touching.get(id);
+      if (yes === undefined && mn.goesNative(t.shape) && mn.goesNative(b.shape)) {
+        // (kernel=native: asked of the doc kernel — touching meanwhile; the hover done again when it has come)
+        touching.set(id, true);
+        void mp.touchesAsync(t.shape, b.shape).then((v) => {
+          if (touchFor !== t) return;
+          touching.set(id, v);
+          if (this.tool === tool && lastMove) tool.move(lastMove);
+        }, () => {});
+        return true;
+      }
       if (yes === undefined) {
         const [a0, a1] = t.shape.boundingBox.bounds, [b0, b1] = b.shape.boundingBox.bounds;
         const tol = 1e-3;
@@ -6905,20 +7107,40 @@ export class App implements ToolHost {
       }
       return yes;
     };
+    /** Two solids touch: natively (the touches row) if both are native bodies, else kernel.ts shapesTouch. */
+    const touchPair = (a: Body, b: Body): Promise<boolean> =>
+      mn.goesNative(a.shape) && mn.goesNative(b.shape) ? mp.touchesAsync(a.shape as Shape, b.shape as Shape) : Promise.resolve(shapesTouch(a.shape as Shape, b.shape as Shape));
     /** Union: of `ids`, those not joined to the result even through each other (a group touching in a chain is fine). */
-    const apartOf = (ids: number[]): number[] => {
+    const apartOf = async (ids: number[]): Promise<number[]> => {
       if (op !== "union") return [];
-      const joined: number[] = [];
-      let left = ids.filter((id) => !touches(id) || ((joined.push(id), false)));
+      const t = this.doc.get(targetId);
+      // (the result's own check first — the hover's answers kept; a solid or face that isn't a B-rep: applyBoolean says why)
+      const first = await Promise.all(ids.map(async (id) => {
+        const b = this.doc.get(id), known = t === touchFor ? touching.get(id) : undefined;
+        if (!t || !b || !isBrep(t) || !isBrep(b)) return true;
+        return known ?? (await touchPair(t, b).catch(() => true));
+      }));
+      const joined = ids.filter((_, i) => first[i]);
+      let left = ids.filter((_, i) => !first[i]);
       for (let grew = joined.length > 0; grew && left.length; ) {
         grew = false;
-        left = left.filter((id) => {
+        const next: number[] = [];
+        for (const id of left) {
           const b = this.doc.get(id);
-          if (!b || !isBrep(b) || !joined.some((j) => { const o = this.doc.get(j); return !!o && isBrep(o) && shapesTouch(o.shape, b.shape); })) return true;
-          joined.push(id);
-          grew = true;
-          return false;
-        });
+          let near = false;
+          if (b && isBrep(b)) {
+            for (const j of joined) {
+              const o = this.doc.get(j);
+              if (o && isBrep(o) && (await touchPair(o, b).catch(() => true))) {
+                near = true;
+                break;
+              }
+            }
+          }
+          if (near) joined.push(id), (grew = true);
+          else next.push(id);
+        }
+        left = next;
       }
       return left;
     };
@@ -6937,12 +7159,18 @@ export class App implements ToolHost {
         return;
       }
       // Union: a solid apart from the result is refused before joining (the join can take a while)
-      const apart = apartOf(ids).map((id) => `"${this.doc.get(id)!.name}"`);
-      if (apart.length) {
-        const list = apart.length === 1 ? apart[0] : `${apart.slice(0, -1).join(", ")} and ${apart[apart.length - 1]}`;
-        this.toast(`"${this.doc.get(targetId)?.name ?? target.name}" and ${list} don't touch — nothing to join`, "error");
-        return;
-      }
+      void apartOf(ids).then((far) => {
+        const apart = far.map((id) => `"${this.doc.get(id)!.name}"`);
+        if (apart.length) {
+          const list = apart.length === 1 ? apart[0] : `${apart.slice(0, -1).join(", ")} and ${apart[apart.length - 1]}`;
+          this.toast(`"${this.doc.get(targetId)?.name ?? target.name}" and ${list} don't touch — nothing to join`, "error");
+          return;
+        }
+        join(ids);
+      }, (e) => this.fail(e));
+    };
+    /** apply's join, the solids checked. */
+    const join = (ids: number[]) => {
       // (always in the background: see boolean)
       this.runBusy(true, `${label === "Subtract" ? "Subtracting" : label === "Union" ? "Joining" : "Intersecting"} ${ids.length} solid${ids.length > 1 ? "s" : ""}…`, async () => {
         try {
@@ -6965,6 +7193,7 @@ export class App implements ToolHost {
     const tool: Tool = {
       name: label,
       move: (e) => {
+        lastMove = e;
         const id = pickAt(e);
         const bad = id !== null && op === "union" && !touches(id);
         show(bad ? null : id);
@@ -7042,7 +7271,7 @@ export class App implements ToolHost {
   }
 
   /** G with edges selected: drag them with the gizmo, reshaping their (flat-faced) solids. */
-  private startEdgeMove(keep = false): void {
+  private startEdgeMove(keep = false, checked?: { ok: boolean; ends: [V3, V3] | null }): void {
     if (!keep) {
       this.endTool();
       this.cancelOp();
@@ -7050,11 +7279,24 @@ export class App implements ToolHost {
       this.repeatOps = [];
     }
     const edges = this.selection.filter((s) => s.kind === "edge");
-    const ok = edges.length > 0 && [...new Set(edges.map((s) => s.body))].every((id) => {
+    const bodies = [...new Set(edges.map((s) => s.body))];
+    // (kernel=native: whether they can move asked of the doc kernel, the first one's ends from its facts — then here again)
+    if (!checked && edges.length && bodies.every((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const sel = this.selection;
+      void Promise.all(bodies.map((id) => {
+        const b = this.doc.get(id)!;
+        return b.kind === "solid" ? nf.canMoveEdgesAsync(b.shape as Shape, edges.filter((s) => s.body === id).map((s) => s.id)) : false;
+      })).then((oks) => {
+        if (this.selection !== sel) return;
+        this.startEdgeMove(true, { ok: oks.every(Boolean), ends: this.edgeEndsNow(edges[0]) });
+      }, (e) => this.fail(e));
+      return;
+    }
+    const ok = checked ? checked.ok : edges.length > 0 && bodies.every((id) => {
       const b = this.doc.get(id);
       return b?.kind === "solid" && canMoveEdges(b.shape, new Set(edges.filter((s) => s.body === id).map((s) => s.id)));
     });
-    const ends = ok ? edgeEnds(this.brep(edges[0].body), edges[0].id) : null;
+    const ends = !ok ? null : checked ? checked.ends : edgeEnds(this.brep(edges[0].body), edges[0].id);
     if (!ends) {
       this.stopTransform();
       this.toast(MOVE_EDGE_REFUSED, "error");
@@ -7109,6 +7351,23 @@ export class App implements ToolHost {
     this.startGuideMove(true); // the gizmo follows the guide for the next drag
   }
 
+  /** An edge's ends: a native body's from its facts, else kernel.ts edgeEnds. */
+  private edgeEndsNow(e: SelItem): [V3, V3] | null {
+    const b = this.doc.get(e.body), v = b && nativeView(b.shape);
+    if (!v) return edgeEnds(this.brep(e.body), e.id);
+    const f = v.info.edges[mn.placeOf(b!.shape as Shape, "edge", e.id)];
+    return f?.start && f.end ? [f.start, f.end] : null;
+  }
+
+  /** The native bodies' solids reshaped by moving `edges` by `d` (the moveEdges row), keyed by body id; a preview unless `keep`. */
+  private async edgeMoveShapesAsync(edges: SelItem[], d: V3, keep: boolean): Promise<Map<number, Shape>> {
+    const byBody = new Map<number, number[]>();
+    for (const e of edges) byBody.set(e.body, [...(byBody.get(e.body) ?? []), e.id]);
+    return new Map(await Promise.all([...byBody].map(async ([id, ids]) => [id, await nf.edgesMoved(this.doc.get(id)!.shape as Shape, ids, d, keep)] as const)));
+  }
+  /** Native edge-move previews: the one being worked out, the newest offset asked meanwhile (latest wins). */
+  private edgeJob: { busy: boolean; next: V3 | null } = { busy: false, next: null };
+
   /** The solids reshaped by moving `edges` by `d`, keyed by body id. Throws if a solid can't take it. */
   private edgeMoveShapes(edges: SelItem[], d: V3): Map<number, Shape> {
     const byBody = new Map<number, Set<number>>();
@@ -7119,6 +7378,28 @@ export class App implements ToolHost {
   }
 
   private previewEdgeMove(d: V3): void {
+    // (kernel=native: in the doc kernel, one at a time — the newest offset next)
+    const xe = this.xf?.edges;
+    if (xe && xe.every((e) => mn.goesNative(this.doc.get(e.body)?.shape))) {
+      this.edgeJob.next = d;
+      if (this.edgeJob.busy) return;
+      const run = () => {
+        const v = this.edgeJob.next, edges = this.xf?.edges;
+        this.edgeJob.next = null;
+        if (!v || !edges) return void (this.edgeJob.busy = false);
+        this.edgeJob.busy = true;
+        void this.edgeMoveShapesAsync(edges, v, false).then((shapes) => {
+          if (this.xf?.edges !== edges) return;
+          this.viewport.showGhost(shapes);
+          this.hint(`Move edge: Δ ${v.map((n) => +n.toFixed(2)).join(", ")} · release to apply · Tab: exact offset · Enter/Esc: done`);
+        }, (e) => {
+          if (this.xf?.edges !== edges) return;
+          this.viewport.clearGhost();
+          this.hint(`Move edge: ${errorMessage(e)}`);
+        }).finally(run);
+      };
+      return run();
+    }
     const queued = this.edgePreview !== null;
     this.edgePreview = d;
     if (queued) return;
@@ -7140,7 +7421,31 @@ export class App implements ToolHost {
     const edges = this.xf?.edges;
     if (!edges) return;
     this.edgePreview = null;
+    this.edgeJob.next = null;
     this.viewport.clearGhost();
+    // (kernel=native: the doc kernel's solids; the moved edges found again there — edgeBetween)
+    if (edges.every((e) => mn.goesNative(this.doc.get(e.body)?.shape))) {
+      const before = edges.map((e) => ({ body: e.body, ends: this.edgeEndsNow(e) })), version = this.doc.version;
+      void this.edgeMoveShapesAsync(edges, v, true).then(async (shapes) => {
+        if (this.doc.version !== version) return;
+        this.doc.replaceShapes(shapes, edges.length > 1 ? "Move edges" : "Move edge");
+        const now = this.doc.version;
+        const add = (p: V3): V3 => [p[0] + v[0], p[1] + v[1], p[2] + v[2]];
+        const next = (await Promise.all(before.map(async ({ body, ends }): Promise<SelItem[]> => {
+          const b = this.doc.get(body);
+          const id = b && isBrep(b) && ends ? await nf.edgeBetweenAsync(b.shape as Shape, add(ends[0]), add(ends[1])) : null;
+          return id !== null ? [{ kind: "edge", body, id }] : [];
+        }))).flat();
+        if (this.doc.version !== now) return;
+        this.lastEdgeMove = dragged ? { v, edges, after: next, version: now } : null;
+        this.setSelection(next);
+        if (!next.length) this.toast("Edge moved (it merged into a neighbouring face)");
+      }, (e) => {
+        this.toast(errorMessage(e), "error");
+        this.startEdgeMove(true); // gizmo back on the unchanged edge
+      });
+      return;
+    }
     let shapes: Map<number, Shape>;
     try {
       shapes = this.edgeMoveShapes(edges, v);
@@ -7184,14 +7489,18 @@ export class App implements ToolHost {
       return b && isBrep(b) ? b.shape : null;
     };
     const made: { body: number; a: V3; b: V3 }[] = [];
-    const finish = () => {
+    const finish = async () => {
       this.endTool();
-      // (the edges found again on the final shapes: a later line can cut an earlier one in pieces; undone ones are gone)
-      const edges = made.flatMap(({ body, a, b }) => {
+      // (the edges found again on the final shapes: a later line can cut an earlier one in pieces; undone ones are gone —
+      // kernel=native: in the doc kernel, the edgesOnSegment row)
+      const version = this.doc.version;
+      const edges = (await Promise.all(made.map(async ({ body, a, b }) => {
         const shape = shapeOf(body);
-        return shape ? edgesOnSegment(shape, a, b, 1e-3).map((id): SelItem => ({ kind: "edge", body, id })) : [];
-      }).filter((s, i, all) => all.findIndex((x) => x.body === s.body && x.id === s.id) === i);
-      if (!made.length) return;
+        if (!shape) return [];
+        const ids = mn.goesNative(shape) ? await nf.edgesOnSegmentAsync(shape as Shape, a, b, 1e-3).catch(() => []) : edgesOnSegment(shape, a, b, 1e-3);
+        return ids.map((id): SelItem => ({ kind: "edge", body, id }));
+      }))).flat().filter((s, i, all) => all.findIndex((x) => x.body === s.body && x.id === s.id) === i);
+      if (!made.length || this.doc.version !== version) return;
       this.setMode("edge");
       this.setSelection(edges);
       this.toast(`${made.length} line${made.length > 1 ? "s" : ""} drawn — G moves the new edge${edges.length > 1 ? "s" : ""}`);
@@ -7298,6 +7607,11 @@ export class App implements ToolHost {
   private edgeSides(bodyId: number, edgeId: number): EdgeSides | null {
     const b = this.doc.get(bodyId);
     if (!b || !isBrep(b)) return null;
+    // (kernel=native: from the doc kernel — the edgeSides row — the first time asked: none till it has come)
+    if (mn.goesNative(b.shape)) {
+      const got = nf.edgeSidesNow(b.shape as Shape, edgeId);
+      return got?.length ? { bodyId, faces: got } : null;
+    }
     // (only the faces the edge bounds: a solid of thousands of faces took seconds per edge hovered)
     const faces = edgeFaceIds(b.shape, edgeId).flatMap((faceId) => {
       const ref = faceRefEdges(b.shape, faceId)?.edges.find((e) => e.id === edgeId);
@@ -7994,18 +8308,31 @@ export class App implements ToolHost {
   }
 
   /** G on a flat face's centre dot: the face becomes a cone (a circle) or a pyramid, its tip that far out — or a flat top. */
-  private opPullToPoint(): void {
+  private opPullToPoint(given?: ReturnType<typeof pointCenter>): void {
     const dot = this.dots[this.selDot];
     if (dot.face === undefined) return this.toast("G on a tip: nothing to move — F rounds it (G pulls a face's centre dot)", "error");
     const body = this.shapeBody(dot.body, "Pull to a point");
-    const p = body && pointCenter(body.shape, dot.face);
+    // (kernel=native: the face's centre asked of the doc kernel first — then here again with it)
+    const native = !!body && mn.goesNative(body.shape);
+    if (native && given === undefined) {
+      const at = this.selDot;
+      return void nf.pointCenterAsync(body!.shape as Shape, dot.face).then((c) => this.selDot === at && this.opPullToPoint(c), (e) => this.fail(e));
+    }
+    const p = body && (given !== undefined ? given : pointCenter(body.shape, dot.face));
     if (!body || !p) return this.dropDot();
     const faceId = dot.face;
     const size = p.circle ?? Math.max(...p.corners!.map((c) => Math.hypot(c[0] - p.center[0], c[1] - p.center[1], c[2] - p.center[2])));
     // (Top size in mm: the circle's radius / diameter, as set — else the longest side)
     const side = p.circle ? circleSize.shown(p.circle) : Math.max(...p.corners!.map((c, i, all) => Math.hypot(...[0, 1, 2].map((k) => all[(i + 1) % all.length][k] - c[k]))));
     const isFace = body.kind === "face";
-    this.startOp({
+    /** A face body's result in its place (one undo step). */
+    const putFace = (piece: Shape, top: number) => {
+      const name = p.circle ? "Cone" : top > 0 ? "Block" : "Pyramid";
+      const nb = extrudedFrom(this.doc.makeBody(piece, name), body);
+      this.doc.commit(this.doc.bodies.map((b) => (b.id === body.id ? nb : b)), "Pull to a point");
+      return { select: [nb.id], solidMode: true };
+    };
+    const spec: OpSpec = {
       title: `Pull to a point → ${p.circle ? "cone" : "pyramid"}`,
       label: "Pull to a point",
       note: `<span class="op-help">Top size: 0 a point · a % or mm (${p.circle ? `its ${circleSize.word}` : "its longest side"}, ${fmt(side)} mm now) a flat top — over 100% it widens${isFace ? "" : " · out of the solid: added to it · into it (a minus height): cut out of it"}</span>`,
@@ -8015,22 +8342,29 @@ export class App implements ToolHost {
       ],
       compute: ({ h, top }) => {
         const piece = pullToPoint(body.shape, faceId, h, top / 100);
-        if (isFace) {
-          const name = p.circle ? "Cone" : top > 0 ? "Block" : "Pyramid";
-          return {
-            ghost: new Map([[body.id, piece]]),
-            commit: () => {
-              const nb = extrudedFrom(this.doc.makeBody(piece, name), body);
-              this.doc.commit(this.doc.bodies.map((b) => (b.id === body.id ? nb : b)), "Pull to a point");
-              return { select: [nb.id], solidMode: true };
-            },
-          };
-        }
+        if (isFace) return { ghost: new Map([[body.id, piece]]), commit: () => putFace(piece, top) };
         const result = booleanOp(h > 0 ? "union" : "subtract", this.solidOf(body.id, "Pull to a point"), [piece]);
         return { ghost: new Map([[body.id, result]]), commit: () => this.replaceOutcome(new Map([[body.id, result]]), "Pull to a point").commit() };
       },
+      ...(native
+        ? {
+            computeAsync: async ({ h, top }: Record<string, number>): Promise<OpOutcome> => {
+              const got = await nf.pulledToPoint(body.shape as Shape, faceId, h, top / 100, isFace, false);
+              if (!isFace) return this.nativeReplace({ ghost: new Map([[body.id, got]]), commit: () => ({ select: [] }) }, "Pull to a point");
+              const before = this.doc.bodies;
+              return this.nativeOutcome({
+                ghost: new Map([[body.id, got]]),
+                commitAsync: async () => {
+                  const kept = await nx.withText(got);
+                  return this.doc.bodies === before ? putFace(kept, top) : null;
+                },
+              });
+            },
+          }
+        : {}),
       drag: { origin: p.center, dir: p.normal, key: "h" },
-    });
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
     this.updateDots(); // (hidden while the panel is open; back with the selection when it closes)
   }
 
@@ -8042,7 +8376,9 @@ export class App implements ToolHost {
     if (!body) return this.dropDot();
     const tip = dot.tip, max = tipRadiusMax(tip);
     const value = max > 2 ? 1 : +(max / 2).toPrecision(2);
-    this.startOp({
+    // (kernel=native: in the doc kernel — the roundTip row)
+    const native = mn.goesNative(body.shape);
+    const spec: OpSpec = {
       title: "Round tip",
       label: "Round tip",
       note: `<span class="op-help">${tip.cone ? "A cone's point: the ball blends into its side" : "A pointed corner: the ball blends into its edges"} · </span>under ${fmt(max)} mm`,
@@ -8051,7 +8387,11 @@ export class App implements ToolHost {
         const result = roundTip(this.solidOf(body.id, "Round tip"), tip, r);
         return { ghost: new Map([[body.id, result]]), commit: () => this.replaceOutcome(new Map([[body.id, result]]), "Round tip").commit() };
       },
-    });
+      ...(native
+        ? { computeAsync: async ({ r }: Record<string, number>): Promise<OpOutcome> => this.nativeReplace({ ghost: new Map([[body.id, await nf.roundedTip(body.shape as Shape, tip, r, false)]]), commit: () => ({ select: [] }) }, "Round tip") }
+        : {}),
+    };
+    this.startOp(native ? this.nativeSpec(spec) : spec);
     this.updateDots();
   }
 
@@ -8290,7 +8630,7 @@ export class App implements ToolHost {
    * other flat closed outline round it (a spline's, a loft's end), its 4 farthest points those ways. A whole solid
    * selected: those of its closed outlines (up to CIRCLE_MARKS of them — a plate of holes: none).
    */
-  private selectedFaceMarks(): { point: THREE.Vector3; kind: SnapKind }[] {
+  private selectedFaceMarks(items: readonly SelItem[] = this.selection): { point: THREE.Vector3; kind: SnapKind }[] {
     const CIRCLE_MARKS = 12;
     const out: { point: THREE.Vector3; kind: SnapKind }[] = [];
     type Loop = { circle: { center: V3; normal: V3; r: number } | null; edge: Shape["edges"][number] };
@@ -8340,7 +8680,7 @@ export class App implements ToolHost {
       }
     };
     const marksOf = (loops: Loop[]) => loops.forEach((l) => (l.circle ? quarters(l.circle) : extremes(l.edge)));
-    for (const s of this.selection) {
+    for (const s of items) {
       const b = this.doc.get(s.body);
       if (!b || !isBrep(b)) continue;
       if (s.kind === "body") {
@@ -8359,6 +8699,23 @@ export class App implements ToolHost {
     return out;
   }
 
+  /**
+   * selectedFaceMarks, native bodies' items from the doc kernel (the faceMarks row: no replicad copy of the body —
+   * kernel=native), the others' as selectedFaceMarks; in the selection's order.
+   */
+  private async faceMarksAsync(): Promise<{ point: THREE.Vector3; kind: SnapKind }[]> {
+    const items = this.selection.filter((s) => s.kind === "body" || s.kind === "face");
+    if (!items.some((s) => mn.goesNative(this.doc.get(s.body)?.shape))) return this.selectedFaceMarks(items);
+    const lists = await Promise.all(items.map(async (s) => {
+      const b = this.doc.get(s.body);
+      if (!b || !isBrep(b)) return [];
+      if (!mn.goesNative(b.shape)) return this.selectedFaceMarks([s]);
+      const got = await mp.faceMarksOf(b.shape, s.kind === "face" ? s.id : null);
+      return got.map((m) => ({ point: new THREE.Vector3(...m.point), kind: m.kind as SnapKind }));
+    }));
+    return lists.flat();
+  }
+
   /** Base-point move: pick a point on/near the selection, then a target point. */
   private startPointMove(): void {
     const ids = this.selectedBodyIds();
@@ -8366,30 +8723,35 @@ export class App implements ToolHost {
       this.toast("Move from point: select one or more solids first", "error");
       return;
     }
-    this.startTool(
-      new PointMoveTool(this, ids, (d) => {
-        this.endTool();
-        this.repeatOps = [{ type: "translate", vector: d }];
-        const version = this.doc.version;
-        void this.steppedShapes(ids, [{ type: "translate", vector: d }]).then((shapes) => {
-          if (this.doc.version !== version) return;
-          this.setDimMove(new Map(ids.map((id) => [id, { matrix: new THREE.Matrix4().makeTranslation(...d) }])), true);
-          this.doc.replaceShapes(shapes, "Move");
-          this.setDimMove(null);
-        }, (e) => this.fail(e));
-      },
-        (p, frame) => {
+    // (the selection's marks first — native bodies': from the doc kernel)
+    const sel = this.selection;
+    void this.faceMarksAsync().then((marks) => {
+      if (this.selection !== sel) return;
+      this.startTool(
+        new PointMoveTool(this, ids, (d) => {
           this.endTool();
-          this.setSelection(ids.map((id) => ({ kind: "body", body: id, id: 0 })));
-          this.startTransform("translate", false, [...p] as V3, frame);
-          if (!frame) this.hint(`Move: drag the gizmo from the picked mark (${this.viewport.snapTip("grid / points")}) · Tab: exact values · Enter/Esc: done`);
+          this.repeatOps = [{ type: "translate", vector: d }];
+          const version = this.doc.version;
+          void this.steppedShapes(ids, [{ type: "translate", vector: d }]).then((shapes) => {
+            if (this.doc.version !== version) return;
+            this.setDimMove(new Map(ids.map((id) => [id, { matrix: new THREE.Matrix4().makeTranslation(...d) }])), true);
+            this.doc.replaceShapes(shapes, "Move");
+            this.setDimMove(null);
+          }, (e) => this.fail(e));
         },
-        (e) => this.slideEdgeAt(e),
-        () => this.endTool(),
-        false,
-        this.selectedFaceMarks(),
-      ).start(),
-    );
+          (p, frame) => {
+            this.endTool();
+            this.setSelection(ids.map((id) => ({ kind: "body", body: id, id: 0 })));
+            this.startTransform("translate", false, [...p] as V3, frame);
+            if (!frame) this.hint(`Move: drag the gizmo from the picked mark (${this.viewport.snapTip("grid / points")}) · Tab: exact values · Enter/Esc: done`);
+          },
+          (e) => this.slideEdgeAt(e),
+          () => this.endTool(),
+          false,
+          marks,
+        ).start(),
+      );
+    }, (e) => this.fail(e));
   }
 
   /**
@@ -8405,16 +8767,23 @@ export class App implements ToolHost {
       this.startTransform("rotate", false, p);
       this.hint(`Rotate about the picked point: drag a ring (${this.viewport.snapTip("5° steps")}; Shift: finely) · Tab: type the angles · Enter/Esc: done`);
     };
-    this.startTool(
-      new PointMoveTool(this, ids, () => {}, pick, (e) => {
-        // (a round edge: its centre; a straight one: no pivot of its own — the marks are)
-        const c = this.slideEdgeAt(e);
-        const hit = c && this.viewport.pick(e.clientX, e.clientY, "edge");
-        const b = hit?.kind === "edge" ? this.doc.get(hit.body) : null;
-        const circle = b && isBrep(b) ? circleOfEdge(b.shape, hit!.id) : null;
-        return circle ? { point: circle.center, frame: c!.frame } : null;
-      }, () => this.endTool(), true, this.selectedFaceMarks()).start(),
-    );
+    // (the selection's marks first — native bodies': from the doc kernel)
+    const sel = this.selection;
+    void this.faceMarksAsync().then((marks) => {
+      if (this.selection !== sel) return;
+      this.startTool(
+        new PointMoveTool(this, ids, () => {}, pick, (e) => {
+          // (a round edge: its centre; a straight one: no pivot of its own — the marks are)
+          const c = this.slideEdgeAt(e);
+          const hit = c && this.viewport.pick(e.clientX, e.clientY, "edge");
+          const b = hit?.kind === "edge" ? this.doc.get(hit.body) : null;
+          // (kernel=native: from the edge's facts — mainNativePaths edgeShapeNow; null there: not a native body)
+          const nat = b && isBrep(b) ? mp.edgeShapeNow(b.shape, hit!.id) : undefined;
+          const circle = !b || !isBrep(b) ? null : nat === null ? circleOfEdge(b.shape, hit!.id) : (nat?.circle ?? null);
+          return circle ? { point: circle.center, frame: c!.frame } : null;
+        }, () => this.endTool(), true, marks).start(),
+      );
+    }, (e) => this.fail(e));
   }
 
   /**
@@ -8427,7 +8796,10 @@ export class App implements ToolHost {
     const hit = this.viewport.pick(e.clientX, e.clientY, "edge");
     const b = hit?.kind === "edge" ? this.doc.get(hit.body) : null;
     if (!hit || !b || !isBrep(b)) return null;
-    const line = lineOfEdge(b.shape, hit.id);
+    // (kernel=native: from the edge's facts — a B-spline one asked for the first time: none till it has come)
+    const nat = mp.edgeShapeNow(b.shape, hit.id);
+    if (nat === undefined) return null;
+    const line = nat ? nat.line : lineOfEdge(b.shape, hit.id);
     if (line) {
       const A = new THREE.Vector3(...line[0]), z = new THREE.Vector3(...line[1]).sub(A);
       if (z.lengthSq() < 1e-12) return null;
@@ -8444,7 +8816,7 @@ export class App implements ToolHost {
       const y = z.clone().cross(x);
       return { point: point.toArray() as V3, frame: { x: x.toArray() as V3, y: y.toArray() as V3, z: z.toArray() as V3, toAxis: 0 } };
     }
-    const c = circleOfEdge(b.shape, hit.id);
+    const c = nat ? nat.circle : circleOfEdge(b.shape, hit.id);
     if (!c) return null;
     const C = new THREE.Vector3(...c.center), z = new THREE.Vector3(...c.normal);
     const out = hit.point.clone().sub(C);
@@ -8930,6 +9302,13 @@ export class App implements ToolHost {
     const sel = this.selection, part = (shape: Geom, name: string, kind: "face" | "path"): Body => ({ id: 0, name, kind, shape }) as Body;
     try {
       if (sel.every((x) => x.kind === "face")) {
+        // (kernel=native: the faces copied in the doc kernel — mainNativePaths faceCopied)
+        if (sel.some((x) => mn.goesNative(this.doc.get(x.body)?.shape))) {
+          return Promise.all(sel.map((x) => {
+            const b = this.doc.get(x.body);
+            return b && isBrep(b) ? mp.faceCopied(b.shape, x.id) : null;
+          })).then((fs) => fs.flatMap((f) => (f ? [part(f, "Face", "face")] : [])));
+        }
         return sel.flatMap((x) => {
           const b = this.doc.get(x.body);
           const f = b && isBrep(b) && findFace(b.shape, x.id);
@@ -8938,7 +9317,11 @@ export class App implements ToolHost {
       }
       if (!sel.every((x) => x.kind === "edge")) return [];
       const one = new Set(sel.map((x) => x.body)).size === 1 ? this.doc.get(sel[0].body) : undefined;
-      if (one && isBrep(one) && (mp.isEdgeLoopNow(one.shape, sel.map((x) => x.id)) ?? isEdgeLoop(one.shape, sel.map((x) => x.id)))) return [part(edgeLoopFace(one.shape, sel.map((x) => x.id)), "Face", "face")];
+      if (one && isBrep(one) && (mp.isEdgeLoopNow(one.shape, sel.map((x) => x.id)) ?? isEdgeLoop(one.shape, sel.map((x) => x.id)))) {
+        // (kernel=native: the face made in the doc kernel — mainNativePaths loopFace; refused: nothing copied)
+        if (mn.goesNative(one.shape)) return mp.loopFace(one.shape, sel.map((x) => x.id)).then((f) => [part(f, "Face", "face")]);
+        return [part(edgeLoopFace(one.shape, sel.map((x) => x.id)), "Face", "face")];
+      }
       // (kernel=native: the paths made in the doc kernel — mainNativePaths edgePathsOf)
       const from = [...new Set(sel.map((x) => x.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b && (isBrep(b) || b.kind === "path"));
       if (from.some((b) => mn.goesNative(b.shape))) {
@@ -9054,21 +9437,19 @@ export class App implements ToolHost {
     // A closed loop of edges (a circle, or edges end to end round a face / a hole): copied as a flat face.
     const loopBody = edgeSel.length === this.selection.length && new Set(edgeSel.map((x) => x.body)).size === 1 ? this.doc.get(edgeSel[0].body) : undefined;
     if (loopBody && isBrep(loopBody) && (mp.isEdgeLoopNow(loopBody.shape, edgeSel.map((x) => x.id)) ?? isEdgeLoop(loopBody.shape, edgeSel.map((x) => x.id)))) {
+      // (kernel=native: the face made in the doc kernel — mainNativePaths loopFace — then as below)
+      if (mn.goesNative(loopBody.shape)) {
+        const version = this.doc.version;
+        void mp.loopFace(loopBody.shape, edgeSel.map((x) => x.id)).then((f) => void (this.doc.version === version && this.loopDuplicated(f)), (e) => this.toast(errorMessage(e), "error"));
+        return;
+      }
       let face: Shape;
       try {
         face = edgeLoopFace(loopBody.shape, edgeSel.map((x) => x.id));
       } catch (e) {
         return this.toast(errorMessage(e), "error");
       }
-      const b = this.doc.makeBody(face, "Face", "face");
-      this.doc.commit([...this.doc.bodies, b], "Duplicate loop");
-      this.setMode("body");
-      this.setSelection([{ kind: "body", body: b.id, id: 0 }]);
-      this.toast("Loop copied as a face — move it, then P to push/pull");
-      this.startTransform("translate");
-      this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
-      this.repeatCopyIds = String(b.id);
-      return;
+      return this.loopDuplicated(face);
     }
     // Edges (one, or several end to end — of solids, faces or paths): copied as paths, selected, with the move gizmo
     // (e.g. to sweep along a rim); edges in separate runs: a path each
@@ -9105,20 +9486,20 @@ export class App implements ToolHost {
     }
     const faceSel = this.selection.filter((x) => x.kind === "face");
     if (faceSel.length && faceSel.length === this.selection.length) {
-      const faces = faceSel.flatMap((x) => {
+      // (kernel=native: the faces copied in the doc kernel — mainNativePaths faceCopied — then as below)
+      if (faceSel.some((x) => mn.goesNative(this.doc.get(x.body)?.shape))) {
+        const version = this.doc.version;
+        void Promise.all(faceSel.map((x) => {
+          const b = this.doc.get(x.body);
+          return b && isBrep(b) ? mp.faceCopied(b.shape, x.id) : null;
+        })).then((fs) => void (this.doc.version === version && this.facesDuplicated(fs.flatMap((f) => (f ? [this.doc.makeBody(f, "Face", "face")] : [])))), (e) => this.fail(e));
+        return;
+      }
+      return this.facesDuplicated(faceSel.flatMap((x) => {
         const b = this.doc.get(x.body);
         const f = b && isBrep(b) && findFace(b.shape, x.id);
         return f ? [this.doc.makeBody(cloneShape(f), "Face", "face")] : [];
-      });
-      if (!faces.length) return this.toast("Duplicate: could not copy face", "error");
-      this.doc.commit([...this.doc.bodies, ...faces], "Duplicate face");
-      this.setMode("body");
-      this.setSelection(faces.map((b) => ({ kind: "body", body: b.id, id: 0 })));
-      this.toast(`${faces.length} face${faces.length > 1 ? "s" : ""} copied — move it, then P to push/pull`);
-      this.startTransform("translate");
-      this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
-      this.repeatCopyIds = faces.map((b) => b.id).join();
-      return;
+      }));
     }
     const ids = this.selectedBodyIds();
     if (!ids.length) {
@@ -9137,6 +9518,30 @@ export class App implements ToolHost {
       return;
     }
     this.duplicateBodies(ids, ids.map((id) => cloneShape(this.doc.get(id)!.shape)));
+  }
+
+  /** Duplicate of a closed loop of edges: `face` (filling it) added, selected, with the move gizmo. */
+  private loopDuplicated(face: Shape): void {
+    const b = this.doc.makeBody(face, "Face", "face");
+    this.doc.commit([...this.doc.bodies, b], "Duplicate loop");
+    this.setMode("body");
+    this.setSelection([{ kind: "body", body: b.id, id: 0 }]);
+    this.toast("Loop copied as a face — move it, then P to push/pull");
+    this.startTransform("translate");
+    this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
+    this.repeatCopyIds = String(b.id);
+  }
+
+  /** Duplicate of faces: their copies `faces` (face bodies) added, selected, with the move gizmo. */
+  private facesDuplicated(faces: Body[]): void {
+    if (!faces.length) return this.toast("Duplicate: could not copy face", "error");
+    this.doc.commit([...this.doc.bodies, ...faces], "Duplicate face");
+    this.setMode("body");
+    this.setSelection(faces.map((b) => ({ kind: "body", body: b.id, id: 0 })));
+    this.toast(`${faces.length} face${faces.length > 1 ? "s" : ""} copied — move it, then P to push/pull`);
+    this.startTransform("translate");
+    this.placing = this.xf ? { ids: this.xf.ids.join(), version: this.doc.version } : null;
+    this.repeatCopyIds = faces.map((b) => b.id).join();
   }
 
   /** Duplicate's copies of whole bodies `ids` (their shapes copied: `shapes`), selected, with the move gizmo. */
@@ -9201,7 +9606,8 @@ export class App implements ToolHost {
     const axisAt = (e: PointerEvent): { i: number; circle?: { axis: Axis; body: number; edge: number }; at?: THREE.Vector3 } | null => {
       const h = this.viewport.pick(e.clientX, e.clientY, "edge");
       const hb = h && this.doc.get(h.body);
-      const c = h && hb && isBrep(hb) ? circleOf(hb.shape, h.id) : null;
+      // (kernel=native: from the edge's facts — another curve asked the first time: not a circle till it has come)
+      const c = h && hb && isBrep(hb) ? (mn.goesNative(hb.shape) ? mp.circleOfNow(hb.shape, h.id) : circleOf(hb.shape, h.id)) : null;
       if (c) return { i: CIRCLE, circle: { axis: { origin: c.center, dir: c.normal }, body: h!.body, edge: h!.id }, at: h!.point };
       const g = this.viewport.guideAt(e.clientX, e.clientY);
       if (g >= 0) return { i: 3 + g };
@@ -10085,7 +10491,8 @@ export class App implements ToolHost {
      * The path, edge or guide line under the cursor (an edge before a guide lying on it): its
      * extent along its longest axis.
      */
-    const spanAt = (e: PointerEvent): { axis: number; a: number; b: number; what: string; item: SelItem | null; guide: number; at: THREE.Vector3 } | null => {
+    // (`again`: a native body's edge box not here yet — asked of the doc kernel, `again` called when it comes; null now)
+    const spanAt = (e: PointerEvent, again?: () => void): { axis: number; a: number; b: number; what: string; item: SelItem | null; guide: number; at: THREE.Vector3 } | null => {
       let hit: { bounds: [V3, V3] | null; what: string; item: SelItem | null; guide?: number; at: THREE.Vector3 } | null = null;
       const p = this.viewport.pick(e.clientX, e.clientY, "body");
       const pb = p && this.doc.get(p.body);
@@ -10093,7 +10500,11 @@ export class App implements ToolHost {
       else {
         const h = this.viewport.pick(e.clientX, e.clientY, "edge");
         const hb = h && this.doc.get(h.body);
-        if (h && hb && isBrep(hb)) hit = { bounds: curveBounds(hb.shape, h.id), what: "Edge", item: { kind: "edge", body: h.body, id: h.id }, at: h.point };
+        if (h && hb && isBrep(hb)) {
+          const box = mn.goesNative(hb.shape) ? mp.edgeBoxNow(hb.shape, h.id, again) : curveBounds(hb.shape, h.id);
+          if (box === undefined) return null;
+          hit = { bounds: box, what: "Edge", item: { kind: "edge", body: h.body, id: h.id }, at: h.point };
+        }
       }
       const gi = hit ? -1 : this.viewport.guideAt(e.clientX, e.clientY);
       if (gi >= 0) {
@@ -10167,7 +10578,10 @@ export class App implements ToolHost {
         });
       })(),
       pick: (e) => {
-        const t = spanAt(e);
+        // (a native edge's box still coming: the pick once it's here)
+        let waiting = false;
+        const t = spanAt(e, () => waiting && this.op?.spec.pick?.(e));
+        waiting = !t && !!this.viewport.pick(e.clientX, e.clientY, "edge");
         // A path: the copies follow it (Array along a path) — an edge or a guide line: a straight row over its length
         if (t?.what === "Path" && t.item && !change) {
           const pathId = t.item.body;
@@ -10186,7 +10600,7 @@ export class App implements ToolHost {
         this.toast(`${t.what} (${fmt(t.b - t.a)} mm): the copies spread along it`);
       },
       hover: (e) => {
-        const t = spanAt(e);
+        const t = spanAt(e, () => this.op?.spec.hover?.(this.lastPointer ?? e));
         lightGuide(t?.guide ?? -1);
         this.viewport.setHighlight(this.selection, t?.item ?? null);
         this.hud(t ? (t.what === "Path" && !change ? "Path: click — the copies follow it" : `${t.what}: ${fmt(t.b - t.a)} mm along ${"XYZ"[t.axis]}`) : null, t?.at);
@@ -12359,6 +12773,8 @@ export class App implements ToolHost {
   }
 
   private async fileSave(saveAs: boolean): Promise<void> {
+    // (native bodies' dimensions relinked / Fit to paths circles sized in the doc kernel: their answers in first, as saveTo)
+    await this.doc.whenRelinked();
     const data = this.modelText();
     let path = this.doc.filePath;
     if (saveAs || !path) {
@@ -12944,11 +13360,69 @@ async function meshOfSolidAsync(shape: Solid, quality: StlQuality = { tolerance:
 /** Start-up timing (the clock time, ms), in the console — YDDD_STARTUP=1 prints them in the terminal, from the app's start. */
 const startupMark = (what: string) => console.info(`[startup] ${what} @${Math.round(performance.timeOrigin + performance.now())}`);
 
+/** WASM OpenCascade events beside the native kernel already in the operations log (each kind once per operation). */
+const wasmSeen = new Set<string>();
+/**
+ * kernel=native: WASM OpenCascade loading / loaded, needed before it loaded (that use failed: "try again in a moment"),
+ * a replicad view of a native body, used — to the console, and to the operations log with the operations under way
+ * (the same kind during the same operations once: a drag uses it every frame).
+ */
+const wasmEvent: WasmReport = (event, what) => {
+  // (development — setting yddd.wasmSurvey = 1, a build without minifying: each use with the app's code that made it)
+  if (wasmSurvey && event !== "loading" && event !== "loaded") return wasmSurveyLine(event, what);
+  const during = openOps().join(" / ");
+  const key = event === "loading" || event === "loaded" ? `${event} ${what}` : `${event} ${event === "used" ? "" : what} ${during}`;
+  if (wasmSeen.has(key)) return;
+  wasmSeen.add(key);
+  const line = `wasm fallback: ${event} ${what}${during ? ` — during ${during}` : ""}`;
+  // (the console line with where it came from — bundle positions, looked up in the package's source maps:
+  // rustocc apps/yddd-tauri/tools/stack-lookup.mjs)
+  console.warn(`[kernel] ${line}${event === "loading" || event === "loaded" ? "" : ` @ ${stackPlaces()}`}`);
+  opNote(line);
+};
+
+/** This call's stack as bundle places (file:line:col), the innermost first — this file's reporting frames left out. */
+function stackPlaces(): string {
+  const at = (new Error().stack ?? "").split("\n").map((l) => /([\w.-]+\.js):(\d+):(\d+)/.exec(l)).filter((m): m is RegExpExecArray => !!m);
+  return at.slice(2, 12).map((m) => `${m[1]}:${m[2]}:${m[3]}`).join(" ");
+}
+
+const wasmSurvey = (() => {
+  try {
+    return localStorage.getItem("yddd.wasmSurvey") === "1";
+  } catch {
+    return false;
+  }
+})();
+/**
+ * wasmEvent's survey line: the first frames of the stack outside kernel.ts / replicad / OpenCascade (the code that
+ * called into it) — once per those frames; a selftest's own calls marked (theirs, not the app's).
+ */
+function wasmSurveyLine(event: string, what: string): void {
+  const frames = (new Error().stack ?? "").split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/wasmEvent|wasmSurveyLine|\/(kernel|replicad|replicad_single|y3d_occt|opencascade)[-.]/.test(l) && !/^(at )?(get|Proxy|Object\.get)\b/.test(l));
+  const top = frames.slice(0, 4).map((l) => l.replace(/\(?(https?|tauri|file):\/\/[^ )]*\/assets\//, "(").replace(/:\d+\)?$/, ")"));
+  const own = frames.some((l) => /selftest/i.test(l));
+  const key = `${event} ${top.join(" < ")}`;
+  if (wasmSeen.has(key)) return;
+  wasmSeen.add(key);
+  console.warn(`[wasm-survey] ${own ? "selftest" : "APP"} ${event} ${what} at ${top.join(" < ")}${openOps().length ? ` — during ${openOps().join(" / ")}` : ""}`);
+}
+
 async function boot(): Promise<void> {
   const loading = $("loading");
   try {
     startupMark("page loaded");
-    await initKernel();
+    // (kernel=native: WASM OpenCascade only when something needs it — each time it's needed or used, logged: wasmEvent)
+    if (kernelMode() === "native" && (await nativeReady())) lazyKernel(wasmEvent);
+    else {
+      // (kernel=native asked for, its process didn't start — kernelClient nativeReady said why: all of it in WASM)
+      if (kernelMode() === "native") {
+        const line = "wasm fallback: the native kernel didn't start — everything in WASM OpenCascade this session";
+        console.warn(`[kernel] ${line}`);
+        opNote(line);
+      }
+      await initKernel();
+    }
     startupMark("kernel ready");
     // Manifold (the mesh tools) loads meanwhile — not waited for
     manifoldModule({ locateFile: () => manifoldWasm }).then(useManifold, (e) => console.warn("Manifold (mesh tools) didn't load:", e));

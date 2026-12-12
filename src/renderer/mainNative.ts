@@ -18,7 +18,7 @@
  * kernel=wasm (and always in the Electron build) nothing here runs: bodies are replicad shapes as before.
  */
 import { Compound, CompSolid, Edge, Face, Shape as OcShape, Shell, Solid, Vertex, Wire } from "replicad";
-import { deserialize, serializeShape, takeMesh, type Geom, type Shape, type Tessellation, type V3 } from "./kernel";
+import { deserialize, reportWasm, serializeShape, takeMesh, type Geom, type Shape, type Tessellation, type V3 } from "./kernel";
 import { call, infoSoon, isNative, read, release, setNative, twinOf, twinView, write, type Want } from "./kernelClient";
 import { meshTessellation, Pnt, ShapeRef, type EdgeFacts, type MeshView } from "./shapeRef";
 
@@ -123,6 +123,8 @@ function realOf(st: State): Shape {
   if (st.real) return st.real;
   if (st.text === null && !st.pre) throw new Error("native body: its BREP text isn't here yet");
   const t0 = performance.now();
+  // (kernel=native: logged — a fallback to WASM OpenCascade; before it has loaded, deserialize throws "try again")
+  if (!st.pre) reportWasm("view", `a replicad copy of a native body (${st.ref.info.counts.faces} faces)`);
   patchHash();
   const r = st.pre ?? deserialize(st.text!);
   st.pre = null;

@@ -111,7 +111,7 @@ export type JobSolid = { brep: string; mesh: Tessellation };
 export type KernelJobResult =
   | { op: "mesh"; mesh: Tessellation }
   | { op: "spin" }
-  | ({ op: "round"; skipped: number[]; asked: number; largest: number | null } & JobSolid)
+  | ({ op: "round"; skipped: number[]; asked: number; largest: number | null; crease: number | null } & JobSolid)
   | ({ op: "shell"; steps: string[] } & JobSolid)
   | { op: "offsetFaces"; faces: JobSolid[] }
   | { op: "offsetEdges"; faces: JobSolid[] }
@@ -159,7 +159,7 @@ async function run(job: KernelJob): Promise<KernelJobResult> {
     case "round": {
       const shape = solidOf(job.brep), all = shape.edges.map((e) => e.hashCode);
       const r = roundSome(job.kind, shape, job.edges ? new Set(job.edges.map((i, k) => placeOf(shape.edges, i, job.prints?.[k], "edge").hashCode)) : null, job.size);
-      return { op: "round", ...made(r.shape), skipped: r.skipped.map((h) => all.indexOf(h)), asked: r.asked, largest: r.largest };
+      return { op: "round", ...made(r.shape), skipped: r.skipped.map((h) => all.indexOf(h)), asked: r.asked, largest: r.largest, crease: r.crease };
     }
     case "shell": {
       const shape = solidOf(job.brep);

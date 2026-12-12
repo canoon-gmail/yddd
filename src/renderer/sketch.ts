@@ -2767,7 +2767,7 @@ export class SketchTool implements Tool {
    * (J), with the web between the circles (the triangle from each centre to the bridge circle's centre) added and the
    * bridge circle cut out — one outline (or more, if it comes apart). `members`: the outlines it replaces.
    */
-  private bridgeResult(now = false): BridgeRes {
+  private bridgeResult(): BridgeRes {
     const [p1, p2] = this.bridge;
     const line = this.bridgeFixed ? this.bridgeLine : null;
     const key = `${this.version}:${p1.item.i}:${p1.c}:${p1.r}:${p2.item.i}:${p2.c}:${p2.r}:${this.bridgeSide}:${roundR}:${line}`;
@@ -2793,7 +2793,7 @@ export class SketchTool implements Tool {
       const region: SketchRegion = { cut: { join: [...members.map((i) => face(this.loops[i])), face(web)] }, by: cuts };
       const got = (loops: Loop[]): BridgeRes => (loops.length ? { loops, members } : { err: "nothing left — the bridge circle covers it all" });
       const words = (e: unknown) => (e instanceof Error ? e.message : String(e));
-      if (nativeRegions() && !now) {
+      if (nativeRegions()) {
         // (natively: worked out in the background — drawn when it has come, if still the bridge asked for)
         void nativeRegionLoops(region, n, "Bridge")
           .then((ls) => got(ls.map((l) => this.fromKernelLoop(l))), (e): BridgeRes => ({ err: words(e) }))
@@ -2802,7 +2802,8 @@ export class SketchTool implements Tool {
             this.bridgeCache = { key, res: r };
             this.update();
           })
-          .catch((e) => console.warn(`[sketch] bridge: ${words(e)}`));
+          .catch((e) => console.warn(`[sketch] bridge: ${words(e)}`))
+          .finally(() => this.bridgeCame());
         return { wait: true };
       }
       try {
@@ -2817,13 +2818,15 @@ export class SketchTool implements Tool {
 
   /** Done with two circles picked: the bridge put in (one undo step); Fillet stays on for more. */
   private bridgeDone(undoStep = true): void {
-    let res = this.bridgeResult();
-    // (still coming from the native kernel: worked out here now — Done / leaving Fillet can't wait)
+    const res = this.bridgeResult();
+    // (still coming from the native kernel: put in when it comes — bridgeCame; Done / leaving Fillet wait for it, not
+    // worked out here with WASM OpenCascade)
     if ("wait" in res) {
-      this.bridgeCache = null;
-      res = this.bridgeResult(true);
+      this.bridgeWaiting = { undoStep };
+      this.host.hint("Bridge: working it out…");
+      return;
     }
-    if ("wait" in res) return;
+    this.bridgeWaiting = null;
     if ("err" in res) return this.host.toast(`Bridge: ${res.err}`, "error");
     if (undoStep) this.pushUndo(JSON.stringify(this.state()));
     this.version++;
@@ -2835,6 +2838,21 @@ export class SketchTool implements Tool {
     this.roundHover = this.last && this.roundAt(this.last);
     this.host.hint(`Bridge R ${num(roundR)} added — pick more corners or circles`);
     this.update();
+  }
+
+  /** A Done of the bridge waiting for its native answer (bridgeDone); then what waits for that (finish: Done of the sketch). */
+  private bridgeWaiting: { undoStep: boolean } | null = null;
+  private afterBridge: (() => void) | null = null;
+
+  /** A native bridge answer came (or failed): a Done waiting for it carried on — asked again if the sketch changed meanwhile. */
+  private bridgeCame(): void {
+    const w = this.bridgeWaiting;
+    if (!w || this.gone || this.bridge.length !== 2) return void ((this.bridgeWaiting = null), (this.afterBridge = null));
+    this.bridgeDone(w.undoStep);
+    if (this.bridgeWaiting) return;
+    const then = this.afterBridge;
+    this.afterBridge = null;
+    then?.();
   }
 
   /** An outline read back from the kernel (3D, on the plane) as the sketch's own. */
@@ -3998,6 +4016,8 @@ export class SketchTool implements Tool {
 
   private finish(): void {
     if (this.roundPicks.length || this.bridge.length === 2) this.roundDone();
+    // (a bridge still coming from the native kernel: the sketch's Done once it's in)
+    if (this.bridgeWaiting) return void (this.afterBridge = () => this.finish());
     const groups = this.nested();
     // (kernel=native: the faces and paths made in the doc kernel — native bodies)
     if (this.finishNative(groups)) return;

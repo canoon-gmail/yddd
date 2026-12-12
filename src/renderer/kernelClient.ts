@@ -135,11 +135,22 @@ const traceDoc = (): boolean => {
 
 let inFlight = 0;
 
+/** A preview that has run this long when a new preview comes is stopped (Esc's kill): it was for a panel or values gone by. */
+const STALE_PREVIEW_MS = 3000;
+/** The previews in flight (requests with a `limit`, Want.limit): when each was sent. */
+const previews = new Set<{ t0: number }>();
+
 async function request<T>(req: Record<string, unknown>): Promise<T> {
   const a = api();
   if (!a || !(await nativeReady())) throw new Error("the native kernel isn't running");
   const t0 = performance.now(), others = inFlight++;
-  const r = decode<{ error?: string } & Record<string, unknown>>(await a.kernelDoc(encode({ doc: req })).finally(() => inFlight--));
+  // (a new preview: an old one still going after STALE_PREVIEW_MS stopped — not queued behind, up to its limit)
+  const preview = typeof req.limit === "number" ? { t0 } : null;
+  if (preview) {
+    if ([...previews].some((p) => t0 - p.t0 > STALE_PREVIEW_MS)) cancel();
+    previews.add(preview);
+  }
+  const r = decode<{ error?: string } & Record<string, unknown>>(await a.kernelDoc(encode({ doc: req })).finally(() => (inFlight--, preview && previews.delete(preview))));
   if (traceDoc()) {
     // (sent at t0 with `others` in flight; total = waiting behind them + the kernel's own time (`ms`) + the trip)
     // (`waitMs`: of that, waiting in the doc kernel — an op for reads to end, a read for a reader)
@@ -161,6 +172,11 @@ export interface Want {
    * mainNative.ts BODY / bodyWant), else off. `read` never sends it back (the page has the text).
    */
   brep?: boolean;
+  /**
+   * A preview's own watchdog (seconds; the doc kernel's 2 minutes otherwise — rustocc doc_hub.rs): stopped after it,
+   * "it took over … s without finishing". A new preview stops one that has run over STALE_PREVIEW_MS.
+   */
+  limit?: number;
 }
 
 /** BREP text (a .yddd body, the clipboard) → a ShapeRef (kernel.ts deserialize). */

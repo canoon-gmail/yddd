@@ -32,7 +32,7 @@
  * (background-kernel starts / jobs: kernel=native 0 / 0).
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { deserialize, lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape, type V3 } from "./kernel";
+import { deserialize, ensureWasm, lineWire, makeCircleFace, makeBox, makeCone, makeCylinder, makePolygonPrism, makeRectFace, makeSphereAt, type Frame, type Shape, type V3 } from "./kernel";
 import { measureArea, measureVolume } from "replicad";
 import { isNative, nativeReady } from "./kernelClient";
 import { isNShape, nativeText, placeOf, replicadOf, stats } from "./mainNative";
@@ -54,6 +54,9 @@ function replicadCopy(s: unknown): Shape {
 
 export async function mainSelftest(app: any, out: string): Promise<void> {
   await nativeReady();
+  // (the reports read bodies with replicad: WASM OpenCascade loaded for them — kernel=native loads it only on demand;
+  // `undo…` checks that it isn't needed)
+  if (!out.startsWith("undo") && !out.startsWith("arrayhover") && !out.startsWith("clicks") && out !== "curveface" && !out.startsWith("gmove") && !out.startsWith("uniontool") && !out.startsWith("ghostcolor") && out !== "fallbacks") await ensureWasm("main selftest");
   try {
     await runMode(app, out);
   } finally {
@@ -76,6 +79,14 @@ async function runMode(app: any, out: string): Promise<void> {
   if (out.startsWith("copy")) return copies(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("holes")) return holes(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("sweep")) return sweeps(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out === "fallbacks") return fallbacks(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("ghostcolor")) return ghostColor(app, out.slice(10)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("uniontool")) return unionTool(app, out.slice(9)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("gmove")) return gMove(app, out.slice(5)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out === "curveface") return curveFace(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("clicks")) return clicks(app, out.slice(6)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("arrayhover")) return arrayHover(app, out.slice(10)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
+  if (out.startsWith("undo")) return undoAll(app, out.slice(4)).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("pathsopen")) return pathsOpen(app).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   if (out.startsWith("paths")) return paths(app, out).catch((e) => log(`FAIL ${e?.message} ${e?.stack ?? e}`));
   for (let k = 0; k < 200 && !app.bgKernel.ready && app.bgKernel.started; k++) await sleep(50);
@@ -1375,6 +1386,35 @@ async function paths(app: any, out: string): Promise<void> {
   const box4 = await made("box4", () => app.finish(makeBox(Z, [80, 0, 10], 20, 20, 20), "Box", "solid"));
   const cutter = await made("cutter", () => app.finish(K.sketchPath([{ kind: "line", a: [83, -20, 30], b: [83, 20, 30] }]) as never, "Path", "path"));
   await step("cut_by_path", () => app.opCut([byName(box4).id], { path: byName(cutter).id }));
+  // Fit to paths (two circles, one above the paths: left as it was), then a path moved: the circle follows (followFits)
+  const fa = await made("fit_a", () => app.finish(K.sketchPath([{ kind: "line", a: [300, 0, 0], b: [300, 0, 12] }, { kind: "line", a: [300, 0, 12], b: [298, 1, 30] }]) as never, "Path", "path"));
+  const fb = await made("fit_b", () => app.finish(K.sketchPath([{ kind: "line", a: [308, 0, 0], b: [310, 0, 15] }, { kind: "arc", a: [310, 0, 15], m: [311, 0, 22], b: [310, 0, 30] }]) as never, "Path", "path"));
+  const c1 = await made("circle1", () => app.finish(makeCircleFace(Z, [305, 0, 5], 2), "Circle", "face"));
+  const c2 = await made("circle2", () => app.finish(makeCircleFace(Z, [304, 0, 50], 3), "Circle", "face"));
+  await step("fit", () => (select([["body", c1, 0], ["body", c2, 0], ["body", fa, 0], ["body", fb, 0]]), app.run("op.fitPaths", false)));
+  select([["body", fb, 0]]);
+  app.startTransform("translate");
+  await step("fit_follow", async () => (await app.applyTransform({ type: "translate", vector: [2, 0, 1] }), await app.doc.whenRelinked()));
+  app.endInteractions();
+  // Duplicate / Ctrl+C of a closed loop of a box's top edges, of its top and a side face (as face objects)
+  const box5 = await made("box5", () => app.finish(makeBox(Z, [300, -40, 5], 10, 20, 10), "Box", "solid"));
+  {
+    const v = await viewOf(byName(box5));
+    const top = v.edges.filter((e: any) => Math.abs(e.startPoint.z - 15) < 1e-6 && Math.abs(e.endPoint.z - 15) < 1e-6).map((e: any) => e.hashCode);
+    const faces = [await faceToward(byName(box5), [0, 0, 1]), await faceToward(byName(box5), [1, 0, 0])];
+    const parts = async (name: string) => {
+      const ps = await app.partCopies();
+      log(`PARTS ${name} ${JSON.stringify(ps.map((p: any) => ({ kind: p.kind, area: r6(measureArea(replicadCopy(p.shape) as never)) })))}`);
+    };
+    select(top.map((id: number) => ["edge", box5, id] as [string, string, number]));
+    await parts("loop");
+    await step("duplicate_loop", () => app.duplicate());
+    app.endInteractions();
+    select(faces.map((id: number) => ["face", box5, id] as [string, string, number]));
+    await parts("faces");
+    await step("duplicate_faces", () => app.duplicate());
+    app.endInteractions();
+  }
   // Edit in sketch of a path: opened and Done (the path given back, its name kept)
   await step("edit_in_sketch", async () => {
     select([["body", zig, 0]]);
@@ -1411,5 +1451,440 @@ async function paths(app: any, out: string): Promise<void> {
   log(`PATHS snaps ${JSON.stringify(snaps)}`);
   before.forEach((b: unknown, i: number) => log(`PATHS bodies ${i} ${JSON.stringify(b)}`));
   log(`PATHS reopened native ${reopened.filter((b: any) => b.kind === "path" && b.native).length} of ${reopened.filter((b: any) => b.kind === "path").length}`);
+  log("done");
+}
+
+/**
+ * `undo<file>`: kernel=native without WASM OpenCascade — the file opened, every undo step taken back one by one (each
+ * step's bodies drawn: the history's are read by the doc kernel without meshes, made when shown), then redone; a
+ * line per step (bodies, stand-ins left, ms till drawn) and whether WASM OpenCascade was loaded on the way (UNDO).
+ */
+async function undoAll(app: any, file: string): Promise<void> {
+  const { wasmReady } = await import("./kernel");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  const drawn = async () => {
+    const t0 = performance.now();
+    await app.whenIdle?.();
+    for (let k = 0; k < 1200 && app.viewport.standIns.length; k++) await sleep(25);
+    return Math.round(performance.now() - t0);
+  };
+  const steps = app.doc.undoStack.length;
+  log(`UNDO opened ${file}: ${app.doc.bodies.length} bodies, ${steps} undo steps, wasm ${wasmReady()}`);
+  let n = 0;
+  while (app.doc.canUndo) {
+    const label = app.doc.undoLabel ?? "";
+    app.doc.undo();
+    const ms = await drawn();
+    const tris = [...app.viewport.views.values()].reduce((a: number, v: any) => a + ((v.mesh.geometry.index?.count ?? 0) / 3), 0);
+    log(`UNDO step ${++n} ${label}: ${app.doc.bodies.length} bodies, ${app.viewport.standIns.length} stand-ins, ${tris} triangles, ${ms} ms`);
+    if (n > 200) break;
+  }
+  while (app.doc.canRedo) {
+    app.doc.redo();
+    await drawn();
+  }
+  log(`UNDO done: ${n} steps back and redone, ${app.doc.bodies.length} bodies, wasm ${wasmReady()}, replicad views ${stats.views}`);
+  log("done");
+}
+
+/**
+ * `arrayhover<file>`: kernel=native without WASM OpenCascade — the file's first solid selected, Array copy opened,
+ * its hover asked over the solid's edges (their middles on screen) and again once their boxes came (the edgeBounds
+ * row: main.ts spanAt made a replicad copy of the body on every hover before); a line per edge read (the HUD) and
+ * whether WASM OpenCascade was loaded / a replicad copy made (ARRAYHOVER).
+ */
+async function arrayHover(app: any, file: string): Promise<void> {
+  const THREE = await import("three");
+  const { wasmReady } = await import("./kernel");
+  const { nativeView } = await import("./mainNative");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  const b = app.doc.bodies.find((x: any) => x.kind === "solid");
+  if (!b) throw new Error("no solid");
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: b.id, id: 0 }]);
+  app.run("edit.array", false);
+  for (let k = 0; k < 200 && !app.op; k++) await sleep(10);
+  if (!app.op) throw new Error("Array copy didn't open");
+  await sleep(300);
+  const v = nativeView(b.shape)!;
+  await (await import("./kernelClient")).info(v);
+  const rect = app.viewport.canvas.getBoundingClientRect();
+  const screen = (p: number[]) => {
+    const q = new THREE.Vector3(...p).project(app.viewport.camera);
+    return { clientX: rect.left + ((q.x + 1) / 2) * rect.width, clientY: rect.top + ((1 - q.y) / 2) * rect.height } as PointerEvent;
+  };
+  const v0 = stats.views;
+  let read = 0;
+  for (const [i, e] of (v.info.edges as any[]).entries()) {
+    if (!e.mid || read >= 12) continue;
+    const ev = screen(e.mid);
+    app.op.spec.hover(ev);
+    await sleep(120);
+    app.op.spec.hover(ev);
+    const hud = app.hudEl.hidden ? "" : app.hudEl.textContent;
+    if (hud) log(`ARRAYHOVER edge ${i} (${e.type}): ${hud}`), read++;
+  }
+  log(`ARRAYHOVER done: ${read} edges read, replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
+  app.endInteractions?.();
+  log("done");
+}
+
+/**
+ * `clicks<file>`: kernel=native without WASM OpenCascade — main.ts click() at a solid's faces' centres and edges'
+ * middles on screen: Face mode (a face; again on its edges: selectedEdgeHit; a smooth surface's face: wholeSolidOf),
+ * Edge mode double clicks (edgeChain), Solid mode second clicks (drill down), Face mode on outline edges
+ * (outlineFaceAt) — what got selected, how many replicad copies were made and whether WASM OpenCascade was loaded (CLICKS).
+ */
+async function clicks(app: any, file: string): Promise<void> {
+  const THREE = await import("three");
+  const { wasmReady } = await import("./kernel");
+  const { nativeView } = await import("./mainNative");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  await sleep(1500); // (full facts asked on open: here by now for small solids)
+  const rect = app.viewport.canvas.getBoundingClientRect();
+  const at = (p: number[], t: number) => {
+    const q = new THREE.Vector3(...p).project(app.viewport.camera);
+    return { clientX: rect.left + ((q.x + 1) / 2) * rect.width, clientY: rect.top + ((1 - q.y) / 2) * rect.height, timeStamp: t, shiftKey: false, ctrlKey: false, altKey: false, button: 0 } as unknown as PointerEvent;
+  };
+  const v0 = stats.views;
+  const got: Record<string, number> = {};
+  const note = (k: string) => (got[k] = (got[k] ?? 0) + 1);
+  let t = 1000;
+  for (const b of app.doc.bodies.filter((x: any) => x.kind === "solid").slice(0, 6)) {
+    const v = nativeView(b.shape);
+    if (!v) continue;
+    await (await import("./kernelClient")).info(v);
+    const faces = (v.info.faces as any[]).flatMap((f, i) => (f.center ? [[i, f.center]] : [])).slice(0, 6);
+    const edges = (v.info.edges as any[]).flatMap((e, i) => (e.mid ? [[i, e.mid]] : [])).slice(0, 6);
+    app.setMode("face");
+    for (const [, c] of faces) {
+      app.setSelection([]);
+      app.click(at(c, (t += 1000)));
+      if (app.selection.length) note(`face mode: ${app.selection[0].kind}`);
+      // (again near its edges: selectedEdgeHit)
+      for (const [, m] of edges.slice(0, 2)) app.click(at(m, (t += 1000)));
+    }
+    app.setMode("face");
+    for (const [, m] of edges) {
+      app.setSelection([]);
+      app.click(at(m, (t += 1000)));
+      if (app.selection.length) note(`face mode on an edge: ${app.selection[0].kind}`);
+    }
+    app.setMode("edge");
+    for (const [, m] of edges) {
+      app.setSelection([]);
+      app.click(at(m, (t += 1000)));
+      app.click(at(m, (t += 100)));
+      await sleep(150);
+      if (app.selection.length) note(`edge double click: ${app.selection.length > 1 ? "chain" : "one edge"}`);
+    }
+    app.setMode("body");
+    for (const [, c] of faces.slice(0, 2)) {
+      app.setSelection([]);
+      app.click(at(c, (t += 1000)));
+      app.click(at(c, (t += 1000)));
+      if (app.selection.length) note(`solid second click: ${app.selection[0].kind}`);
+    }
+  }
+  log(`CLICKS ${JSON.stringify(got)}`);
+  log(`CLICKS done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
+  log("done");
+}
+
+/**
+ * `curveface`: kernel=native without WASM OpenCascade — a cylinder and a flat face made natively (the primitive rows),
+ * Curve face on the face, the cylinder's side picked, the preview worked out (the curveFacesOnto row), Applied: the
+ * curved solid made, how many replicad copies were made and whether WASM OpenCascade was loaded (CURVEFACE).
+ */
+async function curveFace(app: any): Promise<void> {
+  const THREE = await import("three");
+  const { wasmReady } = await import("./kernel");
+  const { nativePrimitive } = await import("./toolsNative");
+  const v0 = stats.views;
+  const XY = { origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+  const cup = await nativePrimitive("makeCylinder", [XY, [0, 0, 0], 20, 40]);
+  const logo = await nativePrimitive("makeRectFace", [{ origin: [0, -40, 20], x: [1, 0, 0], y: [0, 0, 1], z: [0, -1, 0] }, [0, -40, 20], 12, 6]);
+  if (!cup || !logo) throw new Error("no native primitives");
+  app.finish(cup, "Cup", "solid");
+  const cupId = app.doc.bodies.at(-1).id;
+  app.finish(logo, "Logo", "face");
+  const logoId = app.doc.bodies.at(-1).id;
+  await sleep(300);
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: logoId, id: 0 }]);
+  const n0 = app.doc.bodies.length;
+  app.run("op.curveFace", false);
+  for (let k = 0; k < 200 && !app.op; k++) await sleep(10);
+  if (!app.op) throw new Error("Curve face didn't open");
+  // (the cylinder's side facing the logo: y = −20 at mid height)
+  app.viewport.frameAll?.();
+  await sleep(200);
+  const rect = app.viewport.canvas.getBoundingClientRect();
+  const q = new THREE.Vector3(0, -20, 20).project(app.viewport.camera);
+  app.op.spec.pick({ clientX: rect.left + ((q.x + 1) / 2) * rect.width, clientY: rect.top + ((1 - q.y) / 2) * rect.height } as PointerEvent);
+  for (let k = 0; k < 300 && !app.op?.result; k++) await sleep(20);
+  const err = app.opPanel?.querySelector(".op-error")?.textContent;
+  log(`CURVEFACE preview: ${app.op?.result ? `${app.op.result.ghost.size} piece(s)` : `none (${err})`} on ${app.doc.get(cupId)?.name}`);
+  await app.applyOpWhenReady();
+  for (let k = 0; k < 300 && app.doc.bodies.length === n0; k++) await sleep(20);
+  const made = app.doc.bodies.filter((b: any) => b.name.startsWith("Curved"));
+  const { nativeView } = await import("./mainNative");
+  log(`CURVEFACE applied: ${made.length} curved solid(s) ${made.map((b: any) => `${b.name} native=${!!nativeView(b.shape)} faces=${nativeView(b.shape)?.info.counts.faces}`).join(", ")}; logo kept: ${!!app.doc.get(logoId)}`);
+  log(`CURVEFACE done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
+  log("done");
+}
+
+/**
+ * `gmove<file>`: kernel=native without WASM OpenCascade — Move (G) on the file's first solid: slideEdgeAt over its
+ * edges (the hover / click that turns the gizmo to a slanted or round edge: asked twice, a B-spline edge's
+ * straightness comes from the doc kernel), a click on them; Move / Rotate from a point started (their marks:
+ * the faceMarks row) — what came, how many replicad copies were made and whether WASM OpenCascade loaded (GMOVE).
+ */
+async function gMove(app: any, file: string): Promise<void> {
+  const THREE = await import("three");
+  const { wasmReady } = await import("./kernel");
+  const { nativeView } = await import("./mainNative");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  const b = app.doc.bodies.find((x: any) => x.kind === "solid");
+  if (!b) throw new Error("no solid");
+  const v = nativeView(b.shape)!;
+  await (await import("./kernelClient")).info(v);
+  const rect = app.viewport.canvas.getBoundingClientRect();
+  const at = (p: number[], t = 0) => {
+    const q = new THREE.Vector3(...p).project(app.viewport.camera);
+    return { clientX: rect.left + ((q.x + 1) / 2) * rect.width, clientY: rect.top + ((1 - q.y) / 2) * rect.height, timeStamp: t, shiftKey: false, ctrlKey: false, button: 0 } as unknown as PointerEvent;
+  };
+  const v0 = stats.views;
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: b.id, id: 0 }]);
+  app.startTransform("translate");
+  const got: Record<string, number> = {};
+  const note = (k: string) => (got[k] = (got[k] ?? 0) + 1);
+  const edges = (v.info.edges as any[]).flatMap((e, i) => (e.mid ? [[i, e.mid, e.type]] : []));
+  for (const [, m] of edges) app.slideEdgeAt(at(m));
+  await sleep(400);
+  for (const [, m, type] of edges) {
+    const r = app.slideEdgeAt(at(m));
+    note(`slide ${type}: ${r ? "turned" : "none"}`);
+  }
+  for (const [, m] of edges.slice(0, 8)) {
+    app.startTransform("translate");
+    app.click(at(m, performance.now()));
+  }
+  app.endInteractions?.();
+  for (const [what, start] of [["move from point", "startPointMove"], ["rotate from point", "startPointRotate"]] as const) {
+    app.setMode("body");
+    app.setSelection([{ kind: "body", body: b.id, id: 0 }]);
+    app[start]();
+    for (let k = 0; k < 200 && !app.tool; k++) await sleep(10);
+    note(`${what}: ${app.tool ? `${app.tool.extra?.length ?? "?"} face marks` : "didn't start"}`);
+    app.endTool?.();
+  }
+  app.setMode("face");
+  const face = (v.info.faces as any[]).findIndex((f) => f.type !== "PLANE");
+  if (face >= 0) {
+    app.setSelection([{ kind: "face", body: b.id, id: app.viewport ? (await import("./mainNative")).idAt(b.shape, "face", face) : face }]);
+    app.startPointMove();
+    for (let k = 0; k < 200 && !app.tool; k++) await sleep(10);
+    note(`move from point on a curved face: ${app.tool ? `${app.tool.extra?.length ?? "?"} face marks` : "didn't start"}`);
+    app.endTool?.();
+  }
+  log(`GMOVE ${JSON.stringify(got)}`);
+  log(`GMOVE done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
+  log("done");
+}
+
+/**
+ * `uniontool<file>`: kernel=native without WASM OpenCascade — Union's pick tool on the file's first solid: hovered over
+ * the other solids (touches: the doc kernel's answer — not-allowed for those apart), then clicked on one that touches
+ * (apartOf, the join) — what the hover said, how many replicad copies were made and whether WASM OpenCascade loaded
+ * (UNIONTOOL).
+ */
+async function unionTool(app: any, file: string): Promise<void> {
+  const THREE = await import("three");
+  const { wasmReady } = await import("./kernel");
+  const { nativeView } = await import("./mainNative");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  const solids = app.doc.bodies.filter((x: any) => x.kind === "solid" && nativeView(x.shape));
+  if (solids.length < 2) throw new Error("fewer than two solids");
+  const rect = app.viewport.canvas.getBoundingClientRect();
+  const v0 = stats.views, n0 = app.doc.bodies.length;
+  app.pickBooleanTool("union", solids[0].id, "Union");
+  if (!app.tool) throw new Error("no pick tool");
+  const said: Record<string, number> = {};
+  let target: any = null;
+  for (const b of solids.slice(1, 25)) {
+    const info = await (await import("./kernelClient")).info(nativeView(b.shape)!);
+    const f = (info.faces as any[]).find((x) => x.center);
+    if (!f) continue;
+    const q = new THREE.Vector3(...f.center).project(app.viewport.camera);
+    const e = { clientX: rect.left + ((q.x + 1) / 2) * rect.width, clientY: rect.top + ((1 - q.y) / 2) * rect.height, button: 0 } as unknown as PointerEvent;
+    app.tool.move(e);
+    await sleep(150);
+    const cur = app.viewport.canvas.style.cursor;
+    said[cur] = (said[cur] ?? 0) + 1;
+    if (cur === "pointer" && !target) target = e;
+  }
+  log(`UNIONTOOL hover cursors ${JSON.stringify(said)}`);
+  if (target) {
+    app.tool.down(target);
+    for (let k = 0; k < 300 && app.doc.bodies.length === n0; k++) await sleep(20);
+    log(`UNIONTOOL joined: bodies ${n0} → ${app.doc.bodies.length}`);
+  }
+  app.endTool?.();
+  log(`UNIONTOOL done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
+  log("done");
+}
+
+/**
+ * `ghostcolor<file>`: Push/Pull on the file's first coloured solid's flat face — the exact preview (viewport.ts
+ * showGhost) drawn in the solid's own colour, as the instant drag preview is (it was drawn in the default colour:
+ * the drag flickered between the two). GHOSTCOLOR: the solid's colour and the preview's.
+ */
+async function ghostColor(app: any, file: string): Promise<void> {
+  const { nativeView } = await import("./mainNative");
+  await app.openFrom(file);
+  for (let k = 0; k < 600 && app.viewport.standIns.length; k++) await sleep(50);
+  const b = app.doc.bodies.find((x: any) => x.kind === "solid" && x.look?.color && nativeView(x.shape));
+  if (!b) throw new Error("no coloured solid");
+  const v = nativeView(b.shape)!;
+  const flat = (v.info.faces as any[]).findIndex((f) => f.type === "PLANE");
+  const { idAt } = await import("./mainNative");
+  app.setMode("face");
+  app.setSelection([{ kind: "face", body: b.id, id: idAt(b.shape, "face", flat) }]);
+  app.run("op.pushpull", false);
+  for (let k = 0; k < 200 && !app.op; k++) await sleep(10);
+  if (!app.op) throw new Error("Push/Pull didn't open");
+  const d = app.op.inputs.find((i: any) => i.dataset.key === "d");
+  d.value = "3";
+  d.dispatchEvent(new Event("input", { bubbles: true }));
+  for (let k = 0; k < 300 && !app.op?.result; k++) await sleep(20);
+  await sleep(300);
+  const hex = (m: any) => "#" + (Array.isArray(m) ? m[0] : m).color.getHexString();
+  const own = app.viewport.views.get(b.id);
+  const ghosts: string[] = [];
+  app.viewport.ghostRoot.traverse((o: any) => o.isMesh && o.material && ghosts.push(hex(o.material)));
+  log(`GHOSTCOLOR "${b.name}" look ${b.look.color}, drawn ${own ? hex(own.mesh.material) : "?"}, preview ${JSON.stringify(ghosts)}`);
+  app.cancelOp?.();
+  log("done");
+}
+
+/**
+ * `fallbacks`: kernel=native without WASM OpenCascade — main.ts's last commands that went to WASM (2026-12-12), each on
+ * native primitives through its own command: Thicken, Hull, Pull to a point (a face's centre dot), Round tip (a cone's),
+ * Project, Move edge (preview, Apply), the Guide tool's edge sides, a side wall's double click. FALLBACKS: a line each
+ * (bodies before → after, what it made), then replicad copies made and whether WASM OpenCascade loaded.
+ */
+async function fallbacks(app: any): Promise<void> {
+  const { wasmReady } = await import("./kernel");
+  const { nativePrimitive } = await import("./toolsNative");
+  const { nativeView, idAt } = await import("./mainNative");
+  const kc = await import("./kernelClient");
+  const v0 = stats.views;
+  const XY = { origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+  const add = async (fn: string, args: unknown[], name: string, kind: string) => {
+    const s = await nativePrimitive(fn, args);
+    if (!s) throw new Error(`no native ${fn}`);
+    app.finish(s, name, kind);
+    await sleep(100);
+    return app.doc.bodies.at(-1);
+  };
+  const faceToward = async (b: any, z: number) => {
+    const v = nativeView(b.shape)!;
+    await kc.info(v);
+    const p = (v.info.faces as any[]).findIndex((f) => f.type === "PLANE" && Math.abs((f.normal?.[2] ?? 0) - z) < 1e-6);
+    return idAt(b.shape, "face", p);
+  };
+  const setField = (key: string, v: number) => {
+    const i = app.op.inputs.find((x: any) => x.dataset.key === key);
+    if (i.type === "checkbox") i.checked = !!v;
+    else i.value = String(v);
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const panel = async (what: string, open: () => unknown, set: Record<string, number> = {}) => {
+    const n0 = app.doc.bodies.length, ver = app.doc.version;
+    await open();
+    for (let k = 0; k < 300 && !app.op; k++) await sleep(10);
+    if (!app.op) return log(`FALLBACKS ${what}: the panel didn't open`);
+    for (const [k, v] of Object.entries(set)) setField(k, v);
+    for (let k = 0; k < 400 && !app.op?.result; k++) await sleep(20);
+    const err = app.opPanel?.querySelector(".op-error")?.textContent;
+    await app.applyOpWhenReady();
+    for (let k = 0; k < 400 && app.doc.version === ver; k++) await sleep(20);
+    const last = app.doc.bodies.at(-1);
+    log(`FALLBACKS ${what}: bodies ${n0} → ${app.doc.bodies.length}${app.doc.version === ver ? ` — nothing changed (${err})` : ""}; last "${last?.name}" native=${!!nativeView(last?.shape)}`);
+  };
+  const box = await add("makeBox", [XY, [0, 0, 0], 20, 20, 10], "Box", "solid");
+  // Thicken: the box's top face
+  app.setMode("face");
+  app.setSelection([{ kind: "face", body: box.id, id: await faceToward(box, 1) }]);
+  await panel("thicken", () => app.run("op.thicken", false), { t: 2 });
+  // Hull: two spheres
+  const s1 = await add("makeSphereAt", [[50, 0, 0], 5], "Sphere", "solid"), s2 = await add("makeSphereAt", [[62, 0, 0], 1], "Sphere", "solid");
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: s1.id, id: 0 }, { kind: "body", body: s2.id, id: 0 }]);
+  await panel("hull", () => app.run("op.hull", false));
+  // Pull to a point: a box's top face's centre dot
+  const b2 = await add("makeBox", [XY, [0, 40, 0], 10, 10, 10], "Box", "solid");
+  app.setMode("face");
+  app.setSelection([{ kind: "face", body: b2.id, id: await faceToward(b2, 1) }]);
+  for (let k = 0; k < 200 && !app.dots.some((d: any) => d.face !== undefined); k++) await sleep(20);
+  app.selDot = app.dots.findIndex((d: any) => d.face !== undefined);
+  await panel("pull to a point", () => app.run("xf.move", false), { h: 5 });
+  // Round tip: a cone's point
+  const cone = await add("makeCone", [XY, [0, 80, 0], 6, 0, 10], "Cone", "solid");
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: cone.id, id: 0 }]);
+  for (let k = 0; k < 200 && !app.dots.some((d: any) => d.tip); k++) await sleep(20);
+  app.selDot = app.dots.findIndex((d: any) => d.tip);
+  await panel("round tip", () => app.run("op.fillet", false), { r: 1 });
+  // Project: a rectangle above a box
+  const b3 = await add("makeBox", [XY, [0, 120, 0], 20, 20, 10], "Box", "solid");
+  const rect = await add("makeRectFace", [XY, [0, 120, 15], 6, 4], "Rectangle", "face");
+  app.setMode("body");
+  app.setSelection([{ kind: "body", body: rect.id, id: 0 }, { kind: "body", body: b3.id, id: 0 }]);
+  await panel("project", () => app.run("op.project", false), { height: 0.4 });
+  // Move edge: one of a box's top edges, up 3
+  const b4 = await add("makeBox", [XY, [60, 60, 0], 10, 10, 10], "Box", "solid");
+  const v4 = nativeView(b4.shape)!;
+  await kc.info(v4);
+  const ep = (v4.info.edges as any[]).findIndex((e) => e.start && Math.abs(e.start[2] - 10) < 1e-9 && Math.abs(e.end[2] - 10) < 1e-9);
+  app.setMode("edge");
+  app.setSelection([{ kind: "edge", body: b4.id, id: idAt(b4.shape, "edge", ep) }]);
+  app.run("xf.move", false);
+  for (let k = 0; k < 200 && !app.xf?.edges; k++) await sleep(10);
+  if (!app.xf?.edges) log("FALLBACKS move edge: didn't start");
+  else {
+    app.previewEdgeMove([0, 0, 3]);
+    await sleep(500);
+    const ver = app.doc.version, faces0 = v4.info.counts.faces;
+    app.applyEdgeMove([0, 0, 3]);
+    for (let k = 0; k < 300 && app.doc.version === ver; k++) await sleep(20);
+    const nb = app.doc.get(b4.id), nv = nativeView(nb.shape);
+    log(`FALLBACKS move edge: ${app.doc.version === ver ? "nothing changed" : `faces ${faces0} → ${nv?.info.counts.faces}, native=${!!nv}, selected ${app.selection.length} edge(s)`}`);
+    app.endInteractions?.();
+  }
+  // Guide tool: a box edge's sides (asked, then known)
+  const e0 = idAt(box.shape, "edge", 0);
+  app.edgeSides(box.id, e0);
+  await sleep(300);
+  const sides = app.edgeSides(box.id, e0);
+  log(`FALLBACKS edge sides: ${sides ? `${sides.faces.length} face(s)` : "none"}`);
+  // Side wall: a pushed-up hexagon's side, double-clicked in Face mode
+  const prism = await add("makePolygonPrism", [XY, [0, 160, 0], 6, 6, 0, 5], "Prism", "solid");
+  const vp = nativeView(prism.shape)!;
+  await kc.info(vp);
+  const side = (vp.info.faces as any[]).findIndex((f) => f.type === "PLANE" && Math.abs(f.normal?.[2] ?? 1) < 1e-6);
+  app.setMode("face");
+  app.setSelection([{ kind: "face", body: prism.id, id: idAt(prism.shape, "face", side) }]);
+  app.viewport.canvas.dispatchEvent(new MouseEvent("dblclick", { button: 0, bubbles: true }));
+  for (let k = 0; k < 100 && app.selection.length < 2; k++) await sleep(20);
+  log(`FALLBACKS side wall: ${app.selection.length} face(s) selected`);
+  log(`FALLBACKS done: replicad copies ${stats.views - v0}, wasm ${wasmReady()}`);
   log("done");
 }

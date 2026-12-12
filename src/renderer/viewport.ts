@@ -54,6 +54,8 @@ interface Exact {
  * The native facts of a body's shape (a ShapeRef, or a replicad shape's twin), else null (read with replicad). `full`:
  * centres, areas, the box are needed — a twin without them yet is read with replicad meanwhile (they're asked for).
  */
+/** Nothing to draw yet (a native body whose mesh is on its way: see the views' build). */
+const NO_MESH: Tessellation = { faces: { vertices: [], normals: [], triangles: [], faceGroups: [] }, edges: { lines: [], edgeGroups: [] } };
 const nativeOf = (body: Body, full = false): ShapeRef | null => (body.kind === "solid" || body.kind === "face" || body.kind === "path" ? twinView(body.shape, full) : null);
 
 /**
@@ -1198,13 +1200,16 @@ export class Viewport {
       // in the background, see meshLater)
       const nat = moved ? null : nativeOf(body);
       const natMesh = nat?.mesh && (!nat.mesh.standIn || this.meshLater) ? (nat.tessellation() as unknown as Tessellation) : null;
+      // A native body read without a mesh (the undo history's, brought back — web/display-mesh.ts): nothing drawn till
+      // the doc kernel's comes (meshLater) — not meshed here, which needs WASM OpenCascade (loaded only on demand)
+      const bare = !moved && !!nat && !nat.mesh && !!this.meshLater;
       // Heavy to mesh (a thread: ~5 s): a quick stand-in now, the real mesh made in the background, swapped in after
-      const later = !moved && !!this.meshLater && (natMesh ? !!nat!.mesh!.standIn : nat ? nat.info.heavy : needsBackgroundMesh(body.shape));
+      const later = bare || (!moved && !!this.meshLater && (natMesh ? !!nat!.mesh!.standIn : nat ? nat.info.heavy : needsBackgroundMesh(body.shape)));
       if (existing) {
         this.disposeView(existing);
         this.keep(existing);
       }
-      const view = this.buildView(body, false, moved ?? natMesh ?? (later ? standInTessellation(body.shape as Shape) : undefined));
+      const view = this.buildView(body, false, moved ?? natMesh ?? (bare ? NO_MESH : later ? standInTessellation(body.shape as Shape) : undefined));
       this.views.set(body.id, view);
       view.chunk = chunk;
       chunk.ids.add(body.id);
@@ -1418,8 +1423,10 @@ export class Viewport {
 
   /** A body's colour when not hovered / selected. */
   private baseColor(b: Body): number {
-    return this.looks.get(b.id)?.color ?? (b.kind === "face" ? COLORS.region : b.kind === "mesh" ? COLORS.mesh : COLORS.solid);
+    return (this.looks.get(b.id) ?? this.ghostLooks.get(b.id))?.color ?? (b.kind === "face" ? COLORS.region : b.kind === "mesh" ? COLORS.mesh : COLORS.solid);
   }
+  /** A preview's look, by its id (showGhost): the look of the body it stands in for — drawn in its colour, not the default. */
+  private ghostLooks = new Map<number, NonNullable<ReturnType<Viewport["looks"]["get"]>>>();
 
   private seeThroughMats = new WeakMap<THREE.Material, THREE.Material>();
 
@@ -1439,7 +1446,8 @@ export class Viewport {
   /** A body's own mesh's materials (normal, hover, selected), used while it is moved on its own. */
   private viewMats(b: Body): THREE.Material[] {
     const [base, hover, sel] = b.kind === "face" ? this.mats.regionFaces : this.mats.faces;
-    const look = this.looks.get(b.id);
+    // (a preview: the look of the body it stands in for — showGhost)
+    const look = this.looks.get(b.id) ?? this.ghostLooks.get(b.id);
     // (faces coloured by "/" Colour: a material each colour, in the order buildView numbers them)
     const colors = b.faceColors ? [...new Set(Object.values(b.faceColors))].map((c) => this.lookMat("solid", new THREE.Color(c).getHex(), look?.op ?? 1, false)) : [];
     if (look) return [this.lookMat(b.kind === "face" ? "face" : "solid", look.color ?? (b.kind === "mesh" ? COLORS.mesh : null), look.op, false), hover, sel, ...colors];
@@ -3165,7 +3173,11 @@ export class Viewport {
       this.markDirty(id);
     }
     let k = -1;
+    this.ghostLooks.clear();
     for (const [id, shape] of shapes) {
+      // (the body it stands in for: its look — a Push/Pull preview in the solid's colour, as the instant one is)
+      const look = this.looks.get(id);
+      if (look) this.ghostLooks.set(k, look);
       // (a path's shape too: drawn as a path, lines only)
       const view = this.buildView((isWire(shape) ? { id: k--, name: "", kind: "path", shape } : isMesh(shape) ? { id: k--, name: "", kind: "mesh", shape } : { id: k--, name: "", kind: kindOf(shape), shape }) as Body, true);
       this.ghostRoot.add(view.group);

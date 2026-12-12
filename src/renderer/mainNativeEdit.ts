@@ -11,9 +11,10 @@
  * (`cached*`: undefined while not asked for yet). Callers check mainNativeOps `goesNative` first.
  */
 import type { Shape, TextSource, V3 } from "./kernel";
-import { call, mesh } from "./kernelClient";
-import { bodyWant, drop, idAt, isNShape, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
-import { nativeTextFaces, withTexts } from "./toolsNative";
+import { textFontReady } from "./kernelApi.gen";
+import { call, mesh, nativeFunctions, type Want } from "./kernelClient";
+import { bodyWant, drop, idAt, isNShape, nativeBodies, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
+import { nativeTextFaces, sendFont, withTexts } from "./toolsNative";
 import { timed } from "./mainNativeOps";
 import type { ShapeRef } from "./shapeRef";
 
@@ -35,8 +36,11 @@ export async function asBody(r: ShapeRef, keep: boolean): Promise<Shape> {
   return nshapeOf(r, null, null, false);
 }
 
-/** Want for a result about `faces` big: kept — bodyWant (its BREP text in the reply); a preview — no text. */
-export const wantFor = (faces: number, keep: boolean) => bodyWant(faces, "auto", keep);
+/** How long a preview may take (s): OpenCascade can stay in one for good (a tiny fillet), and every op waits behind it. */
+export const PREVIEW_LIMIT_S = 20;
+
+/** Want for a result about `faces` big: kept — bodyWant (its BREP text in the reply); a preview — no text, PREVIEW_LIMIT_S. */
+export const wantFor = (faces: number, keep: boolean): Want => (keep ? bodyWant(faces, "auto", true) : { ...bodyWant(faces, "auto", false), limit: PREVIEW_LIMIT_S });
 
 /** A preview stand-in kept after all (Apply took the preview's shape): its BREP text fetched first. */
 export async function withText(s: Shape): Promise<Shape> {
@@ -157,11 +161,11 @@ export const tubeOtherEndAsync = (s: Shape, faceId: number): Promise<number | nu
 // ---------------------------------------------------------------- fillet / chamfer, shell, offset
 
 /** kernel.ts roundSome (edges: ids, null: every real edge): skipped as ids. A preview unless `keep`. */
-export const roundedSome = (kind: "fillet" | "chamfer", shape: Shape, edgeIds: Set<number> | null, size: number, keep: boolean): Promise<{ shape: Shape; skipped: number[]; asked: number; largest: number | null }> =>
+export const roundedSome = (kind: "fillet" | "chamfer", shape: Shape, edgeIds: Set<number> | null, size: number, keep: boolean): Promise<{ shape: Shape; skipped: number[]; asked: number; largest: number | null; crease: number | null }> =>
   timed(keep ? kind : `${kind} preview`, async () => {
     const src = await refFor(shape);
-    const r = await call<{ shape: ShapeRef; skipped: number[]; asked: number; largest: number | null }>("roundSome", [kind, src, edgeIds ? places(shape, "edge", edgeIds) : null, size], wantFor(src.info.counts.faces * 2, keep));
-    return { shape: await asBody(r.shape, keep), skipped: r.skipped.map((p) => idAt(shape, "edge", p)), asked: r.asked, largest: r.largest };
+    const r = await call<{ shape: ShapeRef; skipped: number[]; asked: number; largest: number | null; crease: number | null }>("roundSome", [kind, src, edgeIds ? places(shape, "edge", edgeIds) : null, size], wantFor(src.info.counts.faces * 2, keep));
+    return { shape: await asBody(r.shape, keep), skipped: r.skipped.map((p) => idAt(shape, "edge", p)), asked: r.asked, largest: r.largest, crease: r.crease };
   });
 
 /** kernel.ts shellSolid (faces left open) and the way that made it. */
@@ -221,12 +225,21 @@ export const cutBody = (shape: Shape, point: V3, normal: V3, loose: boolean): Pr
 // ---------------------------------------------------------------- text letters made again
 
 /**
- * kernel.ts textLetters natively: the text's letters (toolsNative nativeTextFaces — the makeTextFaces row, kernel::text,
- * Legacy shaping; a system font sent first) each pushed `push` along frame.z (the extrudeFace row) — kernel::text
- * text_letters' steps. null: not natively (kernel=wasm, or flat letters turned over: no row for that) — kernel.ts then.
+ * kernel.ts textLetters natively: the textLetters row (kernel::text text_letters — flat, pushed `push` along frame.z,
+ * turned over first if `flip`; a system font sent first). An older kernel-host without it: the letters from the
+ * makeTextFaces row (toolsNative nativeTextFaces) each pushed by the extrudeFace row — not turned over (null then:
+ * kernel.ts makes them). null also with kernel=wasm.
  */
 export async function textLettersNative(src: TextSource, push: number | null, flip: boolean): Promise<Shape[] | null> {
-  if (flip && push === null) return null;
+  if (nativeBodies() && nativeFunctions.has("textLetters")) {
+    return timed("textLetters", async () => {
+      const font = src.font ?? "";
+      if (font && !font.startsWith("builtin:") && !(await textFontReady(font))) await sendFont(font, true);
+      const refs = await call<ShapeRef[]>("textLetters", [src, push, flip], bodyWant(push === null ? 1 : 3));
+      return Promise.all(refs.map((r) => nshape(r)));
+    });
+  }
+  if (flip) return null;
   const faces = nativeTextFaces({ text: src.text, o: { height: src.height, align: src.align, lineSpacing: src.lineSpacing, letterSpacing: src.letterSpacing, font: src.font }, frame: src.frame, anchor: src.frame.origin, curved: null });
   if (!faces) return null;
   return timed("textLetters", async () => {
@@ -237,6 +250,20 @@ export async function textLettersNative(src: TextSource, push: number | null, fl
     return out;
   });
 }
+
+// ---------------------------------------------------------------- Curve face
+
+/**
+ * kernel.ts curveFacesOnto natively (main.ts Curve face): the face bodies' faces (in order) put on `host`'s face
+ * `faceId` at `at` — wrapped round a curved side or flat on a flat face — and pushed out `length`. A preview unless
+ * `keep` (then each solid's BREP text fetched: they become bodies).
+ */
+export const curvedOnto = (logo: Shape[], host: Shape, faceId: number, at: V3, length: number, sink: number, rotate: number, keep: boolean): Promise<Shape[]> =>
+  timed(keep ? "curveFace" : "curveFace preview", async () => {
+    const [refs, target] = await Promise.all([Promise.all(logo.map(refFor)), refFor(host)]);
+    const made = await call<ShapeRef[]>("curveFacesOnto", [refs, target, places(host, "face", [faceId])[0], at, length, sink, rotate], wantFor(8, keep));
+    return Promise.all(made.map((r) => asBody(r, keep)));
+  });
 
 // ---------------------------------------------------------------- revolve
 

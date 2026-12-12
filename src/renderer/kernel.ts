@@ -219,6 +219,84 @@ export async function initKernel(): Promise<void> {
   }
   fastSubShapes();
   quickExactBoxes();
+  // (loaded on demand beside the native kernel: each use from now on reported — see lazyKernel)
+  if (wasmWatch) {
+    oc = watched(oc, wasmWatch);
+    setOC(oc);
+  }
+  wasmUp = true;
+}
+
+// ---------------------------------------------------------------- WASM OpenCascade on demand (kernel=native)
+
+/** Told of each WASM OpenCascade event beside the native kernel (main.ts: the console and the operations log). */
+export type WasmReport = (event: "loading" | "loaded" | "needed" | "used" | "view", what: string) => void;
+let wasmWatch: WasmReport | null = null;
+let wasmUp = false;
+let wasmLoad: Promise<void> | null = null;
+
+/** WASM OpenCascade is loaded (kernel=wasm: from the start; kernel=native: once something needed it). */
+export const wasmReady = (): boolean => wasmUp;
+
+/** Thrown by a synchronous use of WASM OpenCascade before it has loaded (kernel=native): it's loading by then. */
+export class WasmNotLoaded extends Error {}
+
+/**
+ * kernel=native (main.ts boot): WASM OpenCascade not loaded at start — a stand-in until something needs it. A
+ * synchronous use before it has loaded reports `needed`, starts loading it and throws WasmNotLoaded ("try again in a
+ * moment"); `ensureWasm` loads it for callers that can wait. Once loaded, each use is reported (`used`).
+ */
+export function lazyKernel(report: WasmReport): void {
+  wasmWatch = report;
+  // (loaded already — a selftest asked first: its uses reported from now on; loading: initKernel wraps it when done)
+  if (wasmUp) {
+    oc = watched(oc, report);
+    setOC(oc);
+    return;
+  }
+  if (wasmLoad) return;
+  const stub = new Proxy(
+    {},
+    {
+      get(_t, k) {
+        if (typeof k === "symbol" || k === "then") return undefined;
+        report("needed", `OpenCascade.${k}`);
+        void ensureWasm("needed synchronously");
+        throw new WasmNotLoaded("this needs the old (WASM) kernel, which is loading now — try again in a moment");
+      },
+    },
+  );
+  oc = stub;
+  setOC(stub as never);
+}
+
+/** A WASM OpenCascade event of a caller's own (mainNative.ts: a replicad view of a native body) — kernel=native only. */
+export const reportWasm = (event: "view", what: string): void => wasmWatch?.(event, what);
+
+/** WASM OpenCascade loaded (once; at once if it is): `why` reported (kernel=native — the fallback's reason). */
+export function ensureWasm(why: string): Promise<void> {
+  if (wasmUp) return Promise.resolve();
+  if (!wasmLoad) {
+    const t0 = performance.now();
+    wasmWatch?.("loading", why);
+    wasmLoad = initKernel().then(() => wasmWatch?.("loaded", `${Math.round(performance.now() - t0)} ms`));
+  }
+  return wasmLoad;
+}
+
+/** `real` with its uses reported (`used`, once per task: a single call reads many of its classes). */
+function watched(real: object, report: WasmReport): typeof oc {
+  let quiet = false;
+  return new Proxy(real, {
+    get(t, k) {
+      if (!quiet && typeof k === "string") {
+        quiet = true;
+        setTimeout(() => (quiet = false));
+        report("used", `OpenCascade.${k}`);
+      }
+      return (t as Record<string | symbol, unknown>)[k];
+    },
+  });
 }
 
 /**
@@ -1013,9 +1091,9 @@ function smoothJoin(e: Edge, a: Face, b: Face): boolean {
 }
 
 /**
- * Near-smooth joins of a solid: edges where two curved faces meet at under `maxDeg` degrees, yet not smoothly enough to
- * be hidden (see seamEdgeIds) — e.g. ~/test17.yddd's mirrored halves, a 1.3° V down the middle. Drawn soft, as Ctrl+H
- * draws edges (in the solid's colour), still picked and filleted.
+ * Near-smooth joins of a solid: edges where two faces (not both flat) meet at under `maxDeg` degrees and aren't hidden
+ * as seams (see seamEdgeIds) — e.g. ~/test17.yddd's mirrored halves, a 1.3° V down the middle, or a round's border on a
+ * flat face. Drawn soft, as Ctrl+H draws edges (in the solid's colour), still picked.
  */
 export function nearSmoothEdgeIds(shape: Shape, maxDeg = 2): Set<number> {
   const known = nearSmoothCache.get(shape);
@@ -1029,7 +1107,9 @@ export function nearSmoothEdgeIds(shape: Shape, maxDeg = 2): Set<number> {
   const min = Math.cos((maxDeg * Math.PI) / 180);
   for (const e of shape.edges) {
     const two = facesOf.get(e.hashCode);
-    if (seams.has(e.hashCode) || !two || two.length !== 2 || two.some((f) => f.geomType === "PLANE")) continue;
+    // (two flat faces never meet smoothly; a flat one and a curved one may — a round's border: drawn soft too, user
+    // decision 2026-12-12, so a round on a shallow crease doesn't look like the edge it replaced)
+    if (seams.has(e.hashCode) || !two || two.length !== 2 || two.every((f) => f.geomType === "PLANE")) continue;
     try {
       // (the middle first: most edges are sharp there already)
       const near = [0.5, 0.2, 0.8].every((t) => {
@@ -2183,10 +2263,38 @@ export interface RoundResult {
   asked: number;
   /** When not all could be done: about the largest size that does them all (null: none found in time / not tried). */
   largest: number | null;
+  /**
+   * The shallowest crease asked for: of each edge the largest angle between its two faces' normals along it, in
+   * degrees — the smallest of those (null: over CREASE_EDGES edges, or one not between two faces). A round on a shallow
+   * crease is a thin strip: the panel says so.
+   */
+  crease: number | null;
+}
+
+/** roundSome's creases looked at for this many edges at most (each: 5 points' normals). */
+const CREASE_EDGES = 12;
+/** An edge whose faces' normals are closer than this all along it already meets smoothly (a round's border, a tangent join): nothing to round. */
+const SMOOTH_DEG = 0.5;
+
+/** The largest angle between edge `e`'s two faces' normals at 5 points along it (degrees); null: not between two faces (a seam). */
+function creaseDeg(shape: Shape, e: Edge): number | null {
+  const fs = edgeFaceIds(shape, e.hashCode);
+  if (fs.length !== 2) return null;
+  const [a, b] = fs.map((id) => findFace(shape, id)!);
+  let max = 0;
+  for (const t of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+    const p = e.pointAt(t).toTuple() as V3;
+    max = Math.max(max, (Math.acos(Math.min(1, Math.max(-1, dot3(normalNear(a, p), normalNear(b, p))))) * 180) / Math.PI);
+  }
+  return max;
 }
 
 /** Rounding loop by loop (roundSome) may take this many times its budget, if the loops done so far say it'll all fit. */
 const LOOPS_BUDGET = 4;
+
+/** The smallest size roundSome's search for the largest that works tries (mm): far below what a printer makes, and
+ * OpenCascade may never finish a fillet much smaller (a curved edge's blend walked in tiny steps). */
+const ROUND_MIN = 0.05;
 
 /**
  * Fillet (or chamfer) `edgeIds` (null: every real edge) at `size` — and when OpenCascade can't do them all, the most
@@ -2198,6 +2306,13 @@ const LOOPS_BUDGET = 4;
 export function roundSome(kind: "fillet" | "chamfer", shape: Solid, edgeIds: Set<number> | null, size: number, budgetMs = 2500): RoundResult {
   const seams = seamEdgeIds(shape);
   const ids = shape.edges.map((e) => e.hashCode).filter((id) => !seams.has(id) && (!edgeIds || edgeIds.has(id)));
+  // (only seams asked for — dropped above: the search below would halve an empty list for good)
+  if (!ids.length) throw new Error(`nothing to ${kind === "fillet" ? "round" : "chamfer"}: a round face's seam isn't an edge between two faces`);
+  // (each edge's crease, a few edges only: all already smooth — refused; the shallowest for the panel's note)
+  const byHash = new Map(shape.edges.map((e) => [e.hashCode, e]));
+  const creases = ids.length <= CREASE_EDGES ? ids.map((id) => creaseDeg(shape, byHash.get(id)!)) : null;
+  if (creases?.every((c) => c !== null && c < SMOOTH_DEG)) throw new Error(`nothing to ${kind === "fillet" ? "round" : "chamfer"}: the faces already meet smoothly along ${ids.length > 1 ? "these edges" : "this edge"} (a round's border, or a tangent join)`);
+  const crease = creases?.every((c) => c !== null) ? Math.min(...(creases as number[])) : null;
   const attemptOn = (on: Solid, set: Set<number>, r: number): Solid | null => {
     try {
       const out = kind === "fillet" ? filletEdges(on, set, r) : chamferEdges(on, set, r);
@@ -2225,10 +2340,10 @@ export function roundSome(kind: "fillet" | "chamfer", shape: Solid, edgeIds: Set
       cur = set.size === loop.length ? attemptOn(cur, set, size) : null;
       if (!cur) break;
     }
-    if (cur) return { shape: cur, skipped: [], asked: ids.length, largest: null };
+    if (cur) return { shape: cur, skipped: [], asked: ids.length, largest: null, crease };
   }
   const whole = attempt(new Set(ids), size);
-  if (whole) return { shape: whole, skipped: [], asked: ids.length, largest: null };
+  if (whole) return { shape: whole, skipped: [], asked: ids.length, largest: null, crease };
   // How many more tries fit in the budget, at what the first one took (a failed fillet round a gear's 170 edges:
   // ~2 s — then hardly any: an answer soon rather than a long freeze)
   const each = Math.max(20, performance.now() - start);
@@ -2257,6 +2372,8 @@ export function roundSome(kind: "fillet" | "chamfer", shape: Solid, edgeIds: Set
   let lo = 0, hi = size;
   for (let k = 0; k < 7 && !late(); k++) {
     const mid = (lo + hi) / 2;
+    // (none below ROUND_MIN: OpenCascade can stay in a tiny fillet for good — test26's crossing cylinders at 1/64 mm)
+    if (mid < ROUND_MIN) break;
     if (tried(new Set(ids), mid)) [lo, largest] = [mid, mid];
     else hi = mid;
   }
@@ -2265,7 +2382,7 @@ export function roundSome(kind: "fillet" | "chamfer", shape: Solid, edgeIds: Set
     throw new Error(`can't ${what} ${ids.length > 1 ? "these edges" : "this edge"} at ${+size.toFixed(3)} mm${largest ? ` — the largest that works is about ${floorNice(largest)} mm` : " — try a smaller size"}`);
   }
   const done = new Set(got.set);
-  return { shape: got.shape, skipped: ids.filter((id) => !done.has(id)), asked: ids.length, largest: largest && floorNice(largest) };
+  return { shape: got.shape, skipped: ids.filter((id) => !done.has(id)), asked: ids.length, largest: largest && floorNice(largest), crease };
 }
 
 /** The edges in groups that meet end to end (ids on `shape`): a rim, a loop round a hole. */

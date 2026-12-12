@@ -82,6 +82,8 @@ export interface ShapeInfo {
   bbox?: [V3, V3] | null;
   volume?: number;
   area?: number;
+  /** kernel.ts smoothSurfaceFaces, as places (a click on one picks the whole solid: main.ts wholeSolidOf) */
+  smoothFaces?: number[];
 }
 
 // ---------------------------------------------------------------- YMS1 meshes (crates/kernel-host/src/yms.rs)

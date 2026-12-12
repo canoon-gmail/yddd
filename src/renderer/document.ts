@@ -294,9 +294,11 @@ export class Doc {
   /** The last async relink out (see relinkDimsAsync): the step it's for, the dimensions it was made with, its answer. */
   private relinking: { next: Snapshot; dims: readonly Dimension[]; answer: Promise<readonly Dimension[]> } | null = null;
 
-  /** Resolves when the dimensions' async relinks so far have answered (save, the agent: read them after). */
+  /** Resolves when the dimensions' async relinks (and native Fit to paths sizings) so far have answered (save, the agent: read them after). */
   async whenRelinked(): Promise<void> {
     for (let r = this.relinking; r; r = this.relinking === r ? null : this.relinking) await r.answer.catch(() => undefined);
+    // (and Fit to paths circles sized again in the native kernel: followFitsAsync)
+    while (this.fitting.length) await this.fitting.at(-1)!.answer;
   }
 
   private relinked(dims: readonly Dimension[], next: Snapshot): readonly Dimension[] {
@@ -337,8 +339,48 @@ export class Doc {
    */
   followFits: ((prev: Snapshot, next: Snapshot, label: string) => Snapshot | null) | null = null;
 
+  /**
+   * The same in the native kernel (set by the app, kernel=native): the circles to size again as a promise of their new
+   * bodies, by the body each replaces (null: none to size). The step is made with them as they were; each put in place
+   * when the answer comes — in the step's bodies and those of the steps made since that still hold it (in the undo /
+   * redo steps too). `after`: the answer still out for a step before (its circles first: these sized from them).
+   */
+  followFitsAsync: ((prev: Snapshot, next: Snapshot, label: string, after?: Promise<ReadonlyMap<Body, Body>>) => Promise<ReadonlyMap<Body, Body>> | null) | null = null;
+
+  /** The async fits out (see followFitsAsync): each answer, the steps' bodies (the step's, then those made since) it's for. */
+  private fitting: { answer: Promise<ReadonlyMap<Body, Body>>; steps: Snapshot[] }[] = [];
+
   private followed(next: Snapshot, label: string): Snapshot {
-    return this.followFits && next !== this.snapshot ? this.followFits(this.snapshot, next, label) ?? next : next;
+    if (next === this.snapshot) return next;
+    if (this.followFits) next = this.followFits(this.snapshot, next, label) ?? next;
+    for (const f of this.fitting) f.steps.push(next);
+    const later = this.followFitsAsync?.(this.snapshot, next, label, this.fitting.at(-1)?.answer);
+    if (later) {
+      const answer = later.catch((e) => {
+        console.warn("fitting circles to paths:", e);
+        return new Map<Body, Body>();
+      });
+      const out = { answer, steps: [next] };
+      this.fitting.push(out);
+      void answer.then((m) => {
+        this.fitting = this.fitting.filter((f) => f !== out);
+        let shown = false;
+        // (in place: the steps' bodies are the same lists in the undo / redo steps and the dimensions' relinks)
+        for (const step of new Set(out.steps)) {
+          const list = step as Body[];
+          for (let i = 0; i < list.length; i++) {
+            const to = m.get(list[i]);
+            if (!to) continue;
+            list[i] = to;
+            if (step === this.snapshot) shown = true;
+          }
+        }
+        if (!shown) return;
+        this.version++;
+        this.emit();
+      });
+    }
+    return next;
   }
 
   commit(next: Snapshot, label: string, guides: readonly Guide[] = this.guideList, dims: readonly Dimension[] = this.dimList, arrays: readonly ArrayRecord[] = this.arrayList, looks: GroupLooks = this.lookMap): void {
