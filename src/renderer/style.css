@@ -120,6 +120,8 @@ select option { background: var(--panel-2); color: var(--text); }
 #recent-list .tb-btn { width: 100%; min-width: 0; }
 #recent-list .tb-btn span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 #recent-list .tb-btn.dragging { opacity: 0.4; }
+.recent-drag-ghost { position: fixed; top: -100px; left: -100px; display: flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; padding: 0 3px; box-sizing: border-box; background: var(--panel-2); border: 1px solid var(--accent); border-radius: 4px; color: var(--text); font-size: 10px; white-space: nowrap; pointer-events: none; }
+.recent-drag-ghost svg { width: 16px; height: 16px; }
 #recent-list .tb-btn.drop-before { box-shadow: 0 -2px 0 0 var(--accent); }
 #recent-list .tb-btn.drop-after { box-shadow: 0 2px 0 0 var(--accent); }
 /* Pro layout: a narrow, text-only Recent strip. */

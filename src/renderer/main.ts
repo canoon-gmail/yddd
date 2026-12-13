@@ -1081,6 +1081,13 @@ export class App implements ToolHost {
       b.addEventListener("dragstart", (e) => {
         e.dataTransfer!.setData("text/yddd-recent", cmd);
         e.dataTransfer!.effectAllowed = "move";
+        // (a small drag image — just the icon, the label in the pro layout — not the whole button)
+        const ghost = document.createElement("div");
+        ghost.className = "recent-drag-ghost";
+        ghost.innerHTML = document.body.classList.contains("pro") ? `<span>${it.label}</span>` : ICONS[it.icon];
+        document.body.appendChild(ghost);
+        e.dataTransfer!.setDragImage(ghost, 8, 8);
+        window.setTimeout(() => ghost.remove(), 0);
         b.classList.add("dragging");
       });
       b.addEventListener("dragend", () => b.classList.remove("dragging"));
