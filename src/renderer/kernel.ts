@@ -2570,7 +2570,7 @@ function stretchPushPull(shape: Solid, moved: Face[], n: V3, distance: number): 
     split.SetNonDestructive(true);
     split.Build(keep(new oc.Message_ProgressRange()));
     if (split.HasErrors()) return null;
-    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid);
+    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => withoutInternalFaces(cast(x) as Solid));
     // Which side of the cuts a piece is: the middle of its edge ends' heights.
     const mid = (p: Solid) => { const hs = p.edges.flatMap((e) => [h(e.startPoint), h(e.endPoint)]); return (Math.min(...hs) + Math.max(...hs)) / 2; };
     const outer = pieces.filter((p) => mid(p) > top), inner = pieces.filter((p) => mid(p) < bottom), slab = pieces.filter((p) => mid(p) > bottom && mid(p) < top);
@@ -5114,7 +5114,7 @@ function splitSolid(shape: Solid, tool: Shape): Solid[] {
     split.SetNonDestructive(true);
     split.Build(keep(new oc.Message_ProgressRange()));
     if (split.HasErrors()) throw new Error("Emboss: the geometry kernel could not split the solid");
-    return [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid);
+    return [...iterTopo(split.Shape(), "solid")].map((x) => withoutInternalFaces(cast(x) as Solid));
   } finally {
     for (const o of tmp) {
       try {
@@ -8250,6 +8250,31 @@ export function extendStraight(path: Wire, d: number): Wire {
 }
 
 /** `shape` split by Scrape's surface: its pieces, largest first (one: the surface doesn't cut right through it). */
+/**
+ * A Splitter's piece without the parts of a tool that end inside it: kept in it as INTERNAL faces, fins on its edges
+ * (each such edge on 3 faces — valid to OpenCascade, but not a closed surface: porch901's Scrape left 5, its mesh open,
+ * Fillet as a mesh refused). As it was if it has none.
+ */
+function withoutInternalFaces(s: Solid): Solid {
+  const O = oc.TopAbs_Orientation;
+  const inner = (x: { Orientation(): unknown }) => x.Orientation() === O.TopAbs_INTERNAL || x.Orientation() === O.TopAbs_EXTERNAL;
+  if (![...iterTopo(s.wrapped, "face")].some((f) => inner(f as never))) return s;
+  const b = new oc.TopoDS_Builder(), solid = new oc.TopoDS_Solid();
+  b.MakeSolid(solid);
+  for (const sh of iterTopo(s.wrapped, "shell")) {
+    const shell = new oc.TopoDS_Shell();
+    b.MakeShell(shell);
+    let n = 0;
+    for (const f of iterTopo(sh as never, "face")) if (!inner(f as never)) b.Add(shell, f as never), n++;
+    if (n) b.Add(solid, shell);
+    shell.delete();
+  }
+  b.delete();
+  const out = cast(solid) as Solid;
+  solid.delete();
+  return out;
+}
+
 export function scrapeSplit(shape: Solid, surface: Shape): Solid[] {
   const [lo, hi] = shape.boundingBox.bounds, [slo, shi] = surface.boundingBox.bounds;
   if ([0, 1, 2].some((i) => shi[i] < lo[i] || slo[i] > hi[i])) return [shape];
@@ -8265,7 +8290,7 @@ export function scrapeSplit(shape: Solid, surface: Shape): Solid[] {
     split.SetNonDestructive(true);
     split.Build(keep(new oc.Message_ProgressRange()));
     if (split.HasErrors()) throw new Error("Scrape: the geometry kernel could not cut the solid");
-    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => cast(x) as Solid).map((p) => ({ p, v: solidVolume(p), ok: isValidShape(p) }));
+    const pieces = [...iterTopo(split.Shape(), "solid")].map((x) => withoutInternalFaces(cast(x) as Solid)).map((p) => ({ p, v: solidVolume(p), ok: isValidShape(p) }));
     // (a broken crumb — a blade's small wiggle against a face: under 0.1 % of the solid — dropped, not the whole cut:
     // the traced outline of a car seen from above, a mirror's bump in it, failed every time)
     const total = pieces.reduce((t, x) => t + Math.abs(x.v), 0);
@@ -8891,7 +8916,7 @@ function splitByPlaneOnce(shape: Solid, point: V3, normal: V3): { above: Solid |
     const tol = 1e-7 * R;
     const above: Solid[] = [], below: Solid[] = [];
     for (const x of iterTopo(split.Shape(), "solid")) {
-      const p = cast(x) as Solid;
+      const p = withoutInternalFaces(cast(x) as Solid);
       const ds = p.edges.flatMap((e) => [0, 0.5, 1].map((t) => dot3(sub3(e.pointAt(t).toTuple() as V3, point), n)));
       const top = Math.max(...ds), bottom = Math.min(...ds);
       if (top > tol && bottom < -tol) return null;
