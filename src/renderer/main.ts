@@ -6121,9 +6121,9 @@ export class App implements ToolHost {
   }
 
   /**
-   * Cut: the panel waits for what to cut (selected first, or clicked: solids / flat faces, in the view
-   * or the Bodies panel) and a line (a selected guide, or click a guide / an axis line), either order;
-   * once it has both it cuts by the plane through the line.
+   * Cut: what to cut is selected first (solids / flat faces — none: said, no panel; Shift+click in the view or the
+   * Bodies panel adds more), then the panel waits for a line (a selected guide, or click a guide / an axis line / a
+   * straight path); once it has both it cuts by the plane through the line.
    */
   /**
    * Cut by face: each solid split along the face (a face object — flat or curved: a Loft face, a scraped surface; it
@@ -6172,6 +6172,8 @@ export class App implements ToolHost {
     if (!ids.length && selPath === undefined && curved.length) {
       return this.toast(`Cut: a path can't be cut — sweep a profile along "${curved[0]!.name}" first (e.g. a spring), then cut the solid`, "error");
     }
+    // Nothing to cut selected: said, no panel — select the solid(s) / face(s) first, then C
+    if (!ids.length) return this.toast("Cut: select the solid(s) or face(s) to cut first, then Cut (C) — and click a guide line, an axis line or a straight path to cut along", "error");
     let line: CutLine | null = this.selGuide >= 0 ? this.selGuide : selPath !== undefined ? { path: selPath } : null;
     const bodyAt = (e: PointerEvent): number | null => this.viewport.pick(e.clientX, e.clientY, "body")?.body ?? null;
     // A guide line under the cursor, else a world axis line (X / Y / Z), else a straight path.
@@ -6291,7 +6293,7 @@ export class App implements ToolHost {
     const pickRows = (rows: number[]) => add(rows, rows.length > 1);
     this.outlinerPick = pickRows;
     showPanel();
-    this.hint("Cut: pick what to cut (solids / flat faces) and a guide line or axis line, in either order — a guide's plane runs straight across the face it was drawn on (off a flat face, e.g. on a sphere: along the line as seen when it was drawn); an axis' plane is the world plane through it that faces you most · Esc cancel");
+    this.hint("Cut: click a guide line, an axis line or a straight path to cut along (click another solid to add it) — a guide's plane runs straight across the face it was drawn on (off a flat face, e.g. on a sphere: along the line as seen when it was drawn); an axis' plane is the world plane through it that faces you most · Esc cancel");
   }
 
   /**
