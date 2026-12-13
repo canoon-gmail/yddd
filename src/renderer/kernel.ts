@@ -8045,12 +8045,28 @@ function smoothSpine(path: Wire): Wire | null {
 
 /** `reversed`: the profile starts from the path's last point, so its size runs from `endScale` there back to 1. */
 function sweepLoops(outer: Wire, holes: Wire[], spine: Wire, round: boolean, endScale = 1, reversed = false): Solid {
+  // (tapered along the pieces made one curve: heavy where straight pieces meet curved ones — the curve's bend jumps
+  // there, the fitted curve takes hundreds of control points, the surface swept along it more: test30's line, two
+  // curves, line at 65%: 55 s to mesh, its volume up to 8 % off — then along the pieces, as an untapered sweep)
+  const one = Math.abs(endScale - 1) > 1e-9 ? smoothSpine(spine) : null;
+  if (one) {
+    try {
+      const s = sweepLoopsOn(outer, holes, spine, one, round, endScale, reversed);
+      if (!s.faces.some(heavySpline)) return s;
+    } catch {
+      // (along the pieces, below)
+    }
+  }
+  return sweepLoopsOn(outer, holes, spine, spine, round, endScale, reversed);
+}
+
+/** sweepLoops along `spine` — tapered along `one`: the spine made one curve (smoothSpine), or the spine itself. */
+function sweepLoopsOn(outer: Wire, holes: Wire[], spine: Wire, one: Wire, round: boolean, endScale: number, reversed: boolean): Solid {
   const tapered = Math.abs(endScale - 1) > 1e-9;
   // Tapered along one freeform curve: along the curve itself, the size law even with its length — one smooth light
   // surface. (Along fitted arcs the size's slope kinks a little where two arcs meet — their bends differ — showing
   // as rings, and the surface pieces are heavy: 15 000+ triangles for a spout, not 600.)
   // Pieces meeting smoothly (a path of arcs): tapered, as one curve too.
-  const one = (tapered && smoothSpine(spine)) || spine;
   const raw = tapered && one.edges.length === 1 && one.edges[0].geomType !== "LINE" && one.edges[0].geomType !== "CIRCLE";
   const path = raw ? one : arcSpine(spine);
   const law = () => {
