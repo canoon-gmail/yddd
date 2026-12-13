@@ -11329,17 +11329,20 @@ export class App implements ToolHost {
   private olKeptHead: HTMLElement | null = null;
   private olKeptRows = new Map<Body, { row: HTMLElement; html: string }>();
 
-  /** Objects into Kept: out of the model (one undo step) — kept as they are, undo doesn't bring them back out. */
+  /** Objects copied into Kept: the model as it was (no undo step) — kept as they are, undo doesn't touch them. */
   private keepBodies(ids: number[]): void {
     const bodies = this.doc.bodies.filter((b) => ids.includes(b.id));
     if (!bodies.length) return;
-    if (!this.sketchGiveBack(bodies.map((b) => b.id), "kept")) return;
-    this.endInteractions();
-    this.kept.push(...bodies);
-    this.keptOpen = true;
-    this.setSelection(this.selection.filter((x) => !ids.includes(x.body)));
-    this.doc.commit(this.doc.bodies.filter((b) => !ids.includes(b.id)), `Keep: ${bodies.length > 1 ? `${bodies.length} objects` : bodies[0].name}`);
-    this.toast(`${bodies.length > 1 ? `${bodies.length} objects` : `"${bodies[0].name}"`} kept — undo as far as you like, then drag ${bodies.length > 1 ? "them" : "it"} out of Kept (or ↩) to put ${bodies.length > 1 ? "them" : "it"} back`);
+    // (copies, as Duplicate makes them — native bodies copied in the doc kernel: put back while the original is still
+    // in the model, they're two objects, not one shape twice)
+    void Promise.all(bodies.map((b) => (mn.goesNative(b.shape) ? mn.cloned(b.shape) : cloneShape(b.shape)))).then((shapes) => {
+      this.kept.push(...bodies.map((b, i) => withShape({ ...b, id: 0 }, shapes[i] as Geom) as Body));
+      this.keptOpen = true;
+      this.doc.dirty = true;
+      this.updateTitle();
+      this.renderOutliner();
+      this.toast(`${bodies.length > 1 ? `${bodies.length} objects` : `"${bodies[0].name}"`} copied to Kept — undo doesn't touch ${bodies.length > 1 ? "them" : "it"}; drag ${bodies.length > 1 ? "them" : "it"} out of Kept (or ↩) to put ${bodies.length > 1 ? "them" : "it"} back`);
+    }, (e) => this.fail(e));
   }
 
   /** Kept objects back into the model (one undo step: a group comes back whole, its name kept), selected — names kept if free. */
@@ -11388,7 +11391,7 @@ export class App implements ToolHost {
   /** Kept's header row in the Bodies panel (always there — the place to drop objects on). */
   private keptHeadRow(): HTMLElement {
     const head = (this.olKeptHead ??= Object.assign(document.createElement("div"), { className: "ol-group ol-kept ol-kept-head" }));
-    const html = `<button class="ol-caret" title="${this.keptOpen ? "Fold" : "Unfold"}">${this.keptOpen ? "▾" : "▸"}</button><span class="ol-name" title="Drag objects here to keep them out of the model — undo and redo don't touch them; drag them out again (or ↩) to put them back">Kept</span><span class="ol-count">${this.kept.length || ""}</span>`;
+    const html = `<button class="ol-caret" title="${this.keptOpen ? "Fold" : "Unfold"}">${this.keptOpen ? "▾" : "▸"}</button><span class="ol-name" title="Drag objects here to keep a copy of them, out of the model — undo and redo don't touch it; drag it out again (or ↩) to put it back">Kept</span><span class="ol-count">${this.kept.length || ""}</span>`;
     if (this.olHtml.get(head) !== html) {
       head.innerHTML = html;
       this.olHtml.set(head, html);
