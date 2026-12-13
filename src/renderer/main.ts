@@ -337,6 +337,23 @@ function shallowRound(crease: number, r: number): { width: number; wide: number 
   return { width: Math.round(width * 100) / 100, wide: s >= 2 ? Math.ceil(s) : Math.ceil(s * 10) / 10 };
 }
 
+/**
+ * The mouse wheel over a number field (op panels, tool panels): up / down by its step (Shift: ×10), kept within its
+ * min / max, then an "input" event as if typed. `read`: the field's value (op panels: "+10mm" and the like too).
+ */
+function wheelScrub(input: HTMLInputElement, read: (i: HTMLInputElement) => number = (i) => Number(i.value)): void {
+  input.addEventListener("wheel", (e) => {
+    const step = Number(input.step || input.dataset.step) * (e.shiftKey ? 10 : 1);
+    if (!(step > 0)) return; // (no step — "any": the wheel left to the page)
+    e.preventDefault();
+    let v = (read(input) || 0) + (e.deltaY < 0 ? step : -step);
+    if (input.min !== "") v = Math.max(Number(input.min), v);
+    if (input.max !== "") v = Math.min(Number(input.max), v);
+    input.value = fmt(v);
+    input.dispatchEvent(new Event("input", { bubbles: true })); // (as if typed: previews, and ops listening see it)
+  });
+}
+
 /** The last custom colours applied (not the presets), newest first — the colour pop-up's Recent row. */
 const RECENT_COLORS_KEY = "yddd.recentColors";
 const RECENT_COLORS_MAX = 10;
@@ -2153,7 +2170,12 @@ export class App implements ToolHost {
     panel.querySelector("button")!.addEventListener("click", () => onButton());
     this.viewport.canvas.parentElement!.appendChild(panel);
     const body = panel.querySelector<HTMLElement>(".tp-body")!;
-    return { body, set: (html) => void (body.innerHTML = html), remove: () => panel.remove() };
+    // (its number fields: the mouse wheel over one steps it, as an op panel's)
+    const set = (html: string) => {
+      body.innerHTML = html;
+      body.querySelectorAll<HTMLInputElement>('input[type="number"]').forEach((i) => wheelScrub(i));
+    };
+    return { body, set, remove: () => panel.remove() };
   }
 
   // ================================================================ parametric operations (panel + live preview)
@@ -2254,16 +2276,7 @@ export class App implements ToolHost {
           this.cancelOp();
         }
       });
-      if (input instanceof HTMLInputElement && (input.type === "number" || input.dataset.mm)) input.addEventListener("wheel", (e) => {
-        e.preventDefault();
-        const step = Number(input.step || input.dataset.step) * (e.shiftKey ? 10 : 1);
-        // (kept within the field's min / max)
-        let v = (this.opNum(input) || 0) + (e.deltaY < 0 ? step : -step);
-        if (input.min !== "") v = Math.max(Number(input.min), v);
-        if (input.max !== "") v = Math.min(Number(input.max), v);
-        input.value = fmt(v);
-        input.dispatchEvent(new Event("input", { bubbles: true })); // (as if typed: previews, and ops listening see it)
-      });
+      if (input instanceof HTMLInputElement && (input.type === "number" || input.dataset.mm)) wheelScrub(input, (i) => this.opNum(i));
     }
     greyOut();
     this.hover = null;
@@ -4061,8 +4074,8 @@ export class App implements ToolHost {
     let pending: PointerEvent | null = null, queued = false, lastAt: { point: V3; normal: V3 } | null = null;
     const panel = this.toolPanel("Sand", { label: "Done", primary: true }, () => this.endTool());
     panel.set(
-      `<label>Size (radius, mm) <input type="number" data-k="r" step="0.5" min="0.2" value="${st.r}"></label>` +
-        `<label>Strength (1–10) <input type="number" data-k="s" step="1" min="1" max="10" value="${st.s}"></label>` +
+      `<label class="tp-field">Size (radius, mm)<input type="number" data-k="r" step="0.5" min="0.2" value="${st.r}" title="Mouse wheel: ±0.5 (Shift: ±5) · [ / ] in the view"></label>` +
+        `<label class="tp-field">Strength (1–10)<input type="number" data-k="s" step="1" min="1" max="10" value="${st.s}" title="Mouse wheel: ±1"></label>` +
         (isPro() ? "" : `<div class="tp-tip">Drag over a mesh: it's sanded under the circle — notches and jagged bits smoothed away.</div><div class="tp-tip">[ / ] smaller / bigger · each stroke one Undo · Esc done</div>`),
     );
     const showBrush = () => this.viewport.showBrush(lastAt ? { ...lastAt, r: st.r } : null);
