@@ -3222,7 +3222,7 @@ export class App implements ToolHost {
     if (nativeBodies() && paths.length === 2 && bodies.some((b) => mn.goesNative(b.shape))) {
       const others = bodies.filter((b) => b.kind !== "path"), version = this.doc.version;
       const refuse = () => this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
-      if (!others.length || others.some((b) => b.kind !== "face" || !isBrep(b) || (b.shape as Shape).faces.length !== 1)) return refuse();
+      if (!others.length || others.some((b) => b.kind !== "face" || !isBrep(b) || mn.faceCount(b.shape as Shape) !== 1)) return refuse();
       void mp.fitted(others.map((b) => b.shape as Shape), [paths[0].shape as Wire, paths[1].shape as Wire]).then(({ kinds, made }) => {
         if (this.doc.version !== version) return;
         if (kinds.some((k) => !k)) return refuse();
