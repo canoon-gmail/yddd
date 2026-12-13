@@ -846,6 +846,9 @@ export class SketchTool implements Tool {
   private bridge: { item: Item; c: P; r: number }[] = [];
   private bridgeSide = 1;
   private bridgeCache: { key: string; res: BridgeRes } | null = null;
+  /** The last bridge outline that came, and its picks (all of bridgeResult's key but the radius): drawn while the next
+   *  radius is still coming from the native kernel — the bare circles shown in between flickered on every wheel step. */
+  private bridgeShown: { pick: string; res: BridgeRes } | null = null;
   /** Disposed: native kernel results coming in after it are dropped. */
   private gone = false;
   /** Fillet: the radius handle — under the cursor, being dragged. */
@@ -2781,7 +2784,8 @@ export class SketchTool implements Tool {
   private bridgeResult(): BridgeRes {
     const [p1, p2] = this.bridge;
     const line = this.bridgeFixed ? this.bridgeLine : null;
-    const key = `${this.version}:${p1.item.i}:${p1.c}:${p1.r}:${p2.item.i}:${p2.c}:${p2.r}:${this.bridgeSide}:${roundR}:${line}`;
+    const pick = this.bridgePick();
+    const key = `${pick}:${roundR}`;
     if (this.bridgeCache?.key === key) return this.bridgeCache.res;
     const res = ((): BridgeRes => {
       const bc = bridgeCircle(p1.c, p1.r, p2.c, p2.r, roundR, this.bridgeSide);
@@ -2811,6 +2815,7 @@ export class SketchTool implements Tool {
           .then((r) => {
             if (this.gone || this.bridgeCache?.key !== key || !("wait" in this.bridgeCache.res)) return;
             this.bridgeCache = { key, res: r };
+            if ("loops" in r) this.bridgeShown = { pick, res: r };
             this.update();
           })
           .catch((e) => console.warn(`[sketch] bridge: ${words(e)}`))
@@ -2824,7 +2829,22 @@ export class SketchTool implements Tool {
       }
     })();
     this.bridgeCache = { key, res };
+    if ("loops" in res) this.bridgeShown = { pick, res };
     return res;
+  }
+
+  /** What the preview draws of the bridge: bridgeResult — or, while that's still coming, the last outline that came for
+   *  the same picks (another radius), so the preview doesn't drop back to the bare circles in between. */
+  private bridgePreview(): BridgeRes {
+    const res = this.bridgeResult();
+    return "wait" in res && this.bridgeShown?.pick === this.bridgePick() ? this.bridgeShown.res : res;
+  }
+
+  /** The bridge's picks as a key: the sketch's version, the two circles, the side, a straight side curved in. */
+  private bridgePick(): string {
+    const [p1, p2] = this.bridge;
+    const line = this.bridgeFixed ? this.bridgeLine : null;
+    return `${this.version}:${p1.item.i}:${p1.c}:${p1.r}:${p2.item.i}:${p2.c}:${p2.r}:${this.bridgeSide}:${line}`;
   }
 
   /** Done with two circles picked: the bridge put in (one undo step); Fillet stays on for more. */
@@ -4264,7 +4284,7 @@ export class SketchTool implements Tool {
       return true;
     };
     // (a bridge being previewed: the outlines it replaces left out — its result is drawn in their place)
-    const bp = this.mode === "round" && this.bridge.length === 2 ? this.bridgeResult() : null;
+    const bp = this.mode === "round" && this.bridge.length === 2 ? this.bridgePreview() : null;
     const dropped = new Set(bp && "loops" in bp ? bp.members.map((i) => this.loops[i]) : []);
     const merged = new Set<number>();
     for (const g of new Set(this.loops.filter((l) => !dropped.has(l)).map((l) => l.g).filter((x): x is number => x !== undefined))) if (groupObj(g, this.mats.fill, this.mats.line)) merged.add(g);
@@ -4479,7 +4499,7 @@ export class SketchTool implements Tool {
       if (rh) for (const j of rh.at) dot(this.segsOf(rh.item).segs[j].b);
       // Bridge: the picked circles lit, the circle under the cursor too; both picked: the outline it would make
       const ring = (c: P, r: number) => lines(Array.from({ length: 72 }, (_, i) => [c[0] + r * Math.cos((i * TAU) / 72), c[1] + r * Math.sin((i * TAU) / 72)] as P), this.mats.sel, true);
-      const res = this.bridge.length === 2 ? this.bridgeResult() : null;
+      const res = this.bridge.length === 2 ? this.bridgePreview() : null;
       if (!res || !("loops" in res)) for (const b of this.bridge) ring(b.c, b.r); // (a bridge shown: its outline instead)
       if (rh?.circ && this.bridge.length < 2) ring(rh.circ.c, rh.circ.r);
       if (res && !("wait" in res)) {
