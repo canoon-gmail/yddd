@@ -538,6 +538,7 @@ export class App implements ToolHost {
     this.buildCornerTools();
     this.renderRecent();
     $("recent").addEventListener("contextmenu", (e) => this.recentMenu(e));
+    $("bodies-title").addEventListener("contextmenu", (e) => this.bodiesMenu(e));
     $("props").addEventListener("click", (e) => {
       const cmd = ((e.target as HTMLElement).closest?.(".tip-job") as HTMLElement | null)?.dataset.cmd;
       if (cmd) this.run(cmd);
@@ -1032,6 +1033,44 @@ export class App implements ToolHost {
     if (cmd) items.push({ label: `Remove ${RECENT_ITEMS.get(cmd)?.label ?? "it"}`, act: () => this.clearRecent(cmd) });
     items.push({ label: "Clear recent", act: () => this.clearRecent() });
     this.popupMenu("Recent", items, e.clientX, e.clientY);
+  }
+
+  /**
+   * The Bodies panel title's menu: every group folded (unfolded when all are), all the paths / all the pictures hidden
+   * (shown when all are) — as their group rows' carets and eyes, for all of them at once.
+   */
+  private bodiesMenu(e: MouseEvent): void {
+    e.preventDefault();
+    const groups = new Set(this.doc.bodies.map((b) => this.olGroupOf(b)).filter((g): g is string => g !== undefined));
+    const items: { label: string; act: () => void }[] = [];
+    if (groups.size || this.kept.length) {
+      const allShut = [...groups].every((g) => this.olCollapsed.has(g)) && (!this.kept.length || !this.keptOpen);
+      items.push({
+        label: allShut ? "Expand groups" : "Collapse groups",
+        act: () => {
+          for (const g of groups) allShut ? this.olCollapsed.delete(g) : this.olCollapsed.add(g);
+          if (this.kept.length) this.keptOpen = allShut;
+          this.renderOutliner();
+        },
+      });
+    }
+    const hideAll = (what: string, ms: Body[]) => {
+      if (!ms.length) return;
+      const hide = ms.some((b) => !this.hidden.has(b.id));
+      items.push({
+        label: `${hide ? "Hide" : "Show"} all ${what}`,
+        act: () => {
+          if (hide && !this.sketchGiveBack(ms.map((b) => b.id), "hidden")) return;
+          for (const b of ms) hide ? this.hidden.add(b.id) : this.hidden.delete(b.id);
+          this.showHidden();
+          this.renderOutliner();
+        },
+      });
+    };
+    hideAll("paths", this.doc.bodies.filter((b) => b.kind === "path"));
+    hideAll("pictures", this.doc.bodies.filter((b) => b.picture));
+    if (!items.length) return;
+    this.popupMenu("Bodies", items, e.clientX, e.clientY);
   }
 
   /** A small pop-up menu at (x, y) (like the view menu): a click picks an item; a click elsewhere or a key closes it. */
@@ -2148,7 +2187,7 @@ export class App implements ToolHost {
     this.tool = tool;
     this.viewport.canvas.style.cursor = tool instanceof GuideTool ? TAPE_CURSOR : tool instanceof MeasureTool ? MEASURE_CURSOR : tool instanceof DivideFaceTool ? KNIFE_CURSOR : "crosshair";
     this.renderToolbarState();
-    if (tool instanceof SketchTool) this.renderOutliner(); // (just its face objects and paths meanwhile)
+    if (tool instanceof SketchTool) this.renderOutliner(); // (Kept not listed meanwhile)
   }
 
   private endTool(): void {
@@ -11737,9 +11776,10 @@ export class App implements ToolHost {
     const selected = new Set(this.selection.map((s) => s.body));
     const guideGroups = new Map<string, number>();
     for (const g of this.doc.guides) if (g.group !== undefined) guideGroups.set(g.group, (guideGroups.get(g.group) ?? 0) + 1);
-    // (while sketching: just the face objects and paths — what a sketch makes and edits; a group with none: not shown)
+    // (while sketching: every object too — solids' eyes / locks at hand to see the sketch past them; only face objects
+    // and paths drag onto the sketch, dropIntoSketch; Kept not shown)
     const sketching = this.tool instanceof SketchTool;
-    const listed = sketching ? this.doc.bodies.filter((b) => b.kind === "face" || b.kind === "path") : this.doc.bodies;
+    const listed = this.doc.bodies;
     if (sketching && !listed.length && !guideGroups.size) {
       this.olRows.clear();
       this.olGroups.clear();
