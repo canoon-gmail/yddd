@@ -2237,7 +2237,9 @@ export class Viewport {
     // (what's in front, leaving out the excluded bodies — e.g. the one being moved — so points hidden
     // behind the rest still don't count; in X-ray nothing is hidden: points behind show, so they snap)
     const faceHit = this.xray ? null : this.raycastFaces(cx, cy, undefined, exclude, true);
-    const cands: { score: number; view: BodyView; i: number }[] = [];
+    // (each with its snaps: snapsOf doesn't keep them on the view while the body's exact edges are still coming —
+    // `early` — so v.snaps can be undefined here: thousands of uncaught errors on a Move drag's pointer moves)
+    const cands: { score: number; view: BodyView; s: NonNullable<BodyView["snaps"]>; i: number }[] = [];
     const p = new THREE.Vector3();
     for (const [id, v] of this.views) {
       if (!this.snappable(v) || exclude?.has(id) || this.awayFrom(v, px, py, SNAP_PX)) continue;
@@ -2264,15 +2266,15 @@ export class Viewport {
           p.fromArray(s.pts, i * 3);
           if (this.behind(this.camera.position.distanceTo(p), faceHit.distance)) continue;
         }
-        cands.push({ score, view: v, i });
+        cands.push({ score, view: v, s, i });
       }
     }
     // The best one the eye can see: also behind a solid that isn't under the cursor (the cursor just off
     // its outline) — the hovered body's inner centres excepted, as above.
     cands.sort((a, b) => a.score - b.score);
     const best = cands.find((c) => {
-      if (faceHit && c.view.snaps!.inner[c.i] && faceHit.view === c.view) return true;
-      return !this.hiddenFrom(p.fromArray(c.view.snaps!.pts, c.i * 3), exclude);
+      if (faceHit && c.s.inner[c.i] && faceHit.view === c.view) return true;
+      return !this.hiddenFrom(p.fromArray(c.s.pts, c.i * 3), exclude);
     }) ?? null;
     // Where guides cross (each other or an axis): like a corner. The middle of a short guide (drawn between two points or
     // beside an edge — not one along an axis, see AXIS_GUIDE_HALF): like an edge's middle.
@@ -2335,7 +2337,7 @@ export class Viewport {
       }
       return ax && { point: ax.point, kind: ax.kind, dir: ax.dir };
     }
-    const s = best.view.snaps!;
+    const s = best.s;
     return { point: new THREE.Vector3().fromArray(s.pts, best.i * 3), kind: SNAP_KINDS[s.kinds[best.i]] };
   }
 

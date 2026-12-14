@@ -12230,9 +12230,13 @@ export class App implements ToolHost {
           const nat = isBrep(b) ? mn.nativeFacts(b.shape, () => this.selection === sel && this.renderProps(), isAnalytic) : null;
           const analytic = isBrep(b) && isAnalytic(nat ? nat.types : b.shape.faces.map((f) => f.geomType));
           const drawn = analytic && !(nat && !nat.box) ? null : this.viewport.drawnBox(b.id)?.getSize(new THREE.Vector3());
-          const [w, d, h] = drawn ? drawn.toArray() : nat?.box ? [0, 1, 2].map((k) => nat.box![1][k] - nat.box![0][k]) : boundingSize(b.shape);
+          // (a native body neither drawn yet nor its box in — one just back from Kept, a hidden one: its box asked of the
+          // doc kernel, "…" till it comes; boundingSize would read a replicad copy — the old WASM kernel loaded, and
+          // thrown "loading now" meanwhile)
+          const natBox = drawn || !nat || !isBrep(b) ? null : nat.box ?? mn.nativeFacts(b.shape, () => this.selection === sel && this.renderProps(), () => true)?.box ?? null;
+          const size = drawn ? drawn.toArray() : natBox ? [0, 1, 2].map((k) => natBox[1][k] - natBox[0][k]) : nat ? null : boundingSize(b.shape);
           rows.unshift(["Name", escapeHtml(b.name)], ["Type", b.kind === "face" ? "Flat face" : b.kind === "mesh" ? "Mesh (STL)" : "Solid"]);
-          rows.push(["Size", `${fmt(w)} × ${fmt(d)} × ${fmt(h)}`]);
+          rows.push(["Size", size ? size.map((x) => fmt(x)).join(" × ") : "…"]);
           if (b.kind === "mesh") rows.push(["Triangles", b.shape.triangleCount.toLocaleString()]);
           else if (b.kind === "path") rows.push(["Lines / arcs", String(b.shape.edges.length)]);
           else if (nat) rows.push(["Faces", String(nat.faces)], ["Edges", String(nat.edges)]);
