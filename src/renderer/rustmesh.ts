@@ -83,21 +83,30 @@ const triCross = (P: ArrayLike<number>, i: number): V3 => {
   return [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
 };
 
-/** The face's unit normal if it's flat (all its triangles facing the same way), else null. */
+/**
+ * The face's unit normal if it's flat (its triangles facing the same way), else null. Slivers of next to no area
+ * (under 1e-9 of the face's largest triangle) left out of the check: their direction is float32 noise — test33's Solid
+ * 55 made a mesh (Fine) had 3 such in its flat side, 87–88° off, and Shell went the slow way (9.9 s, not ~0.3 s).
+ */
 function flatNormal(m: RawMesh, faces: Uint32Array, face: number): V3 | null {
   const P = m.positions;
-  let n: V3 = [0, 0, 0], first: V3 | null = null;
+  let n: V3 = [0, 0, 0], big = 0;
+  for (let t = 0; t < faces.length; t++) {
+    if (faces[t] !== face) continue;
+    const c = triCross(P, t * 9);
+    n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]];
+    big = Math.max(big, Math.hypot(...c));
+  }
+  const ln = Math.hypot(...n);
+  if (!(ln > 0) || !(big > 0)) return null;
+  const u: V3 = [n[0] / ln, n[1] / ln, n[2] / ln];
   for (let t = 0; t < faces.length; t++) {
     if (faces[t] !== face) continue;
     const c = triCross(P, t * 9), l = Math.hypot(...c);
-    if (!(l > 0)) continue;
-    const d: V3 = [c[0] / l, c[1] / l, c[2] / l];
-    if (first && first[0] * d[0] + first[1] * d[1] + first[2] * d[2] < 0.9998) return null;
-    first ??= d;
-    n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]];
+    if (!(l > big * 1e-9)) continue;
+    if ((c[0] * u[0] + c[1] * u[1] + c[2] * u[2]) / l < 0.9998) return null;
   }
-  const l = Math.hypot(...n);
-  return first && l > 0 ? [n[0] / l, n[1] / l, n[2] / l] : null;
+  return u;
 }
 
 const trianglesOf = (faces: Uint32Array, face: number) => {
