@@ -3555,6 +3555,27 @@ export function curvedFaceCenter(face: Face): V3 | null {
   }
 }
 
+/**
+ * A whole-turn cylindrical face's centre: the middle of its axis between the face's ends (a cylinder's, a round hole's
+ * — a snap point); null for part of one (a rounded corner) or another kind of face. (rustocc geom::cylinder_center)
+ */
+export function cylinderCenter(face: Face): V3 | null {
+  if (face.geomType !== "CYLINDRE") return null;
+  const ad = new oc.BRepAdaptor_Surface(face.wrapped, true);
+  try {
+    if (ad.LastUParameter() - ad.FirstUParameter() < 2 * Math.PI - 1e-6) return null;
+    const cyl = ad.Cylinder(), ax = cyl.Position(), loc = ax.Location(), dir = ax.Direction();
+    const m = (ad.FirstVParameter() + ad.LastVParameter()) / 2;
+    const c: V3 = [loc.X() + dir.X() * m, loc.Y() + dir.Y() * m, loc.Z() + dir.Z() * m];
+    for (const o of [dir, loc, ax, cyl]) o.delete();
+    return c;
+  } catch {
+    return null;
+  } finally {
+    ad.delete();
+  }
+}
+
 /** Flat polygon `base` swept along `v`. */
 function prism(base: V3[], v: V3): Shape3D {
   let f = makeFace(polyWire(base));

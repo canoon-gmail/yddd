@@ -16,7 +16,7 @@ import type { Body, Dimension, Look } from "./document";
 import { deg, num } from "./format";
 import { ICONS } from "./icons";
 import { faceTessellation, meshHasFaces, type MeshTessellation } from "./meshops";
-import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
+import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, cylinderCenter, nearestOnEdge, rigidSource, movedIds, isMesh, needsBackgroundMesh, nearSmoothEdgeIds, standInTessellation, type Geom, type Shape, type Tessellation, TriMesh, type V3 } from "./kernel";
 import { imageUrl } from "./picture";
 import { twinView } from "./kernelClient";
 import { isNShape } from "./mainNative";
@@ -2168,9 +2168,10 @@ export class Viewport {
         if (N[k * 3] * N[v0 * 3] + N[k * 3 + 1] * N[v0 * 3 + 1] + N[k * 3 + 2] * N[v0 * 3 + 2] < 0.9999) planar = false;
       }
       if (!planar) {
-        // Sphere / torus: its centre (inside the body).
+        // Sphere / torus: its centre; a whole cylinder (a rod, a round hole): the middle of its axis (inside the body).
         const fc = exactFaces.get(v.faceIds[f]);
-        const c = fc && (isFaceRef(fc) ? fc.curvedCenter : curvedFaceCenter(fc as unknown as Parameters<typeof curvedFaceCenter>[0]));
+        const rf = fc as unknown as Parameters<typeof curvedFaceCenter>[0];
+        const c = fc && (isFaceRef(fc) ? fc.curvedCenter : (curvedFaceCenter(rf) ?? cylinderCenter(rf)));
         if (c) add(c[0], c[1], c[2], 1, 1);
         continue;
       }

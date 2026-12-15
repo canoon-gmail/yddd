@@ -31,7 +31,7 @@ export interface FaceFacts {
   area?: number;
   /** curved faces: kernel.ts faceAxis — [point, normal] at the middle of its UV range */
   axis?: [V3, V3];
-  /** spheres / tori: kernel.ts curvedFaceCenter */
+  /** spheres / tori: kernel.ts curvedFaceCenter; whole-turn cylinders: cylinderCenter (the middle of the axis) */
   curvedCenter?: V3;
   /** planes: kernel.ts planarFaceFrame */
   frame?: Frame;
