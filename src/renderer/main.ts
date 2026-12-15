@@ -1729,7 +1729,7 @@ export class App implements ToolHost {
         return;
       }
       this.updateCoords(e);
-      if (this.boxFrom && e.buttons & (this.boxFrom.button === 2 ? 2 : 1)) return this.dragBox(e);
+      if (this.boxFrom && e.buttons & 1) return this.dragBox(e);
       if (this.op) {
         const op = this.op;
         if (op.spec.hover && !this.opHoverQueued) {
@@ -1754,9 +1754,6 @@ export class App implements ToolHost {
         this.tool?.rightDown?.(e);
         const toolTakes = !!this.tool?.rightClick;
         this.rightDownAt = (this.tool && !toolTakes) || this.op || this.viewport.gizmoHot ? null : { x: e.clientX, y: e.clientY };
-        // Edge mode: a right drag is a selection box too (a right click still opens the menu — see pointerup)
-        const g = dragGesture(e);
-        if (this.mode === "edge" && this.rightDownAt && !this.tool && !(g && navAction(this.viewport.nav, g))) this.boxFrom = { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null, button: 2 };
         return;
       }
       if (e.button !== 0 || e.altKey) return; // Alt + drag orbits the view
@@ -1776,11 +1773,11 @@ export class App implements ToolHost {
       this.downAt = { x: e.clientX, y: e.clientY };
       // (a drag from here: a selection box — in Solid mode, Edge mode for paths, Face mode for faces; not a view-moving drag such as Shift + drag)
       const g = dragGesture(e);
-      this.boxFrom = (this.mode === "body" || this.mode === "edge" || this.mode === "face") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null, button: 0 } : null;
+      this.boxFrom = (this.mode === "body" || this.mode === "edge" || this.mode === "face") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
     });
     // (let go anywhere — off the view too: the box selects)
     window.addEventListener("pointerup", (e) => {
-      if (this.boxFrom && e.button === this.boxFrom.button) this.endBox(e);
+      if (e.button === 0 && this.boxFrom) this.endBox(e);
     });
     c.addEventListener("pointerup", (e) => {
       if (e.button === 2) {
@@ -2082,8 +2079,8 @@ export class App implements ToolHost {
     window.addEventListener("pointerdown", onDown, true);
   }
 
-  /** A left drag in Solid / Edge / Face mode from empty space or an object (no tool / panel) — or a right drag in Edge mode (`button` 2): the selection box being dragged. */
-  private boxFrom: { x: number; y: number; add: boolean; el: HTMLElement | null; button: 0 | 2 } | null = null;
+  /** A left drag in Solid / Edge mode from empty space or an object (no tool / panel): the selection box being dragged. */
+  private boxFrom: { x: number; y: number; add: boolean; el: HTMLElement | null } | null = null;
 
   /**
    * Box selection: left to right — a window (blue, solid): what's wholly inside; right to left — a crossing (green,
