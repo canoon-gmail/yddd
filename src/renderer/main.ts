@@ -5524,14 +5524,15 @@ export class App implements ToolHost {
 
   /**
    * Scrape (no key yet — the corner tools, the / list): like a clay loop tool. The selected path is the blade; the panel
-   * waits for a click on another path, the route (two paths selected: the first the blade, the second the route). The
+   * waits for a click on another path, the route (two paths selected: the first the blade, the second the route) — or on
+   * the X / Y / Z axis line: the blade slid straight along that axis right through every solid (see axisRoute). The
    * blade is slid along the route without turning, from where it lies, and each solid it cuts right through is split
    * there — the largest piece kept, the rest taken away. Before Apply each path turns with its own rotate gizmo (about its
    * middle), the cut following — while a gizmo is dragged, a draft: the paths turned and the blade's surface shown, no
    * cut (a big solid's split can take seconds); the exact cut once let go, and always on Apply. Apply: one undo step — the
    * paths stay, turned as shown.
    */
-  private opScrape(bladeId?: number, routeId: number | null = null): void {
+  private opScrape(bladeId?: number, routeId: number | null = null, axis = -1): void {
     if (bladeId === undefined) {
       const paths = [...new Set(this.selection.map((x) => x.body))].filter((id) => this.doc.get(id)?.kind === "path");
       if (!paths.length) return this.toast("Scrape: select the blade first — a path (then click the path to slide it along)", "error");
@@ -5542,11 +5543,29 @@ export class App implements ToolHost {
     if (!blade || blade.kind !== "path") return;
     const middle = (w: Wire): V3 => { const [lo, hi] = w.boundingBox.bounds; return [0, 1, 2].map((i) => (lo[i] + hi[i]) / 2) as V3; };
     const bladeAt = middle(blade.shape as Wire), routeAt = route ? middle(route.shape as Wire) : null;
+    const onAxis = !route && axis >= 0, AXIS = ["X", "Y", "Z"];
+    /**
+     * The X / Y / Z axis as the route: a line along it from before every solid's box (as drawn) to past it, through the
+     * blade's middle, and the move taking the blade back to the line's start — the blade is slid from where it lies, so
+     * from there it sweeps right through them all.
+     */
+    const axisRoute = (solids: { id: number }[]): { from: V3; to: V3; back: V3 } => {
+      let lo = Infinity, hi = -Infinity;
+      for (const b of solids) {
+        const bx = this.viewport.drawnBox(b.id);
+        if (bx) [lo, hi] = [Math.min(lo, bx.min.getComponent(axis)), Math.max(hi, bx.max.getComponent(axis))];
+      }
+      if (!(hi > lo)) [lo, hi] = [bladeAt[axis] - 50, bladeAt[axis] + 50];
+      const m = Math.max(5, 0.05 * (hi - lo));
+      const at = (x: number) => bladeAt.map((c, i) => (i === axis ? x : c)) as V3;
+      return { from: at(lo - m), to: at(hi + m), back: [0, 1, 2].map((i) => (i === axis ? lo - m - bladeAt[axis] : 0)) as V3 };
+    };
     /** A path turned by its gizmo (hidden fields: axis x / y / z, degrees). */
     const turned = (w: Wire, at: V3, v: Record<string, number>, k: "b" | "r"): Wire =>
       v[k + "a"] ? rotateShape(w, v[k + "a"], at, [v[k + "x"], v[k + "y"], v[k + "z"]]) : w;
     const todo = "click the path to slide the blade along (the route)";
-    const take = (id: number | undefined) => {
+    const take = (id: number | undefined, k = -1) => {
+      if (id === undefined && k >= 0) return this.opScrape(bladeId, null, k);
       const b = id === undefined ? undefined : this.doc.get(id);
       if (!b) return;
       if (b.kind !== "path") return this.toast("Scrape: the route must be a path", "error");
@@ -5558,8 +5577,8 @@ export class App implements ToolHost {
     const spec: OpSpec = {
       title: "Scrape",
       label: "Scrape",
-      note: `Blade: ${blade.name}<br>Route: ${route ? route.name : "— click a path"}${route ? `<br><span class="op-help">Turn either with its gizmo — the cut follows</span>` : ""}`,
-      hint: `Scrape: ${route ? "drag a gizmo's ring to turn the blade or the route (Ctrl: free / 5° steps) · click another path to change the route · Enter apply · " : `${todo} · `}Esc cancel`,
+      note: `Blade: ${blade.name}<br>Route: ${route ? route.name : onAxis ? `the ${AXIS[axis]} axis — straight through` : "— click a path or the X / Y / Z axis line"}${route ? `<br><span class="op-help">Turn either with its gizmo — the cut follows</span>` : onAxis ? `<br><span class="op-help">Turn the blade with its gizmo — the cut follows</span>` : ""}`,
+      hint: `Scrape: ${route || onAxis ? `drag a gizmo's ring to turn the blade${route ? " or the route" : ""} (Ctrl: free / 5° steps) · click another path or an axis line to change the route · Enter apply · ` : `${todo} · `}Esc cancel`,
       fields: [
         // (the other way round: the biggest piece taken away, the rest kept — scraping a small part off to keep it)
         { key: "big", label: "Remove the bigger part (keep the smaller)", value: 0, type: "checkbox" },
@@ -5567,23 +5586,31 @@ export class App implements ToolHost {
       ],
       // (kernel=native: in the doc kernel — the draft's surface, the cut (calls_main.rs scrapeCut); latest values win)
       computeAsync: !nativeBodies() ? undefined : async (v) => {
-        if (!route) throw new OpWaiting(todo);
+        if (!route && !onAxis) throw new OpWaiting(todo);
         // (the paths turned in the doc kernel too: native paths)
         const turnedN = async (w: Wire, at: V3, k: "b" | "r"): Promise<Wire> =>
           !v[k + "a"] ? w : mn.goesNative(w) ? ((await mn.transformed(w as unknown as Shape, [{ type: "rotate", angleDeg: v[k + "a"], center: at, axis: [v[k + "x"], v[k + "y"], v[k + "z"]] }])) as unknown as Wire) : turned(w, at, v, k);
-        const [bw, rw] = await Promise.all([turnedN(blade.shape as Wire, bladeAt, "b"), turnedN(route.shape as Wire, routeAt!, "r")]);
+        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
+        const bw = await turnedN(blade.shape as Wire, bladeAt, "b");
+        // (an axis: a line along it, the blade moved back to its start — natively when it's a native path)
+        let rw: Wire, sw = bw;
+        if (route) rw = await turnedN(route.shape as Wire, routeAt!, "r");
+        else {
+          const r = axisRoute(solids);
+          rw = mn.goesNative(bw) ? await mp.lineWireNative(r.from, r.to) : lineWire(r.from, r.to);
+          sw = mn.goesNative(bw) ? ((await mn.transformed(bw as unknown as Shape, [{ type: "translate", vector: r.back }])) as unknown as Wire) : translateShape(bw, r.back);
+        }
         if (v.draft) {
-          const ghost = new Map<number, Shape>([[-1, await ms.scrapeSurfaced(bw, rw)]]);
+          const ghost = new Map<number, Shape>([[-1, await ms.scrapeSurfaced(sw, rw)]]);
           if (v.ba) ghost.set(blade.id, bw as unknown as Shape);
-          if (v.ra) ghost.set(route.id, rw as unknown as Shape);
+          if (v.ra && route) ghost.set(route.id, rw as unknown as Shape);
           return this.nativeOutcome({ ghost, commitAsync: async () => (await spec.computeAsync!({ ...v, draft: 0 })).commitAsync!() });
         }
-        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
-        const got = await ms.scraped(bw, rw, solids.map((b) => b.shape as Shape), !!v.big, false);
+        const got = await ms.scraped(sw, rw, solids.map((b) => b.shape as Shape), !!v.big, false);
         if (!got.cuts.length) throw new Error(nothingCut);
         const shapes = new Map<number, Geom>(got.cuts.map((c) => [solids[c.i].id, c.first]));
         if (v.ba) shapes.set(blade.id, bw);
-        if (v.ra) shapes.set(route.id, rw);
+        if (v.ra && route) shapes.set(route.id, rw);
         const more = got.cuts.flatMap((c) => c.more.map((p) => ({ id: solids[c.i].id, p })));
         const cutIds = got.cuts.map((c) => solids[c.i].id);
         let k = -2;
@@ -5606,17 +5633,19 @@ export class App implements ToolHost {
         });
       },
       compute: (v) => {
-        if (!route) throw new OpWaiting(todo);
-        const bw = turned(blade.shape as Wire, bladeAt, v, "b"), rw = turned(route.shape as Wire, routeAt!, v, "r");
-        const surface = scrapeSurface(bw, rw);
+        if (!route && !onAxis) throw new OpWaiting(todo);
+        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
+        const bw = turned(blade.shape as Wire, bladeAt, v, "b");
+        const ar = route ? null : axisRoute(solids);
+        const rw = route ? turned(route.shape as Wire, routeAt!, v, "r") : lineWire(ar!.from, ar!.to), sw = ar ? translateShape(bw, ar.back) : bw;
+        const surface = scrapeSurface(sw, rw);
         if (v.draft) {
           // (a gizmo being dragged: the turned paths and the blade's surface — the cut once it's let go; Apply: exact)
           const ghost = new Map<number, Shape>([[-1, surface]]);
           if (v.ba) ghost.set(blade.id, bw as unknown as Shape);
-          if (v.ra) ghost.set(route.id, rw as unknown as Shape);
+          if (v.ra && route) ghost.set(route.id, rw as unknown as Shape);
           return { ghost, commit: () => spec.compute({ ...v, draft: 0 }).commit() };
         }
-        const solids = this.doc.bodies.filter((b): b is ShapeBody => b.kind === "solid" && isBrep(b) && !b.locked && !this.hidden.has(b.id));
         /** Each solid cut: the piece it becomes — the biggest, or (Remove the bigger part) the next — and any others kept, as new solids. */
         const extra = new Map<number, Solid[]>();
         const cutBy = (sf: Shape) => {
@@ -5636,14 +5665,14 @@ export class App implements ToolHost {
           // Not right through: once more with the route's and the blade's ends carried on straight — 5 mm, or 5 % of the
           // biggest solid's size (~/test13: the route drawn to the box's back, the blade 0.55 mm short of it)
           const d = Math.max(5, 0.05 * Math.max(...solids.map((b) => { const [lo, hi] = b.shape.boundingBox.bounds; return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]); })));
-          cut = cutBy(scrapeSurface(extendStraight(bw, d), extendStraight(rw, d)));
+          cut = cutBy(scrapeSurface(extendStraight(sw, d), extendStraight(rw, d)));
           carried = cut.size > 0;
         }
         // (~/test26: the dome's own outline slid off its flat side — it only touched the dome, no solid there to cut)
         if (!cut.size) throw new Error(nothingCut);
         const shapes = new Map<number, Geom>(cut);
         if (v.ba) shapes.set(blade.id, bw);
-        if (v.ra) shapes.set(route.id, rw);
+        if (v.ra && route) shapes.set(route.id, rw);
         const more = [...extra].flatMap(([id, ps]) => ps.map((p) => ({ id, p })));
         let k = -2;
         return {
@@ -5661,19 +5690,31 @@ export class App implements ToolHost {
           },
         };
       },
-      pick: (e) => take(this.viewport.pick(e.clientX, e.clientY, "face")?.body),
+      // (a path under the cursor, else the X / Y / Z axis line)
+      pick: (e) => {
+        const id = this.viewport.pick(e.clientX, e.clientY, "face")?.body;
+        take(id, id === undefined ? this.viewport.axisUnder(e.clientX, e.clientY) : -1);
+      },
       pickBody: (id) => take(id),
       hover: (e) => {
         const hit = this.viewport.pick(e.clientX, e.clientY, "face"), b = hit && this.doc.get(hit.body);
-        const ok = b?.kind === "path" && b.id !== bladeId;
+        const ok = b?.kind === "path" && b.id !== bladeId, k = b ? -1 : this.viewport.axisUnder(e.clientX, e.clientY);
         this.viewport.setHighlight(picked, ok ? { kind: "body", body: b!.id, id: 0 } : null);
-        this.viewport.canvas.style.cursor = ok ? "pointer" : b ? "not-allowed" : "crosshair";
+        // (labelled at the point of that axis line nearest the cursor, as Revolve's)
+        let at: THREE.Vector3 | undefined;
+        if (k >= 0) {
+          const ray = this.viewport.ray(e.clientX, e.clientY), dir = new THREE.Vector3().setComponent(k, 1);
+          const bb = ray.direction.dot(dir), d = ray.direction.dot(ray.origin), f = dir.dot(ray.origin);
+          at = dir.multiplyScalar((f - bb * d) / (1 - bb * bb));
+        }
+        this.hud(at ? `Route: the ${AXIS[k]} axis` : null, at);
+        this.viewport.canvas.style.cursor = ok || k >= 0 ? "pointer" : b ? "not-allowed" : "crosshair";
       },
     };
     const picked: SelItem[] = [{ kind: "body", body: blade.id, id: 0 }, ...(route ? [{ kind: "body" as const, body: route.id, id: 0 }] : [])];
     this.startOp(spec);
     this.viewport.setHighlight(picked, null);
-    if (!route) return;
+    if (!route && !onAxis) return;
     // A rotate gizmo on each path: its turn into the hidden fields, the preview following
     const op = this.op;
     const onTurn = (k: "b" | "r") => (axis: V3, deg: number) => {
@@ -5692,7 +5733,7 @@ export class App implements ToolHost {
       input.value = dragging ? "1" : "0";
       if (!dragging) this.previewOp(); // (let go: the exact cut at once)
     };
-    this.viewport.setTurnGizmos([{ at: bladeAt, onTurn: onTurn("b"), onDrag }, { at: routeAt!, onTurn: onTurn("r"), onDrag }]);
+    this.viewport.setTurnGizmos([{ at: bladeAt, onTurn: onTurn("b"), onDrag }, ...(route ? [{ at: routeAt!, onTurn: onTurn("r"), onDrag }] : [])]);
   }
 
   /**
