@@ -43,7 +43,11 @@ type Kept<T> = { done: true; value: T } | { done: false; p: Promise<T> };
 
 const rims = new WeakMap<ShapeRef, Kept<boolean>>();
 
-/** kernel.ts hasBoxRim (an open-top box: Box Lid, Dividers), natively for a twin. */
+/**
+ * kernel.ts hasBoxRim (an open-top box: Box Lid, Dividers), natively for a twin — false until its answer has come (ask
+ * boxRimAsync to wait for it): not the WASM kernel's read meanwhile, which made a replicad copy of the solid — loading
+ * WASM the first time ("try again in a moment"), and Push/Pull, Undo… reading the body through it after.
+ */
 export function boxRim(shape: Solid): boolean {
   const t = twinOf(shape)?.root;
   if (!t) return hasBoxRim(shape);
@@ -52,11 +56,26 @@ export function boxRim(shape: Solid): boolean {
   if (!k) {
     const p = kernelApi.hasBoxRim(t).then(
       (value) => (rims.set(t, { done: true, value }), value),
-      (e) => (rims.delete(t), console.warn(`[kernel] hasBoxRim natively: ${String(e)}`), hasBoxRim(shape)),
+      (e) => (rims.delete(t), console.warn(`[kernel] hasBoxRim natively: ${String(e)}`), false),
     );
     rims.set(t, { done: false, p });
   }
-  return hasBoxRim(shape); // (meanwhile)
+  return false;
+}
+
+/** Whether boxRim(shape) is the answer now (no twin: replicad's at once; a twin: its native answer has come). */
+export function boxRimKnown(shape: Solid): boolean {
+  const t = twinOf(shape)?.root;
+  return !t || !!rims.get(t)?.done;
+}
+
+/** boxRim once its answer has come. */
+export function boxRimAsync(shape: Solid): Promise<boolean> {
+  const t = twinOf(shape)?.root;
+  if (!t) return Promise.resolve(hasBoxRim(shape));
+  boxRim(shape);
+  const k = rims.get(t);
+  return k ? (k.done ? Promise.resolve(k.value) : k.p) : Promise.resolve(false);
 }
 
 /** Ask the native kernel now, for later hovers (a panel opening: the solids it may be pointed at). */

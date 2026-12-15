@@ -3280,10 +3280,13 @@ export class App implements ToolHost {
   private fitToPaths(): void {
     const bodies = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)).filter((b): b is Body => !!b);
     const paths = bodies.filter((b) => b.kind === "path");
+    const refuse = () => this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
+    // (not two paths and something else: refused before anything reads the shapes — a native face's edges read below
+    // loaded the WASM kernel for it: "try again in a moment" instead of this)
+    if (paths.length !== 2 || bodies.length < 3) return refuse();
     // (kernel=native: the circles' kinds and their fitted faces from the doc kernel — mainNativePaths fitted)
-    if (nativeBodies() && paths.length === 2 && bodies.some((b) => mn.goesNative(b.shape))) {
+    if (nativeBodies() && bodies.some((b) => mn.goesNative(b.shape))) {
       const others = bodies.filter((b) => b.kind !== "path"), version = this.doc.version;
-      const refuse = () => this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
       if (!others.length || others.some((b) => b.kind !== "face" || !isBrep(b) || mn.faceCount(b.shape as Shape) !== 1)) return refuse();
       void mp.fitted(others.map((b) => b.shape as Shape), [paths[0].shape as Wire, paths[1].shape as Wire]).then(({ kinds, made }) => {
         if (this.doc.version !== version) return;
@@ -3295,8 +3298,7 @@ export class App implements ToolHost {
     // (circles, or belts — two circles' arcs and their outside tangents: J in the sketch — each end keeping its size)
     const isCircle = (b: Body) => b.kind === "face" && isBrep(b) && (b.shape as Shape).faces.length === 1 && (((b.shape as Shape).faces[0].edges.length === 1 && (b.shape as Shape).faces[0].edges[0].geomType === "CIRCLE") || isBeltFace((b.shape as Shape).faces[0]));
     const circles = bodies.filter(isCircle);
-    if (paths.length !== 2 || !circles.length || circles.length + 2 !== bodies.length)
-      return this.toast("Fit to paths: select the circles (or belts) and two paths (Shift+click to add) — each is sized to touch both paths", "error");
+    if (!circles.length || circles.length + 2 !== bodies.length) return refuse();
     let made: ReturnType<typeof fitCirclesToPaths>;
     try {
       made = fitCirclesToPaths(circles.map((b) => (b.shape as Shape).faces[0]), [paths[0].shape as Wire, paths[1].shape as Wire]);

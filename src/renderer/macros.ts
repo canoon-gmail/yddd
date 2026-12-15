@@ -35,7 +35,7 @@ import {
   type Wire,
 } from "./kernel";
 import { randomCopies, randomCopiesAsync, type RandomCopy, type RandomCopyAsync } from "./randomCopies";
-import { boxRim, boxRimsSoon, faceArg, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace, makesNatively, nativeMade, nativeMadeAll, shapeArg } from "./macrosNative";
+import { boxRim, boxRimAsync, boxRimKnown, boxRimsSoon, faceArg, faceSegmentsOf, faceSegmentsSoon, faceType, firstFace, gearPlaceOf, isFlatFace, makesNatively, nativeMade, nativeMadeAll, shapeArg } from "./macrosNative";
 import { call, release } from "./kernelClient";
 import { BODY, nshape, nshapeOf } from "./mainNative";
 import * as kn from "./kernelApi.gen";
@@ -148,6 +148,8 @@ export function selectedLidBox(app: App): number | null {
  */
 export function openBoxLid(app: App, over: boolean, boxId: number | null): void {
   const tb = boxId === null ? undefined : app.doc.get(boxId);
+  // (the selected solid's rim asked of the native kernel: opened on it once the answer has come — a few ms)
+  if (tb?.kind === "solid" && !boxRimKnown(tb.shape as Solid)) return void boxRimAsync(tb.shape as Solid).then(() => app.doc.get(tb.id) === tb && openBoxLid(app, over, boxId));
   const box = tb?.kind === "solid" ? tb : null;
   boxRimsSoon(app.doc.bodies.flatMap((b) => (b.kind === "solid" ? [b.shape as Solid] : [])));
   const kind = over ? "Lid over the box" : "Lid with inside lip";
@@ -155,7 +157,8 @@ export function openBoxLid(app: App, over: boolean, boxId: number | null): void 
   const targetOf = (id: number | null | undefined): number | "bad" | null => {
     if (id === null || id === undefined) return null;
     const b = app.doc.get(id);
-    return b?.kind === "solid" && boxRim(b.shape as Solid) ? b.id : "bad";
+    // (one not known yet natively: taken — opened on it once known, see the top)
+    return b?.kind === "solid" && (boxRim(b.shape as Solid) || !boxRimKnown(b.shape as Solid)) ? b.id : "bad";
   };
   const take = (t: number | "bad" | null) => {
     if (t === null) return;
@@ -216,12 +219,15 @@ export function openBoxLid(app: App, over: boolean, boxId: number | null): void 
  */
 export function openDividers(app: App, boxId: number | null): void {
   const tb = boxId === null ? undefined : app.doc.get(boxId);
+  // (as openBoxLid: the selected solid's native answer first)
+  if (tb?.kind === "solid" && !boxRimKnown(tb.shape as Solid)) return void boxRimAsync(tb.shape as Solid).then(() => app.doc.get(tb.id) === tb && openDividers(app, boxId));
   const box = tb?.kind === "solid" && boxRim(tb.shape as Solid) ? tb : null;
   boxRimsSoon(app.doc.bodies.flatMap((b) => (b.kind === "solid" ? [b.shape as Solid] : [])));
   const targetOf = (id: number | null | undefined): number | "bad" | null => {
     if (id === null || id === undefined) return null;
     const b = app.doc.get(id);
-    return b?.kind === "solid" && boxRim(b.shape as Solid) ? b.id : "bad";
+    // (one not known yet natively: taken — opened on it once known, see the top)
+    return b?.kind === "solid" && (boxRim(b.shape as Solid) || !boxRimKnown(b.shape as Solid)) ? b.id : "bad";
   };
   const take = (t: number | "bad" | null) => {
     if (t === null) return;

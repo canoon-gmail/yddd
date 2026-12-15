@@ -236,7 +236,10 @@ export abstract class DrawTool implements Tool {
     const key = `${f.body.id}:${f.faceId}`;
     if (!this.faceCache.has(key)) {
       const body = f.body;
-      const k = body.kind === "solid" || body.kind === "face" ? nativeOr(nativePlanarFrame(body.shape, f.faceId), () => planarFaceFrame(body.shape, f.faceId)) : null;
+      const n = body.kind === "solid" || body.kind === "face" ? nativePlanarFrame(body.shape, f.faceId) : null;
+      // (asked of the doc kernel: the view's plane for now, not kept — the face's on a move after it has come)
+      if (n === "pending") return workPlane(this.host.viewport.camera);
+      const k = body.kind === "solid" || body.kind === "face" ? nativeOr(n, () => planarFaceFrame(body.shape, f.faceId)) : null;
       this.faceCache.set(key, k ? PlaneFrame.from(k) : null);
     }
     return this.faceCache.get(key) ?? workPlane(this.host.viewport.camera);

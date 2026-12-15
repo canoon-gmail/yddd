@@ -8,19 +8,40 @@
  * again). Meanwhile a straight edge's point is worked out here from its exact ends (`guess`), else the display mesh's.
  */
 import { call, nativeFunctions, twinView } from "./kernelClient";
-import { axisCrossEdge, loadTextFont, nearestOnEdge } from "./kernelApi.gen";
+import { axisCrossEdge, loadTextFont, nearestOnEdge, planarFaceFrame } from "./kernelApi.gen";
 import type { EdgeRef, Frame, ShapeRef, V3 } from "./shapeRef";
 import type { Shape } from "./kernel";
 import { bodyWant, nativeBodies, nativeText, nativeView, nshape, nshapeOf, placeOf, refFor } from "./mainNative";
 
-/** planarFaceFrame(shape, faceId) from the twin's full facts; undefined: not known natively. */
-export function nativePlanarFrame(shape: unknown, faceId: number): Frame | null | undefined {
+/**
+ * planarFaceFrame(shape, faceId) from the twin's full facts; undefined: not known natively. A native body without them
+ * (a big solid's never come — kernelClient.ts noFull: test40.yddd's 7022 faces): its fast facts tell a flat face, whose
+ * frame the doc kernel is asked for — "pending" until it has come (ask again then), not the WASM kernel's read of the
+ * whole solid (20 MB of BREP, loaded during a mouse move: it threw "try again in a moment").
+ */
+export function nativePlanarFrame(shape: unknown, faceId: number): Frame | null | undefined | "pending" {
   const t = twinView(shape, true);
-  if (!t) return undefined;
-  const f = t.face(faceId);
-  if (!f) return null;
-  return f.geomType === "PLANE" ? (f.frame ?? undefined) : null;
+  if (t) {
+    const f = t.face(faceId);
+    if (!f) return null;
+    return f.geomType === "PLANE" ? (f.frame ?? undefined) : null;
+  }
+  const v = nativeView(shape), quick = v && twinView(shape);
+  const qf = quick?.face(faceId);
+  if (!v || !qf) return undefined;
+  if (qf.geomType !== "PLANE") return null;
+  let asked = framesAsked.get(v.root);
+  if (!asked) framesAsked.set(v.root, (asked = new Map()));
+  const got = asked.get(faceId);
+  if (got !== undefined) return got;
+  const place = placeOf(shape as Shape, "face", faceId);
+  if (place < 0) return null;
+  asked.set(faceId, "pending");
+  planarFaceFrame(v.root, place).then((f) => asked.set(faceId, f), () => asked.delete(faceId));
+  return "pending";
 }
+/** Planar frames asked of the doc kernel (nativePlanarFrame), by shape and face id. */
+const framesAsked = new WeakMap<ShapeRef, Map<number, Frame | null | "pending">>();
 
 /** Whether the face is flat (planarFaceFrame(…) !== null) from the twin's fast facts; undefined: not known natively. */
 export function nativeIsPlanar(shape: unknown, faceId: number): boolean | undefined {
