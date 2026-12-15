@@ -23,6 +23,20 @@ import { isNShape } from "./mainNative";
 import { knownBox } from "./mainNativeOps";
 import { pictureUVs as kernelPictureUVs } from "./kernelApi.gen";
 import { isEdgeRef, isFaceRef, isShapeRef, type ShapeRef } from "./shapeRef";
+import { MeshBVH, acceleratedRaycast } from "three-mesh-bvh";
+
+/**
+ * Picking a big mesh through a bounds tree: three.js tests every triangle a ray's box takes in — bottle.yddd's
+ * 730 000-triangle mesh, tens of ms each hover. Built the first time one is picked (indirect: the triangles keep their
+ * order — faceStarts, Sand's slots; not verbose: a mesh with many triangles in one spot stops at depth 40, still right,
+ * but warned on the console each time); small ones as before.
+ */
+const BVH_MIN_TRIANGLES = 20000;
+THREE.Mesh.prototype.raycast = function (this: THREE.Mesh, raycaster: THREE.Raycaster, hits: THREE.Intersection[]) {
+  const g = this.geometry as THREE.BufferGeometry & { boundsTree?: MeshBVH };
+  if (!g.boundsTree && g.attributes.position && !g.morphAttributes.position && !(this as THREE.SkinnedMesh).isSkinnedMesh && (g.index?.count ?? g.attributes.position.count) / 3 >= BVH_MIN_TRIANGLES) g.boundsTree = new MeshBVH(g, { indirect: true, verbose: false });
+  acceleratedRaycast.call(this, raycaster, hits);
+};
 
 /**
  * A body's exact geometry as the viewport reads it (snap points, straight edges, arcs, boxes): its replicad shape, or —
@@ -112,6 +126,16 @@ const START_VIEW = { position: [171.591038, -266.739418, 144.598214] as V3, targ
 const ISO_DIR: V3 = [1, -1.2, 0.9];
 /** Top / Front / Right: so narrow (the camera that much further back) the view looks orthographic — the rest stays perspective maths. */
 const ORTHO_FOV = 2;
+
+/** Something modelPicture / meshPicture draw: triangles placed by `matrix`, in `color`, with their edges (segments, 2 points each). */
+interface PicturePart {
+  geometry: THREE.BufferGeometry;
+  matrix: THREE.Matrix4;
+  color: number;
+  edges: Float32Array | null;
+  /** a face body: see-through, as drawn */
+  face: boolean;
+}
 
 interface BodyView {
   body: Body;
@@ -796,6 +820,98 @@ export class Viewport {
     cam.lookAt(sphere.center);
     cam.updateProjectionMatrix();
     this.requestRender();
+  }
+
+  // ------------------------------------------------------------ pictures (the Open window's previews)
+
+  /** The model as a small picture (JPEG data URL, `size` px square): its bodies in their colours, nothing selected, seen from the Iso direction. Null: nothing to draw. */
+  modelPicture(size = 256): string | null {
+    const parts: PicturePart[] = [];
+    for (const v of this.views.values()) {
+      if (!v.group.visible || this.isPicture(v) || v.body.kind === "path" || !v.vertexCount) continue;
+      v.mesh.updateWorldMatrix(true, false);
+      parts.push({ geometry: v.mesh.geometry, matrix: v.mesh.matrixWorld, color: this.baseColor(v.body), edges: v.body.kind === "mesh" ? null : v.drawPos, face: v.body.kind === "face" });
+    }
+    return this.picture(parts, size);
+  }
+
+  /** A file's triangles (STL, STEP; normals and edges if it has them) as a small picture, as modelPicture. */
+  meshPicture(meshes: { positions: Float32Array; normals?: Float32Array | null; indices?: Uint32Array | null; edges?: Float32Array | null }[], size = 256): string | null {
+    const parts: PicturePart[] = meshes.filter((m) => m.positions.length >= 9).map((m) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(m.positions, 3));
+      if (m.indices) g.setIndex(new THREE.BufferAttribute(m.indices, 1));
+      if (m.normals) g.setAttribute("normal", new THREE.BufferAttribute(m.normals, 3));
+      else g.computeVertexNormals();
+      return { geometry: g, matrix: new THREE.Matrix4(), color: m.edges ? COLORS.solid : COLORS.mesh, edges: m.edges ?? null, face: false };
+    });
+    try {
+      return this.picture(parts, size);
+    } finally {
+      for (const p of parts) p.geometry.dispose();
+    }
+  }
+
+  /** `parts` drawn off screen (lit as the view is, on the view's grey) and read back as a JPEG. */
+  private picture(parts: PicturePart[], size: number): string | null {
+    const scene = new THREE.Scene(), box = new THREE.Box3(), own: { dispose(): void }[] = [];
+    const edgeMat = new THREE.LineBasicMaterial({ color: 0x15171a });
+    own.push(edgeMat);
+    for (const p of parts) {
+      const mat = new THREE.MeshStandardMaterial({ color: p.color, metalness: 0.05, roughness: 0.55, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, ...(p.face ? { transparent: true, opacity: REGION_OPACITY, depthWrite: false } : {}) });
+      own.push(mat);
+      const m = new THREE.Mesh(p.geometry, mat);
+      m.matrixAutoUpdate = false;
+      m.matrix.copy(p.matrix);
+      scene.add(m);
+      if (!p.geometry.boundingBox) p.geometry.computeBoundingBox();
+      box.union(p.geometry.boundingBox!.clone().applyMatrix4(p.matrix));
+      if (p.edges && p.edges.length >= 6) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute("position", new THREE.BufferAttribute(p.edges, 3));
+        own.push(g);
+        const l = new THREE.LineSegments(g, edgeMat);
+        l.matrixAutoUpdate = false;
+        l.matrix.copy(p.matrix);
+        scene.add(l);
+      }
+    }
+    if (box.isEmpty()) return null;
+    const sphere = box.getBoundingSphere(new THREE.Sphere()), r = Math.max(sphere.radius, 1e-3);
+    const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100000);
+    camera.up.set(0, 0, 1);
+    const dist = (r / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.05;
+    camera.position.copy(sphere.center).addScaledVector(new THREE.Vector3(...ISO_DIR).normalize(), dist);
+    camera.near = Math.max(1e-3, (dist - r) * 0.5);
+    camera.far = dist + r * 2;
+    camera.lookAt(sphere.center);
+    camera.updateProjectionMatrix();
+    // (the view's lights: see the constructor)
+    scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30343a, 1.0), camera);
+    const key = new THREE.DirectionalLight(0xffffff, 2.2), fill = new THREE.DirectionalLight(0xffffff, 0.4);
+    key.position.set(-0.8, 2, 2);
+    fill.position.set(1.5, -0.3, 1);
+    camera.add(key, key.target, fill, fill.target);
+    scene.background = new THREE.Color(0x2b2e33);
+    const target = new THREE.WebGLRenderTarget(size, size, { samples: 4 });
+    target.texture.colorSpace = THREE.SRGBColorSpace;
+    own.push(target);
+    const r0 = this.renderer, before = r0.getRenderTarget(), px = new Uint8Array(size * size * 4);
+    try {
+      r0.setRenderTarget(target);
+      r0.render(scene, camera);
+      r0.readRenderTargetPixels(target, 0, 0, size, size, px);
+    } finally {
+      r0.setRenderTarget(before);
+      for (const o of own) o.dispose();
+    }
+    // (WebGL's rows go bottom up)
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const img = new ImageData(size, size), row = size * 4;
+    for (let y = 0; y < size; y++) img.data.set(px.subarray((size - 1 - y) * row, (size - y) * row), y * row);
+    canvas.getContext("2d")!.putImageData(img, 0, 0);
+    return canvas.toDataURL("image/jpeg", 0.85);
   }
 
   private renderInset(): void {

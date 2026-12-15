@@ -17,7 +17,7 @@ import { KernelWorker, type KernelJob, type ResultOf } from "./kernelWorker";
 import { bodyWant, idAt, isNShape, nativeBodies, nativeView, nshape } from "./mainNative";
 import { places } from "./mainNativeEdit";
 import { timed } from "./mainNativeOps";
-import { meshTessellation, type ShapeRef } from "./shapeRef";
+import { meshTessellation, type MeshView, type ShapeRef } from "./shapeRef";
 
 /** Background-kernel starts and jobs this session (kernel=native: none expected but exports). */
 export const bgTrace = { starts: 0, runs: 0, ops: {} as Record<string, number> };
@@ -114,6 +114,16 @@ export const importedStep = (data: Uint8Array): Promise<Shape[]> =>
     const refs = await call<ShapeRef[]>("importStep", [base64Pieces(data)], want);
     return Promise.all(refs.map((r) => nshape(r)));
   });
+
+/** The Open window's picture of a STEP file (openDialog.ts): its solids read by the doc kernel with quick meshes, let go of at once. */
+export async function stepPictureMeshes(data: Uint8Array): Promise<MeshView[]> {
+  const refs = await call<ShapeRef[]>("importStep", [base64Pieces(data)], { mesh: "preview", info: null, brep: false });
+  try {
+    return refs.flatMap((r) => (r.mesh ? [r.mesh] : []));
+  } finally {
+    release(refs);
+  }
+}
 
 // ---------------------------------------------------------------- Sketch (K) on a curved face
 

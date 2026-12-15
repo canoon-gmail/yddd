@@ -125,6 +125,7 @@
     }
   },
   "dependencies": {
-    "clipper-lib": "^6.4.2"
+    "clipper-lib": "^6.4.2",
+    "three-mesh-bvh": "^0.10.1"
   }
 }

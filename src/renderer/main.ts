@@ -244,6 +244,7 @@ import * as ma from "./mainNativeArray";
 import * as mh from "./mainNativeHoles";
 import * as ms from "./mainNativeSweep";
 import * as mb from "./mainNativeBg";
+import { dataUrlBytes, openDialog, openDialogAvailable } from "./openDialog";
 import * as mp from "./mainNativePaths";
 import * as nf from "./mainNativeFallback";
 import { exportsNatively, exportStepNative, exportStlNative, meshForExportNative, solidToMeshNative, stlTriangleCountNative } from "./agentNative";
@@ -1728,7 +1729,7 @@ export class App implements ToolHost {
         return;
       }
       this.updateCoords(e);
-      if (this.boxFrom && e.buttons & 1) return this.dragBox(e);
+      if (this.boxFrom && e.buttons & (this.boxFrom.button === 2 ? 2 : 1)) return this.dragBox(e);
       if (this.op) {
         const op = this.op;
         if (op.spec.hover && !this.opHoverQueued) {
@@ -1741,6 +1742,8 @@ export class App implements ToolHost {
         this.lastPointer = e;
         return;
       }
+      // (a view drag — orbit / pan / zoom: no hover picking, the CPU's for the view)
+      if (e.buttons && !this.boxFrom) return;
       // Coalesce hover picking to one per frame.
       if (!this.hoverQueued) requestAnimationFrame(() => this.processHover());
       this.hoverQueued = e;
@@ -1751,6 +1754,9 @@ export class App implements ToolHost {
         this.tool?.rightDown?.(e);
         const toolTakes = !!this.tool?.rightClick;
         this.rightDownAt = (this.tool && !toolTakes) || this.op || this.viewport.gizmoHot ? null : { x: e.clientX, y: e.clientY };
+        // Edge mode: a right drag is a selection box too (a right click still opens the menu — see pointerup)
+        const g = dragGesture(e);
+        if (this.mode === "edge" && this.rightDownAt && !this.tool && !(g && navAction(this.viewport.nav, g))) this.boxFrom = { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null, button: 2 };
         return;
       }
       if (e.button !== 0 || e.altKey) return; // Alt + drag orbits the view
@@ -1770,11 +1776,11 @@ export class App implements ToolHost {
       this.downAt = { x: e.clientX, y: e.clientY };
       // (a drag from here: a selection box — in Solid mode, Edge mode for paths, Face mode for faces; not a view-moving drag such as Shift + drag)
       const g = dragGesture(e);
-      this.boxFrom = (this.mode === "body" || this.mode === "edge" || this.mode === "face") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null } : null;
+      this.boxFrom = (this.mode === "body" || this.mode === "edge" || this.mode === "face") && !(g && navAction(this.viewport.nav, g)) ? { x: e.clientX, y: e.clientY, add: e.ctrlKey || e.metaKey, el: null, button: 0 } : null;
     });
     // (let go anywhere — off the view too: the box selects)
     window.addEventListener("pointerup", (e) => {
-      if (e.button === 0 && this.boxFrom) this.endBox(e);
+      if (this.boxFrom && e.button === this.boxFrom.button) this.endBox(e);
     });
     c.addEventListener("pointerup", (e) => {
       if (e.button === 2) {
@@ -2076,8 +2082,8 @@ export class App implements ToolHost {
     window.addEventListener("pointerdown", onDown, true);
   }
 
-  /** A left drag in Solid / Edge mode from empty space or an object (no tool / panel): the selection box being dragged. */
-  private boxFrom: { x: number; y: number; add: boolean; el: HTMLElement | null } | null = null;
+  /** A left drag in Solid / Edge / Face mode from empty space or an object (no tool / panel) — or a right drag in Edge mode (`button` 2): the selection box being dragged. */
+  private boxFrom: { x: number; y: number; add: boolean; el: HTMLElement | null; button: 0 | 2 } | null = null;
 
   /**
    * Box selection: left to right — a window (blue, solid): what's wholly inside; right to left — a crossing (green,
@@ -12557,16 +12563,83 @@ export class App implements ToolHost {
 
   private async fileOpen(): Promise<void> {
     if (!(await this.confirmDiscard())) return;
+    // (the Tauri build: its own Open window — the files' pictures, STEP and STL too; else the system's dialog)
+    if (openDialogAvailable()) {
+      const dir = this.doc.filePath ? this.doc.filePath.replace(/[\\/][^\\/]*$/, "") : null;
+      const pick = await openDialog({ startDir: dir, makePicture: (kind, data) => this.filePicture(kind, data) });
+      if (!pick) return;
+      if (pick.kind !== "yddd") return this.openForeign(pick.path, pick.kind);
+      const text = await window.yddd.readFile(pick.path);
+      if (text === null) return this.toast(`Couldn't read ${pick.path.split(/[\\/]/).pop()}`, "error");
+      return this.openYddd(text, pick.path);
+    }
     const file = await window.yddd.openFile({ title: "Open model", filters: [{ name: "YDDD model", extensions: ["yddd", "y3d"] }], binary: false });
-    if (!file) return;
+    if (file) await this.openYddd(file.data as string, file.path);
+  }
+
+  /** A .yddd file's text opened as the model (File → Open). */
+  private async openYddd(text: string, path: string): Promise<void> {
     try {
-      if (!(await this.openModel(file.data as string, file.path))) return;
-      this.toast(`Opened ${file.path.split(/[\\/]/).pop()}`);
+      if (!(await this.openModel(text, path))) return;
+      this.toast(`Opened ${path.split(/[\\/]/).pop()}`);
       this.dropRecovery();
-      void window.yddd.addRecent(file.path);
+      void window.yddd.addRecent(path);
+      this.keepPreviewOf(path, text);
     } catch (e) {
       this.fail(e);
     }
+  }
+
+  /**
+   * File → Open of a STEP / STL file: a new model of its solids (or mesh) — as Import STEP / STL into an empty one, not
+   * changed yet; no .yddd of it yet (Save asks where).
+   */
+  private async openForeign(path: string, kind: "step" | "stl"): Promise<void> {
+    const name = path.split(/[\\/]/).pop()!;
+    const data = await window.yddd.readFileBytes!(path);
+    if (!data) return this.toast(`Couldn't read ${name}`, "error");
+    this.newModel();
+    const base = name.replace(/\.(step|stp|stl)$/i, "");
+    if (kind === "step") await this.importStepData(data, base);
+    else this.importStlData(data, base);
+    this.doc.dirty = false;
+    this.updateTitle();
+  }
+
+  /** The Open window's picture of a STEP / STL file (a JPEG data URL; null: it can't be read). */
+  private async filePicture(kind: "step" | "stl", data: Uint8Array): Promise<string | null> {
+    if (kind === "stl") {
+      const m = parseStl(data);
+      return m.triangleCount ? this.viewport.meshPicture([{ positions: m.positions }]) : null;
+    }
+    // (read by the doc kernel: the WASM kernel's build — YDDD_KERNEL=wasm — makes none)
+    if (!nativeBodies()) return null;
+    const meshes = await mb.stepPictureMeshes(data);
+    return this.viewport.meshPicture(meshes.map((m) => ({ positions: m.positions, normals: m.normals, indices: m.indices, edges: m.edgeLines })));
+  }
+
+  /** The model's picture for a saved file (modelText): none if it can't be drawn — the save goes on without. */
+  private modelPicture(): string | undefined {
+    try {
+      return this.viewport.modelPicture() ?? undefined;
+    } catch (e) {
+      console.warn("no preview picture:", e);
+      return undefined;
+    }
+  }
+
+  /**
+   * A .yddd opened without a picture (saved before they were): one kept in the preview cache for the Open window, drawn
+   * a few seconds on (its meshes made) — unless it changed meanwhile (the picture wouldn't be the file's).
+   */
+  private keepPreviewOf(path: string, text: string): void {
+    if (!window.yddd.previewPut || text.slice(0, 400).includes('"preview":"data:image/')) return;
+    const version = this.doc.version;
+    setTimeout(() => {
+      if (this.doc.filePath !== path || this.doc.version !== version) return;
+      const url = this.modelPicture();
+      if (url) void window.yddd.previewPut!(path, dataUrlBytes(url));
+    }, 3000);
   }
 
   /** File → Open Recent: open that model again (a file no longer there is taken off the list). */
@@ -12583,6 +12656,7 @@ export class App implements ToolHost {
       this.toast(`Opened ${name}`);
       this.dropRecovery();
       void window.yddd.addRecent(filePath);
+      this.keepPreviewOf(filePath, text);
     } catch (e) {
       this.fail(e);
     }
@@ -12639,9 +12713,10 @@ export class App implements ToolHost {
   /**
    * The model as a .yddd file (JSON with one B-rep per body), with its undo / redo history: the last
    * SAVED_HISTORY steps, each body and shape stored once (a step lists the bodies it had). Older
-   * YDDD versions read the model and ignore the history.
+   * YDDD versions read the model and ignore the history. `preview`: a small picture of it near the start (Save /
+   * Save As — the Open window reads just that much; not autosave's), which older versions ignore too.
    */
-  private modelText(): string {
+  private modelText(preview = false): string {
     const cur = this.doc.bodies;
     const index = new Map(cur.map((b, i) => [b.id, i]));
     const h = this.doc.history();
@@ -12679,6 +12754,8 @@ export class App implements ToolHost {
       format: "yddd",
       version: 1,
       units: "mm",
+      // (a JPEG data URL — openDialog.ts reads it from the file's first bytes)
+      ...(preview ? { preview: this.modelPicture() } : {}),
       bodies: cur.map((b) => this.savedBody(b)),
       // (Kept: put by, out of the model and its history — see kept)
       ...(this.kept.length ? { kept: this.kept.map((b) => this.savedBody(b)) } : {}),
@@ -12830,7 +12907,7 @@ export class App implements ToolHost {
   async saveTo(path: string): Promise<void> {
     // (dimensions of native bodies relinked in the doc kernel: their answers in first — a save right after an edit wrote the old points)
     await this.doc.whenRelinked();
-    await window.yddd.writeFile(path, this.modelText());
+    await window.yddd.writeFile(path, this.modelText(true));
     this.doc.filePath = path;
     this.doc.dirty = false;
     this.updateTitle();
@@ -12862,7 +12939,7 @@ export class App implements ToolHost {
   private async fileSave(saveAs: boolean): Promise<void> {
     // (native bodies' dimensions relinked / Fit to paths circles sized in the doc kernel: their answers in first, as saveTo)
     await this.doc.whenRelinked();
-    const data = this.modelText();
+    const data = this.modelText(true);
     let path = this.doc.filePath;
     if (saveAs || !path) {
       path = await window.yddd.saveFile({ title: "Save model", defaultPath: "untitled.yddd", filters: [{ name: "YDDD model", extensions: ["yddd"] }], data });

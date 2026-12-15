@@ -7,6 +7,16 @@ interface YDDDApi {
   openFile(req: { title: string; filters: FileFilter[]; binary: boolean }): Promise<{ path: string; data: string | Uint8Array } | null>;
   /** A text file's contents; null if it can't be read (moved, deleted...). */
   readFile(filePath: string): Promise<string | null>;
+  // The Open window (openDialog.ts) — the Tauri build's; without them File → Open asks the system's file dialog.
+  /** A file's bytes; null if it can't be read. */
+  readFileBytes?(filePath: string): Promise<Uint8Array | null>;
+  /** A folder's entries (dot files left out; "": the home folder); null if it can't be read. */
+  listDir?(dir: string): Promise<{ dir: string; parent: string | null; home: string | null; entries: { name: string; dir: boolean; size: number; mtime: number }[] } | null>;
+  /** A file's first `bytes` bytes (a .yddd's saved preview); null if it can't be read. */
+  readFileHead?(filePath: string, bytes: number): Promise<Uint8Array | null>;
+  /** The preview picture (JPEG) kept for a file as it is now (its size and time the same); null: none. */
+  previewGet?(filePath: string): Promise<Uint8Array | null>;
+  previewPut?(filePath: string, image: Uint8Array): Promise<void>;
   /** Objects copied with Ctrl+C, for any YDDD window (a file of YDDD's own, not the system clipboard). */
   clipWrite(data: string): Promise<void>;
   clipRead(): Promise<string | null>;
