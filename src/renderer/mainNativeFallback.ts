@@ -143,6 +143,13 @@ export function edgeSidesNow(s: Shape, edgeId: number): { faceId: number; ref: R
 export const shellSharpEdgesAsync = async (s: Shape, openIds: Iterable<number>, minAngle = 30): Promise<{ id: number; angle: number; convex: boolean }[]> =>
   (await call<{ edge: number; angle: number; convex: boolean }[]>("shellSharpEdges", [await refFor(s), places(s, "face", openIds), minAngle, true])).map((x) => ({ id: idAt(s, "edge", x.edge), angle: x.angle, convex: x.convex }));
 
+/**
+ * rustocc ops::round_limits (Shell's advice): each edge alone, the largest fillet up to `size` that works on it — by edge
+ * id: `size` itself if it does, null if none does (from 0.05 mm up), undefined if not tried (its 10 s ran out first).
+ */
+export const roundLimitsAsync = async (s: Shape, edgeIds: number[], size: number): Promise<Map<number, number | null | undefined>> =>
+  new Map((await call<{ edge: number; largest: number | null; tried: boolean }[]>("roundLimits", ["fillet", await refFor(s), places(s, "edge", edgeIds), size])).map((x) => [idAt(s, "edge", x.edge), x.tried ? x.largest : undefined]));
+
 /** kernel.ts splitFaceByLine (Divide face): the solid with the flat faces under the line a–b divided along it. */
 export const splitByLine = (s: Shape, a: V3, b: V3): Promise<Shape> =>
   timed("splitFaceByLine", async () => {

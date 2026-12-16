@@ -296,6 +296,19 @@ export async function faceBooleanNative(op: string, target: Shape, tools: Shape[
   return Promise.all([...refs].sort((a, b) => area(b) - area(a)).map((r) => nshape(r)));
 }
 
+/**
+ * A native face object that is one flat disc — its edges all on one circle (from its quick facts): Union of two
+ * separate ones makes the belt round them (rustocc flat_face_boolean). Null: not one (or not a native one).
+ */
+export function nativeDisc(shape: Shape): { center: V3; radius: number } | null {
+  const v = nativeView(shape);
+  if (!v || v.info.faces.length !== 1 || v.info.faces[0].type !== "PLANE" || !v.info.edges.length) return null;
+  const c = v.info.edges[0].circle;
+  const same = (x: { center: V3; radius: number } | undefined) =>
+    !!x && !!c && Math.hypot(x.center[0] - c.center[0], x.center[1] - c.center[1], x.center[2] - c.center[2]) <= 1e-6 * Math.max(1, c.radius) && Math.abs(x.radius - c.radius) <= 1e-6 * Math.max(1, c.radius);
+  return c && v.info.edges.every((e) => e.type === "CIRCLE" && same(e.circle)) ? { center: c.center, radius: c.radius } : null;
+}
+
 /** Whether a native face object's faces are all flat (from its quick facts); undefined: not a native one. */
 export function nativeAllFlat(shape: Shape): boolean | undefined {
   const v = nativeView(shape);

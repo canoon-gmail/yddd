@@ -4312,8 +4312,8 @@ export class App implements ToolHost {
     // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
     // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
     // YDDD_MESH_FALLBACK=1 for now: off until the solid ops are trusted)
-    const asMesh = (e: unknown, t: number, sharp?: { id: number; convex: boolean }[]) => {
-      this.sharpForShell(e, bodyId, ids, t, sharp);
+    const asMesh = (e: unknown, t: number, sharp?: { id: number; convex: boolean }[], limits?: Map<number, number | null | undefined>) => {
+      this.sharpForShell(e, bodyId, ids, t, sharp, limits);
       const mesh = e instanceof JobCancelled || !this.meshFallback ? null : this.viewport.shellMesh(bodyId, ids, t);
       const b = this.doc.get(bodyId);
       if (!mesh || !b) throw e;
@@ -4349,7 +4349,12 @@ export class App implements ToolHost {
               if (this.doc.get(bodyId) !== before) throw e;
               // (the sharp edges from the doc kernel — not kernel.ts's on a replicad copy)
               const sharp = /round its sharp edges/.test(errorMessage(e)) ? await nf.shellSharpEdgesAsync(this.doc.get(bodyId)!.shape as Shape, ids).catch(() => undefined) : undefined;
-              return asMesh(e, t, sharp);
+              // (how far each of them can be rounded: the advice only asks for what they take — up to 10 s, behind the
+              // busy dialog)
+              const want = sharp?.some((x) => x.convex) ? Math.floor(t) + 1 : 1;
+              const limits = sharp?.length && this.doc.get(bodyId) === before ? await nf.roundLimitsAsync(before!.shape as Shape, sharp.map((x) => x.id), want).catch(() => undefined) : undefined;
+              if (this.doc.get(bodyId) !== before) throw e;
+              return asMesh(e, t, sharp, limits);
             }
             return made ? put(made) : null;
           },
@@ -4405,19 +4410,54 @@ export class App implements ToolHost {
   /** The R Shell asked for (see sharpForShell): the next fillet on that solid starts with it. */
   private shellRoundR: { body: number; r: number } | null = null;
 
-  private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number, given?: { id: number; convex: boolean }[]): void {
+  private sharpForShell(e: unknown, bodyId: number, ids: Set<number>, t: number, given?: { id: number; convex: boolean }[], limits?: Map<number, number | null | undefined>): void {
     if (!/round its sharp edges/.test(errorMessage(e)) || !this.doc.get(bodyId)) return;
     // (`given`: the doc kernel's — kernel=native)
     // (the open face's rim too where it's sharp: Shell may fail on it alone — ~/test28.yddd)
     const edges = given ?? [...shellSharpEdges(this.solidOf(bodyId, "Shell"), ids), ...openRimSharpEdges(this.solidOf(bodyId, "Shell"), ids)];
     if (!edges.length) return;
     const ridges = edges.filter((x) => x.convex).length, valleys = edges.length - ridges;
-    const r = ridges ? Math.floor(t) + 1 : 1;
     this.cancelOp();
     this.setMode("edge");
-    this.setSelection(edges.map((x) => ({ kind: "edge", body: bodyId, id: x.id })));
+    const select = (xs: { id: number }[]) => this.setSelection(xs.map((x) => ({ kind: "edge", body: bodyId, id: x.id })));
+    const many = (n: number, one: string, more: string) => `${n} ${n > 1 ? more : one}`;
+    this.shellRoundR = null;
+    // `limits` (kernel=native: rustocc round_limits, each edge alone): what the edges can take — "Press F (R5)" on edges
+    // OpenCascade can't round (a loft's, user 2026-12-16) left them sharp and Shell asked again, round and round
+    const lim = (x: { id: number }) => limits?.get(x.id);
+    const want = ridges ? Math.floor(t) + 1 : 1; // (the size the doc kernel tried them at: see shellOp)
+    const none = limits ? edges.filter((x) => lim(x) === null) : [];
+    if (none.length) {
+      select(none);
+      // (some not tried: the 10 s ran out — or not needed, one such edge being the answer)
+      const more = edges.some((x) => lim(x) === undefined) ? "at least " : "";
+      const which = none.length === edges.length ? (edges.length > 1 ? "but none of them rounds" : "but it doesn't round") : `but ${more}${none.length} of them (selected) ${none.length > 1 || more ? "don't" : "doesn't"} round`;
+      // (tried at want, ¼ and 1⁄16 of it — a size between may still round, but a ridge needs one over the wall)
+      const ridge = none.some((x) => x.convex) ? ` — and a ridge (outer corner) needs R more than the ${fmt(t)} mm wall` : "";
+      throw new Error(`Shell: ${many(edges.length, "sharp edge", "sharp edges")} between the walls must be rounded first — ${which} from R${fmt(want)} down to R${fmt(Math.max(want / 16, 0.05))} (OpenCascade fails there: often where a loft meets another solid, or at a thin wedge)${ridge}. Shell can't work as it is: change the model there.`);
+    }
+    const largest = (xs: { id: number; convex: boolean }[]) => Math.min(...xs.map(lim).filter((v): v is number => typeof v === "number"));
+    const rid = edges.filter((x) => x.convex), val = edges.filter((x) => !x.convex);
+    const ridMax = largest(rid), valMax = largest(val); // (Infinity: none / not known)
+    if (ridges && ridMax <= t) {
+      // (a ridge needs a round bigger than the wall: these can't have one — a thinner wall can)
+      const short = rid.filter((x) => (lim(x) ?? Infinity) <= t);
+      select(edges);
+      this.shellRoundR = { body: bodyId, r: Math.min(ridMax, valMax) };
+      const thinner = Math.max(0.1, Math.floor(ridMax * 8) / 10);
+      throw new Error(`Shell: round the ${many(edges.length, "sharp edge", "sharp edges")} selected first — but ${short.length > 1 ? `${short.length} ridges (outer corners) take` : "a ridge (outer corner) takes"} at most R${fmt(ridMax)} here, and a ridge needs R more than the wall (${fmt(t)} mm). Shell works with a wall under ${fmt(ridMax)} mm: press F (set to R${fmt(Math.min(ridMax, valMax))}), then Shell with Thickness ${fmt(thinner)}.`);
+    }
+    if (ridges && valMax <= t) {
+      // (the valleys take less than the ridges need: each kind its own size — the ridges first, selected)
+      const rr = Math.min(want, ridMax);
+      select(rid);
+      this.shellRoundR = { body: bodyId, r: rr };
+      throw new Error(`Shell: round the ${many(edges.length, "sharp edge", "sharp edges")} between the walls first, each kind its own size — the ${many(ridges, "ridge", "ridges")} (outer corners, selected): R${fmt(rr)}, more than the ${fmt(t)} mm wall; the ${many(valleys, "valley", "valleys")} (inner corners): at most R${fmt(valMax)}, they take no more. Press F for the ridges, then select the valleys, then Shell again.`);
+    }
+    select(edges);
+    const r = Math.min(want, ridMax, valMax);
     this.shellRoundR = { body: bodyId, r };
-    const parts = [ridges ? `${ridges} ridge${ridges > 1 ? "s" : ""} (outer corners): R more than ${fmt(t)} mm, the wall thickness` : "", valleys ? `${valleys} valle${valleys > 1 ? "ys" : "y"} (inner corners): any R` : ""].filter(Boolean);
+    const parts = [ridges ? `${ridges} ridge${ridges > 1 ? "s" : ""} (outer corners): R more than ${fmt(t)} mm, the wall thickness` : "", valleys ? `${valleys} valle${valleys > 1 ? "ys" : "y"} (inner corners): any R${valMax < Infinity && valMax < want ? ` up to ${fmt(valMax)}` : ""}` : ""].filter(Boolean);
     throw new Error(`Shell: round the ${edges.length} sharp edge${edges.length > 1 ? "s" : ""} selected first — ${parts.join("; ")}. Press F (set to R${fmt(r)}), then Shell again`);
   }
 
@@ -7206,9 +7246,12 @@ export class App implements ToolHost {
     let touchFor: Body | undefined;
     /** The last pointer move (a native answer of `touches` redoes the hover with it). */
     let lastMove: PointerEvent | null = null;
+    /** Union of two flat discs, touching or not: the belt round them (rustocc flat_face_boolean). */
+    const belt = (a: Body, b: Body) => op === "union" && a.kind === "face" && b.kind === "face" && !!nx.nativeDisc(a.shape as Shape) && !!nx.nativeDisc(b.shape as Shape);
     const touches = (id: number): boolean => {
       const t = this.doc.get(targetId), b = this.doc.get(id);
       if (!t || !b || !isBrep(t) || !isBrep(b)) return true; // (not a solid: applyBoolean says why)
+      if (belt(t, b)) return true;
       if (t !== touchFor) touching.clear(), (touchFor = t);
       let yes = touching.get(id);
       if (yes === undefined && mn.goesNative(t.shape) && mn.goesNative(b.shape)) {
@@ -7244,7 +7287,7 @@ export class App implements ToolHost {
       // (the result's own check first — the hover's answers kept; a solid or face that isn't a B-rep: applyBoolean says why)
       const first = await Promise.all(ids.map(async (id) => {
         const b = this.doc.get(id), known = t === touchFor ? touching.get(id) : undefined;
-        if (!t || !b || !isBrep(t) || !isBrep(b)) return true;
+        if (!t || !b || !isBrep(t) || !isBrep(b) || belt(t, b)) return true;
         return known ?? (await touchPair(t, b).catch(() => true));
       }));
       const joined = ids.filter((_, i) => first[i]);
