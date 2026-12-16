@@ -1052,7 +1052,10 @@ export class Viewport {
 
   private buildView(body: Body, preview = false, given?: Tessellation): BodyView {
     const t0 = performance.now();
-    const { faces, edges } = given ?? (body.kind === "mesh" ? meshTessellation(body.shape) : tessellate(body.shape, preview));
+    // (a preview of a native solid / face: the doc kernel's mesh as it came — a heavy one's quick stand-in too, never
+    // registered for drawing (mainNative giveMesh) — not meshed again in WASM: Mirror's preview of a 38-face solid did)
+    const nat = !given && preview && (body.kind === "solid" || body.kind === "face") ? nativeOf(body) : null;
+    const { faces, edges } = given ?? (nat?.mesh ? (nat.tessellation() as unknown as Tessellation) : body.kind === "mesh" ? meshTessellation(body.shape) : tessellate(body.shape, preview));
     if (!given && !preview) this.meshMs.set(body.shape, performance.now() - t0);
     const geom = new THREE.BufferGeometry();
     // (the native kernel's mesh comes as typed arrays already: used as they are)

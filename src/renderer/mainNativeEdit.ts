@@ -283,3 +283,21 @@ export const revolved = (shape: Shape, faceId: number, axis: { origin: V3; dir: 
       drop([solid]);
     }
   });
+
+/**
+ * main.ts applyFaceBoolean natively: Union / Subtract / Intersect of flat face objects on one plane in the doc kernel
+ * (kernel.ts flatFaceBoolean) — the result's faces as body shapes (kept), largest first. Was the WASM kernel's, which
+ * read every face object again there (a Union of two sketches loaded it: "try again in a moment" once).
+ */
+export async function faceBooleanNative(op: string, target: Shape, tools: Shape[]): Promise<Shape[]> {
+  const [t, ...ts] = await Promise.all([target, ...tools].map(refFor));
+  const refs = await call<ShapeRef[]>("flatFaceBoolean", [op, t, ts], bodyWant(1));
+  const area = (r: ShapeRef) => r.info.area ?? 0;
+  return Promise.all([...refs].sort((a, b) => area(b) - area(a)).map((r) => nshape(r)));
+}
+
+/** Whether a native face object's faces are all flat (from its quick facts); undefined: not a native one. */
+export function nativeAllFlat(shape: Shape): boolean | undefined {
+  const v = nativeView(shape);
+  return v ? v.info.faces.every((f) => f.type === "PLANE") : undefined;
+}

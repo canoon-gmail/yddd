@@ -6999,7 +6999,7 @@ export class App implements ToolHost {
   private async applyBoolean(op: BooleanOp, targetId: number, toolIds: number[], label: string, keep = false, background = false): Promise<number[] | null> {
     const target = this.doc.get(targetId)!;
     const tools = toolIds.map((id) => this.doc.get(id)!);
-    if (target.kind === "face" || tools.some((b) => b.kind === "face")) return this.applyFaceBoolean(op, target, tools, label, keep);
+    if (target.kind === "face" || tools.some((b) => b.kind === "face")) return await this.applyFaceBoolean(op, target, tools, label, keep);
     if (target.kind === "mesh" || tools.some((b) => b.kind === "mesh")) return await this.applyMeshBoolean(op, target, tools, label, keep);
     if (mn.goesNative(target.shape)) return await this.applyBooleanNative(op, targetId, toolIds, label, keep);
     // A heavy one (`background`) in the background kernel: the app stays live, the busy dialog's Stop ends it
@@ -7103,19 +7103,32 @@ export class App implements ToolHost {
    * Union / Subtract / Intersect of flat face objects on one plane (2D, quick: right here, not in the background):
    * the target keeps its id (the largest piece if it comes apart), the tools are used up (unless `keep`); one undo step.
    */
-  private applyFaceBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): number[] | null {
+  private async applyFaceBoolean(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean): Promise<number[] | null> {
     const mixed = [target, ...tools].find((b) => b.kind !== "face");
     if (mixed) throw new Error(`Booleans: all solids or all flat faces — "${mixed.name}" isn't a flat face`);
+    // (kernel=native, all flat native face objects: in the doc kernel — not their faces read again in WASM)
+    const all = [target, ...tools];
+    if (nativeBodies() && all.every((b) => mn.goesNative(b.shape) && nx.nativeAllFlat(b.shape as Shape) === true)) {
+      const parts = await nx.faceBooleanNative(op, target.shape as Shape, tools.map((b) => b.shape as Shape));
+      if (all.some((b) => this.doc.get(b.id) !== b)) return null; // (changed meanwhile)
+      if (!parts.length) throw new Error(op === "intersect" ? "Intersect: the faces don't overlap — nothing left" : "Subtract: nothing left of the face");
+      return this.faceBooleanDone(op, target, tools, label, keep, parts);
+    }
     if (op === "union" && [target, ...tools].some((b) => (b.shape as Shape).faces.some((f) => f.geomType !== "PLANE"))) return this.sewFaceObjects(target, tools, label, keep);
     const faces = flatFaceBoolean(op, this.brep(target.id), tools.map((b) => this.brep(b.id)));
-    if (op === "union" && faces.length > 1) {
+    // One body per face, largest first (it keeps the target's id and name)
+    const parts = faces.map((f) => ({ f, a: faceInfo(f, f.hashCode)?.area ?? 0 })).sort((a, b) => b.a - a.a).map(({ f }) => f);
+    return this.faceBooleanDone(op, target, tools, label, keep, parts as unknown as Shape[]);
+  }
+
+  /** applyFaceBoolean's result (`parts`: its faces, largest first) into the document: one undo step. */
+  private faceBooleanDone(op: BooleanOp, target: Body, tools: Body[], label: string, keep: boolean, parts: Shape[]): number[] | null {
+    if (op === "union" && parts.length > 1) {
       this.toast(`"${target.name}" and ${tools.length === 1 ? `"${tools[0].name}"` : "the others"} don't touch — nothing to join`, "error");
       return null;
     }
     const joined = [target, ...tools].map((b) => b.name).join("+");
     const name = op === "union" ? (joined.length <= 60 ? joined : `${target.name} + ${tools.length} more`) : target.name;
-    // One body per face, largest first (it keeps the target's id and name)
-    const parts = faces.map((f) => ({ f, a: faceInfo(f, f.hashCode)?.area ?? 0 })).sort((a, b) => b.a - a.a).map(({ f }) => f);
     const extra = parts.slice(1).map((f) => inGroupOf(this.doc.makeBody(f, name, "face"), target));
     const removed = new Set(keep ? [] : tools.map((b) => b.id));
     this.doc.commit(
