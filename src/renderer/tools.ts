@@ -919,7 +919,7 @@ export class PolygonTool extends DrawTool {
     const n = `${this.sides} sides — Shift+wheel or [ / ] to change`;
     return [
       `Polygon (${n}): click the center (on the grid or on a planar face)`,
-      `Polygon (${n}): click to set radius & rotation (15° snap) — or type radius[,sides] + Enter`,
+      `Polygon (${n}): click to set ${circleSize.word} & rotation (15° snap) — or type ${circleSize.word}[,sides] + Enter`,
       // (stage 2 is only used for prisms)
       `Polygon (${n}): move to set the height and click — or type height + Enter`,
     ];
@@ -1003,7 +1003,7 @@ export class PolygonTool extends DrawTool {
     if (this.stage === 1) {
       const [r, n] = values;
       if (!r) return;
-      this.r = Math.abs(r);
+      this.r = circleSize.radius(Math.abs(r));
       if (n && n >= 3) this.sides = PolygonTool.lastSides = Math.min(64, Math.round(n));
       if (this.faceMode) {
         this.buildFace();
@@ -1024,7 +1024,7 @@ export class PolygonTool extends DrawTool {
 
   protected props(): PropField[] {
     const f: PropField[] = [
-      { label: "Radius", value: +this.r.toFixed(4), min: 0 },
+      { label: circleSize.label, value: +circleSize.shown(this.r).toFixed(4), min: 0 },
       { label: "Sides", value: this.sides, step: 1, min: 3 },
       { label: "Rotation °", value: +THREE.MathUtils.radToDeg(this.a).toFixed(2), step: 15 },
     ];
@@ -1033,8 +1033,8 @@ export class PolygonTool extends DrawTool {
   }
 
   protected applyProps([r, n, deg, h]: number[]): void {
-    if (!(r > 0)) return this.host.fail("radius must be > 0");
-    this.r = r;
+    if (!(r > 0)) return this.host.fail(`${circleSize.word} must be > 0`);
+    this.r = circleSize.radius(r);
     this.sides = PolygonTool.lastSides = Math.min(64, Math.max(3, Math.round(n || this.sides)));
     this.a = THREE.MathUtils.degToRad(deg || 0);
     if (this.faceMode) return this.buildFace();
@@ -1065,7 +1065,7 @@ export class PolygonTool extends DrawTool {
     }
     this.host.viewport.setOverlay(objs);
     const deg = Math.round((THREE.MathUtils.radToDeg(this.a) + 360) % 360);
-    this.host.hud(`${this.sides}-gon  R ${fmt(this.r)} mm  ∠ ${deg}°`, pts[0]);
+    this.host.hud(`${this.sides}-gon  ${circleSize.tag} ${fmt(circleSize.shown(this.r))} mm  ∠ ${deg}°`, pts[0]);
   }
 
   private drawPrism(): void {
@@ -1076,7 +1076,7 @@ export class PolygonTool extends DrawTool {
     geo.computeVertexNormals(); // flat-shaded sides
     const c = this.center().addScaledVector(this.frame.z, this.h / 2);
     this.host.viewport.setOverlay([this.frame.place(this.solidPreview(geo), c, "xz-cyl")]);
-    this.host.hud(`${this.sides}-gon  R ${fmt(this.r)} × H ${fmt(this.h)} mm`, this.center().addScaledVector(this.frame.z, this.h));
+    this.host.hud(`${this.sides}-gon  ${circleSize.tag} ${fmt(circleSize.shown(this.r))} × H ${fmt(this.h)} mm`, this.center().addScaledVector(this.frame.z, this.h));
   }
 
   private build(): void {

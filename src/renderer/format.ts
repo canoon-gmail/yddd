@@ -6,7 +6,7 @@ export const num = (n: number) => (Math.abs(n) < 5e-3 ? 0 : n).toLocaleString("e
 /** Degrees to 0.1°: 45 → "45°". */
 export const deg = (a: number) => `${(Math.round(a * 10) / 10).toLocaleString("en-US")}°`;
 
-/** File → Settings: circles, cylinders and spheres are sized by their radius (default) or diameter (localStorage). */
+/** File → Settings: circles, cylinders, spheres and polygons (corner to corner) are sized by their radius (default) or diameter (localStorage). */
 export const CIRCLE_SIZE_KEY = "yddd.circleSize";
 export const byDiameter = () => localStorage.getItem(CIRCLE_SIZE_KEY) === "d";
 /** Settings: solids' opacity, % — normally and in x-ray. */

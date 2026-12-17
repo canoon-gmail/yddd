@@ -1230,6 +1230,7 @@ export class App implements ToolHost {
       case "op.bump": return this.opBump();
       case "op.punch": return this.opPunch();
       case "bool.union": return this.boolean("union");
+      case "bool.unionHollow": return this.boolean("union", undefined, true);
       case "bool.subtract": return this.boolean("subtract");
       case "bool.intersect": return this.boolean("intersect");
 
@@ -6912,11 +6913,11 @@ export class App implements ToolHost {
   // ================================================================ booleans
 
   /** `target`: the solid that's kept (the others joined to / taken from it) — the right-clicked one; else the first selected. */
-  private boolean(op: BooleanOp, target?: number): void {
+  private boolean(op: BooleanOp, target?: number, hollow = false): void {
     this.endInteractions();
     const sel = this.selectedBodyIds(), ids = target !== undefined && sel.includes(target) ? [target, ...sel.filter((id) => id !== target)] : sel;
-    const label = { union: "Union", subtract: "Subtract", intersect: "Intersect" }[op];
-    if (ids.length === 1) return this.pickBooleanTool(op, ids[0], label);
+    const label = hollow ? "Join hollow" : { union: "Union", subtract: "Subtract", intersect: "Intersect" }[op];
+    if (ids.length === 1) return this.pickBooleanTool(op, ids[0], label, hollow);
     if (ids.length < 2) {
       this.toast("Boolean: select a solid first (then press the key and click the other solid).", "error");
       return;
@@ -6932,7 +6933,7 @@ export class App implements ToolHost {
     this.runBusy(true, `${label} of ${ids.length} ${flat.length ? "faces" : "solids"}…`, async () => {
       let made: number[] | null;
       try {
-        made = await this.applyBoolean(op, targetId, toolIds, label, false, true);
+        made = await this.applyBoolean(op, targetId, toolIds, label, false, true, hollow);
       } catch (err) {
         if (err instanceof JobCancelled) return this.toast(`${label} stopped — nothing changed`);
         return this.fail(err);
@@ -7036,12 +7037,13 @@ export class App implements ToolHost {
    * if a union would leave solids that don't touch in one body. Throws on failure.
    */
   /** `keep`: the tool solids stay (Subtract with "Keep the clicked solid"). */
-  private async applyBoolean(op: BooleanOp, targetId: number, toolIds: number[], label: string, keep = false, background = false): Promise<number[] | null> {
+  private async applyBoolean(op: BooleanOp, targetId: number, toolIds: number[], label: string, keep = false, background = false, hollow = false): Promise<number[] | null> {
     const target = this.doc.get(targetId)!;
     const tools = toolIds.map((id) => this.doc.get(id)!);
     if (target.kind === "face" || tools.some((b) => b.kind === "face")) return await this.applyFaceBoolean(op, target, tools, label, keep);
     if (target.kind === "mesh" || tools.some((b) => b.kind === "mesh")) return await this.applyMeshBoolean(op, target, tools, label, keep);
-    if (mn.goesNative(target.shape)) return await this.applyBooleanNative(op, targetId, toolIds, label, keep);
+    if (mn.goesNative(target.shape)) return await this.applyBooleanNative(op, targetId, toolIds, label, keep, hollow);
+    if (hollow) throw new Error("Join hollow requires the native kernel");
     // A heavy one (`background`) in the background kernel: the app stays live, the busy dialog's Stop ends it
     // (mended: the background kernel's result, valid there, can come back here failing the check — see mended)
     const result = mended(background && this.bgKernel.ready
@@ -7077,10 +7079,10 @@ export class App implements ToolHost {
   }
 
   /** applyBoolean in the native doc kernel (kernel=native; mainNativeOps booleanBody — the same steps and messages). */
-  private async applyBooleanNative(op: BooleanOp, targetId: number, toolIds: number[], label: string, keep: boolean): Promise<number[] | null> {
+  private async applyBooleanNative(op: BooleanOp, targetId: number, toolIds: number[], label: string, keep: boolean, hollow = false): Promise<number[] | null> {
     const target = this.doc.get(targetId)!;
     const tools = toolIds.map((id) => this.doc.get(id)!);
-    const r = await mn.booleanBody(op, this.solidOf(targetId, label), toolIds.map((id) => this.solidOf(id, label)));
+    const r = await mn.booleanBody(hollow ? "unionHollow" : op, this.solidOf(targetId, label), toolIds.map((id) => this.solidOf(id, label)));
     if (!this.doc.get(targetId) || toolIds.some((id) => !this.doc.get(id))) return null; // (gone meanwhile)
     if ("empty" in r) throw new Error("result is empty (the solids do not overlap?)");
     if ("broken" in r) throw new Error(`OpenCascade couldn't ${label.toLowerCase()} these solids exactly (the result came out broken) — nothing changed`);
@@ -7195,7 +7197,7 @@ export class App implements ToolHost {
   }
 
   /** A + key + B (+ C ...): each click on another solid applies the operation to A right away. */
-  private pickBooleanTool(op: BooleanOp, targetId: number, label: string): void {
+  private pickBooleanTool(op: BooleanOp, targetId: number, label: string, hollow = false): void {
     const target = this.doc.get(targetId);
     if (!target) return;
     const verb = op === "subtract" ? "subtract from" : op === "union" ? "join with" : "intersect with";
@@ -7342,11 +7344,11 @@ export class App implements ToolHost {
     /** apply's join, the solids checked. */
     const join = (ids: number[]) => {
       // (always in the background: see boolean)
-      this.runBusy(true, `${label === "Subtract" ? "Subtracting" : label === "Union" ? "Joining" : "Intersecting"} ${ids.length} solid${ids.length > 1 ? "s" : ""}…`, async () => {
+      this.runBusy(true, `${label === "Subtract" ? "Subtracting" : label === "Intersect" ? "Intersecting" : "Joining"} ${ids.length} solid${ids.length > 1 ? "s" : ""}…`, async () => {
         try {
           const tools = ids.map((id) => this.doc.get(id)!);
           const records = this.doc.arrays.filter((r) => [...r.sources, ...r.copies].some((id) => ids.includes(id)));
-          if (await this.applyBoolean(op, targetId, ids, label, op === "subtract" && keep, true)) {
+          if (await this.applyBoolean(op, targetId, ids, label, op === "subtract" && keep, true, hollow)) {
             if (op === "subtract") usedRecords.push(...records.filter((r) => !usedRecords.includes(r)));
             count += ids.length;
             if (op === "subtract") used.push(...tools);
@@ -13277,7 +13279,7 @@ export class App implements ToolHost {
     }
   }
 
-  /** File → Settings: a Radius | Diameter switch for circles, cylinders and spheres; Snap: Auto (Ctrl: free) | Hold Ctrl; Orbit around: View centre | Selection; solids' opacity (normal / x-ray). Saved at once (localStorage). */
+  /** File → Settings: a Radius | Diameter switch for circles, cylinders, spheres and polygons (corner to corner); Snap: Auto (Ctrl: free) | Hold Ctrl; Orbit around: View centre | Selection; solids' opacity (normal / x-ray). Saved at once (localStorage). */
   private settingsDialog(): void {
     document.getElementById("props-dlg")?.remove();
     const dlg = document.createElement("form");
@@ -13285,7 +13287,7 @@ export class App implements ToolHost {
     dlg.innerHTML =
       `<h4>Settings</h4>` +
       `<label class="range-row" title="The size of the text on the menu bar and its menus, the toolbar, the Recent strip and the Sketch bar"><span>UI Scale</span><input type="range" data-k="tbtext" min="80" max="160" step="10"><output></output></label>` +
-      `<div class="seg-row"><span>Circles, cylinders, spheres</span><span class="seg"><button type="button" class="btn" data-v="r">Radius</button><button type="button" class="btn" data-v="d">Diameter</button></span></div>` +
+      `<div class="seg-row"><span>Circles, cylinders, spheres, polygons</span><span class="seg"><button type="button" class="btn" data-v="r">Radius</button><button type="button" class="btn" data-v="d">Diameter</button></span></div>` +
       `<div class="seg-row" title="Auto: tools snap without a key, Ctrl places freely. Hold Ctrl: no snapping unless Ctrl is held"><span>Snap</span><span class="seg snap-seg"><button type="button" class="btn" data-v="auto">Auto (Ctrl: free)</button><button type="button" class="btn" data-v="ctrl">Hold Ctrl</button></span></div>` +
       `<div class="seg-row" title="Selection: orbiting — and Top / Front / Right / Iso — turn about the selected objects, which stay put on screen (nothing selected: the view's centre)"><span>Orbit around</span><span class="seg orbit-seg"><button type="button" class="btn" data-v="view">View centre</button><button type="button" class="btn" data-v="selection">Selection</button></span></div>` +
       `<label class="range-row" title="How solid the solids look normally — 100%: opaque"><span>Solid opacity</span><input type="range" data-k="solid" min="5" max="100" step="5"><output></output></label>` +

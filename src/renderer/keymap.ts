@@ -96,6 +96,7 @@ export const COMMANDS: Command[] = [
   ]),
   ...grp("Boolean", [
     ["bool.union", "Union"],
+    ["bool.unionHollow", "Join hollow (open inside)"],
     ["bool.subtract", "Subtract"],
     ["bool.intersect", "Intersect"],
   ]),

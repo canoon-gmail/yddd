@@ -57,6 +57,7 @@ export const TOOLBAR: { title: string; items: ToolbarItem[]; drawer?: boolean }[
     drawer: true,
     items: [
       { cmd: "bool.union", icon: "union", label: "Union" },
+      { cmd: "bool.unionHollow", icon: "union", label: "Join hollow" },
       { cmd: "bool.subtract", icon: "subtract", label: "Subtract" },
       { cmd: "bool.intersect", icon: "intersect", label: "Intersect" },
     ],
