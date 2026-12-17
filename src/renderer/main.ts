@@ -4306,9 +4306,17 @@ export class App implements ToolHost {
     // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes); kernel=native: in the doc kernel
     const native = mn.goesNative(this.doc.get(bodyId)?.shape);
     const nativeShell = async (t: number) => {
-      const before = this.doc.get(bodyId), res = await nx.shelled(this.solidOf(bodyId, name), ids, t);
-      if (this.timing) console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
-      return this.doc.get(bodyId) === before ? res.shape : null;
+      // (the busy dialog says which way the doc kernel is trying — a hard solid takes half a minute, user 2026-12-17)
+      const quiet = window.yddd.onKernelDocProgress?.((p) => {
+        if (p.op === "shell" && p.way) this.busySay(`${name} — trying ${p.way} (${p.done} of ${p.total})…`);
+      });
+      try {
+        const before = this.doc.get(bodyId), res = await nx.shelled(this.solidOf(bodyId, name), ids, t);
+        if (this.timing) console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
+        return this.doc.get(bodyId) === before ? res.shape : null;
+      } finally {
+        quiet?.();
+      }
     };
     // The exact shell failed (a ruled loft joined to a cone: OpenCascade's shell gave up every way): the draft as a
     // mesh in the solid's place — moved, rotated, scaled and exported like an imported STL, not edited (only with
@@ -4353,6 +4361,7 @@ export class App implements ToolHost {
               // (how far each of them can be rounded: the advice only asks for what they take — up to 10 s, behind the
               // busy dialog)
               const want = sharp?.some((x) => x.convex) ? Math.floor(t) + 1 : 1;
+              if (sharp?.length) this.busySay(`${name} — no way worked; checking which of ${sharp.length} sharp edges can be rounded…`);
               const limits = sharp?.length && this.doc.get(bodyId) === before ? await nf.roundLimitsAsync(before!.shape as Shape, sharp.map((x) => x.id), want).catch(() => undefined) : undefined;
               if (this.doc.get(bodyId) !== before) throw e;
               return asMesh(e, t, sharp, limits);
@@ -6995,6 +7004,12 @@ export class App implements ToolHost {
     } finally {
       busy.close();
     }
+  }
+
+  /** The busy dialog's text, if it's up (a long call's progress). */
+  private busySay(text: string): void {
+    const el = document.querySelector("#busy .busy-text");
+    if (el) el.textContent = text;
   }
 
   /**

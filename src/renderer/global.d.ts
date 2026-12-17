@@ -56,6 +56,9 @@ interface YDDDApi {
   kernelEnd?(slot: number): void;
   /** A background kernel process died on its own. */
   onKernelGone(cb: (reason: string, slot: number) => void): void;
+  /** The doc kernel's progress while a long call runs (the Tauri app: readMany; shellSolidWay with the way begun); the
+   * returned function stops `cb`. */
+  onKernelDocProgress?(cb: (p: { op?: string; done?: number; total?: number; way?: string }) => void): () => void;
   onMenu(cb: (cmd: string) => void): void;
   /** Open Recent → Clear Recent (YDDD's own menu bar). */
   clearRecent(): Promise<void>;
