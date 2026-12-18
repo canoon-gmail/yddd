@@ -74,6 +74,7 @@ export const COMMANDS: Command[] = [
     ["op.chamfer", "Chamfer"],
     ["op.shell", "Shell"],
     ["op.tube", "Tube: like Shell, open at both ends — select one flat end face, the other end opens with it"],
+    ["op.shell2", "Shell2: Shell for any solid (gears, lofts, imports) — one flat face opened; the outside exact, the inside in fine steps"],
     ["op.curveFace", "Curve face: flat faces (a scanned logo, text) onto a round side (a cup, a tapered glass) or a flat face, pushed out"],
     ["op.project", "Project: flat faces (a window sketched on a view) pushed straight onto a solid — its outline as seen from there — as panels on the surface, raised or cut in"],
     ["op.close", "Close: fill a face's flat openings into a solid"],

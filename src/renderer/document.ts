@@ -104,6 +104,9 @@ interface BodyBase {
   readonly gear?: GearRecord;
   /** Soft edges (Ctrl+H on edges): by place in its shape's edges — drawn in its own colour a little lighter, not dark. */
   readonly soft?: readonly number[];
+  /** Shell2's cavity (rustocc shell2::cavity_parts): its faces and the edges between them, by place — not snapped to,
+   * edges drawn soft (thousands of steps inside). Kept while the shape keeps its faces and edges (moved, turned). */
+  readonly inside?: Inside;
   /** A mesh's faces coloured by "/" Colour (to point them out — to the AI agents too): face number → "#rrggbb". */
   readonly faceColors?: FaceColors;
   /** A circle sized by Fit to paths: the two paths (ids) it touches — changing one sizes it again (see Doc.followFits). */
@@ -509,7 +512,7 @@ export class Doc {
    * Start over with the given bodies (used by New / Open). Clears history. A dimension's `body` here
    * is an index into `bodies` (as saved in a file), turned into that body's new id.
    */
-  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; faceColors?: FaceColors })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
+  reset(bodies: (BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; inside?: Inside; faceColors?: FaceColors })[] = [], filePath: string | null = null, guides: readonly Guide[] = [], dims: readonly Dimension[] = [], arrays: readonly ArrayRecord[] = [], looks: GroupLooks = {}): void {
     this.guideList = guides;
     this.counters.clear();
     this.nextId = 1;
@@ -576,14 +579,25 @@ function liveLooks(looks: GroupLooks, bodies: Snapshot): GroupLooks {
 
 /** A shape's edge count: its native twin's (kernel=native, no replicad list made), else replicad's. */
 const edgeCount = (s: Shape): number => twinOf(s)?.info.counts.edges ?? s.edges.length;
+const faceCount = (s: Shape): number => twinOf(s)?.info.counts.faces ?? s.faces.length;
+
+/** Body.inside: a Shell2 cavity's faces and edges, by place. */
+export type Inside = { readonly faces: readonly number[]; readonly edges: readonly number[] };
 
 /** `b` with new geometry (same id / name). A face body may become a solid (push/pull); a mesh stays a mesh. */
 export function withShape(b: Body, shape: Geom): Body {
   if ((b.kind === "mesh") !== isMesh(shape)) throw new Error(`${b.name}: a mesh and a solid cannot replace each other`);
   // (its soft edges, by place: kept while the shape keeps its edges — moved, turned, scaled —, else dropped)
-  if (b.soft && (isMesh(shape) || isMesh(b.shape) || edgeCount(shape as Shape) !== edgeCount(b.shape as Shape))) {
-    const { soft: _s, ...rest } = b;
-    return { ...rest, shape } as Body;
+  const same = (count: (s: Shape) => number) => !isMesh(shape) && !isMesh(b.shape) && count(shape as Shape) === count(b.shape as Shape);
+  let out = b;
+  if (b.soft && !same(edgeCount)) {
+    const { soft: _s, ...rest } = out;
+    out = rest as Body;
   }
-  return { ...b, shape } as Body;
+  // (Shell2's cavity: kept as long as faces and edges both keep their places)
+  if (b.inside && !(same(edgeCount) && same(faceCount))) {
+    const { inside: _i, ...rest } = out;
+    out = rest as Body;
+  }
+  return { ...out, shape } as Body;
 }

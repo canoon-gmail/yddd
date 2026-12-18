@@ -176,6 +176,15 @@ export const shelled = (shape: Shape, faceIds: Iterable<number>, t: number): Pro
     return { shape: await nshape(r.shape), steps: r.steps };
   });
 
+/** Shell2 (rustocc shell2::mesh_shell): hollowed through one flat face by its mesh — any solid, the inside in steps;
+ * `inside` its cavity's faces and edges by place (Body.inside). */
+export const shelled2 = (shape: Shape, faceId: number, t: number): Promise<{ shape: Shape; inside: { faces: number[]; edges: number[] } }> =>
+  timed("shell2", async () => {
+    const src = await refFor(shape);
+    const r = await call<{ shape: ShapeRef; inside: { faces: number[]; edges: number[] } }>("shell2", [src, places(shape, "face", [faceId])[0], t], bodyWant(src.info.counts.faces * 2));
+    return { shape: await nshape(r.shape), inside: r.inside };
+  });
+
 /** kernel.ts offsetFace / offsetRing: new face(s) from a flat face (`keep`: their texts fetched). */
 export const offsetFaced = (shape: Shape, faceId: number, d: number, round: boolean, ring: boolean, keep: boolean): Promise<Shape[]> =>
   timed(keep ? "offset" : "offset preview", async () => {

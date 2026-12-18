@@ -392,7 +392,7 @@ const MESH_QUALITY_KEY = "yddd.meshQuality";
 
 
 /** A body as saved in a .yddd file (see App.savedBody). */
-type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors };
+type SavedBody = { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; inside?: Body["inside"]; faceColors?: FaceColors };
 
 /** What Ctrl+C leaves for every YDDD window (see App.copySelection). */
 type CopiedObjects = { format: "yddd-copy"; version: number; from: string; bodies: SavedBody[]; looks?: GroupLooks; images?: Record<string, string> };
@@ -1201,6 +1201,7 @@ export class App implements ToolHost {
       case "op.chamfer": return this.opEdges("chamfer");
       case "op.shell": return this.opShell();
       case "op.tube": return this.opTube();
+      case "op.shell2": return this.opShell2();
       case "op.curveFace": return this.opCurveFace();
       case "op.project": return this.opProject();
       case "op.close": return this.closeOpenings();
@@ -1387,6 +1388,12 @@ export class App implements ToolHost {
   }
 
   private click(e: PointerEvent): void {
+    // (a move / turn still being made — a heavy solid's, seconds in the doc kernel: the click waits for it — clicking
+    // the empty space, which ends the move, ended it before it was in and it was dropped — user 2026-12-17)
+    if (this.xfPending) {
+      this.xfClickAfter = e;
+      return;
+    }
     if (this.mode === "body") this.bodyClick = { at: e.timeStamp, body: this.viewport.pick(e.clientX, e.clientY, "body")?.body ?? -1 };
     this.clearGuideGroup();
     if (this.selDim >= 0) {
@@ -1980,6 +1987,11 @@ export class App implements ToolHost {
       }
       if (e.key === "Enter" && this.xf && !this.tool) {
         e.preventDefault();
+        // (a move still being made: done once it's in)
+        if (this.xfPending) {
+          this.xfDoneAfter = true;
+          return;
+        }
         const done = this.xf.mode === "translate" ? "Move done" : "Rotate done";
         this.stopTransform(); // done moving / rotating
         this.toast(done);
@@ -4225,6 +4237,20 @@ export class App implements ToolHost {
   }
 
   /**
+   * Shell2 ("/" panel, user 2026-12-17): Shell for any solid — one flat face opened, the cavity made from the solid's
+   * mesh in fine steps and cut from it (rustocc shell2): the outside stays exact. For what Shell can't hollow (a gear's
+   * hundreds of sharp edges, lofts). The doc kernel only (kernel=native).
+   */
+  private opShell2(): void {
+    const faces = this.selection.filter((s) => s.kind === "face");
+    if (faces.length !== 1) return this.toast("Shell2: select one flat face to open, on a solid (Face mode, key 2)", "error");
+    const b = this.doc.get(faces[0].body);
+    if (b?.kind !== "solid") return this.toast("Shell2 works on solids", "error");
+    if (!mn.goesNative(b.shape)) return this.toast("Shell2 needs the native kernel", "error");
+    this.shellOp(b.id, new Set([faces[0].id]), "Shell2");
+  }
+
+  /**
    * Shell on a mesh, the slicer's way (see shellLayers): the selected faces opened (none: a sealed hollow), walls
    * Thickness thick (always inward), the inside clean in layers; the preview is the real result.
    */
@@ -4301,16 +4327,24 @@ export class App implements ToolHost {
   }
 
   /** Shell / Tube: the panel (Thickness), the draft preview, the exact one on Apply (see opShell) — `ids` the faces opened. */
-  private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube"): void {
+  private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube" | "Shell2"): void {
     // The preview a quick draft (Viewport.showGhostShell); the exact shell, slow on curved solids (seconds), made only on
     // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes); kernel=native: in the doc kernel
     const native = mn.goesNative(this.doc.get(bodyId)?.shape);
+    // (Shell2's cavity, with the shape it came with: kept on the solid — not snapped to, its edges soft)
+    let inside: { shape: Shape; faces: number[]; edges: number[] } | null = null;
     const nativeShell = async (t: number) => {
       // (the busy dialog says which way the doc kernel is trying — a hard solid takes half a minute, user 2026-12-17)
       const quiet = window.yddd.onKernelDocProgress?.((p) => {
         if (p.op === "shell" && p.way) this.busySay(`${name} — trying ${p.way} (${p.done} of ${p.total})…`);
+        if (p.op === "shell2" && p.way) this.busySay(`${name} — ${p.way} (${p.done} of ${p.total})…`);
       });
       try {
+        if (name === "Shell2") {
+          const before = this.doc.get(bodyId), made = await nx.shelled2(this.solidOf(bodyId, name), [...ids][0], t);
+          inside = { shape: made.shape, ...made.inside };
+          return this.doc.get(bodyId) === before ? made.shape : null;
+        }
         const before = this.doc.get(bodyId), res = await nx.shelled(this.solidOf(bodyId, name), ids, t);
         if (this.timing) console.info(`[timing] Shell tries: ${res.steps.join(" · ")}`);
         return this.doc.get(bodyId) === before ? res.shape : null;
@@ -4335,7 +4369,10 @@ export class App implements ToolHost {
       computeAsync: !native ? undefined : async ({ t }) => {
         if (t <= 0) throw new Error("thickness must be greater than 0");
         const put = (s: Shape) => {
-          this.doc.replaceShapes(new Map([[bodyId, s]]), name);
+          if (inside?.shape === s) {
+            const { faces, edges } = inside;
+            this.doc.commit(this.doc.bodies.map((b) => (b.id === bodyId ? { ...withShape(b, s), inside: { faces, edges } } : b)), name);
+          } else this.doc.replaceShapes(new Map([[bodyId, s]]), name);
           return { select: [bodyId] };
         };
         // (not on screen: the exact one as the preview)
@@ -9079,12 +9116,41 @@ export class App implements ToolHost {
   /** Last gizmo drag, so Tab can prefill (and correct) it. */
   private lastXf: { r: TransformResult; ids: string } | null = null;
 
-  private async applyTransform(r: TransformResult): Promise<void> {
-    if (!this.xf) return;
+  private applyTransform(r: TransformResult): Promise<void> {
+    if (!this.xf) return Promise.resolve();
     this.lastXf = { r, ids: this.xf.ids.join() };
     this.repeatOps.push(r);
     this.shiftPivot([r]);
-    const xf = this.xf, version = this.doc.version;
+    // (one at a time: a drag while another is still being made — a heavy solid's, seconds in the doc kernel — waits,
+    // then goes on from where that one leaves the bodies, as the drag did; was dropped, the model having changed)
+    const ids = this.xf.ids.join();
+    this.xfPending++;
+    const run = this.xfQueue.then(() => this.applyTransformNow(r, ids)).finally(() => {
+      this.xfPending--;
+      // (a click while it was being made: now)
+      const click = this.xfPending ? null : this.xfClickAfter;
+      if (click) {
+        this.xfClickAfter = null;
+        this.click(click);
+      }
+      // (Enter while it was being made: done now)
+      if (!this.xfPending && this.xfDoneAfter) {
+        this.xfDoneAfter = false;
+        if (this.xf) {
+          const done = this.xf.mode === "translate" ? "Move done" : "Rotate done";
+          this.stopTransform();
+          this.toast(done);
+        }
+      }
+    });
+    this.xfQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async applyTransformNow(r: TransformResult, ids: string): Promise<void> {
+    const why = !this.xf ? "the move ended" : this.xf.ids.join() !== ids ? "other objects selected" : null;
+    if (why) return this.transformDropped(r, why);
+    const xf = this.xf!, version = this.doc.version;
     const m = r.type === "translate"
       ? new THREE.Matrix4().makeTranslation(...r.vector)
       : new THREE.Matrix4().makeTranslation(...r.center)
@@ -9101,14 +9167,32 @@ export class App implements ToolHost {
     } finally {
       if (native) this.viewport.clearGhost();
     }
-    // (changed meanwhile — another step, Esc: this one dropped)
-    if (this.xf !== xf || this.doc.version !== version) return;
+    // (changed meanwhile — Esc, other bodies, another step: this one dropped; the gizmo only brought up again on the same
+    // bodies — a selection refresh while a heavy solid was moved natively: kept — user 2026-12-17, Shell2's 8000-face
+    // solid went back to where it was on every move)
+    if (!this.xf || this.xf.ids.join() !== ids || this.doc.version !== version) {
+      return this.transformDropped(r, !this.xf ? "the move ended" : this.xf.ids.join() !== ids ? "other objects selected" : `a step meanwhile: ${this.doc.undoLabel ?? "?"}`);
+    }
     const mode = this.xf.mode;
     this.setDimMove(new Map(this.xf.ids.map((id) => [id, { matrix: m }])), true);
     this.commitTransform(shapes, mode === "translate" ? "Move" : "Rotate");
     this.setDimMove(null);
     this.startTransform(mode, true); // keep the gizmo on the moved bodies
   }
+
+  /** A gizmo move / turn not applied, the model having changed while it was made: said, with why. */
+  private transformDropped(r: TransformResult, why: string): void {
+    console.warn(`[transform] dropped — ${why}`);
+    this.toast(`${r.type === "translate" ? "Move" : "Rotate"}: the model changed while it was being made — not applied (${why})`, "error", 9000);
+  }
+
+  /** Gizmo moves / turns being made (applyTransform's queue, awaiting the doc kernel): a canvas click, Enter wait. */
+  private xfPending = 0;
+  private xfQueue: Promise<void> = Promise.resolve();
+  /** Enter pressed while moves were being made: the gizmo closed once they're in. */
+  private xfDoneAfter = false;
+  /** The last canvas click while moves were being made: handled once they're in. */
+  private xfClickAfter: PointerEvent | null = null;
 
   /** Keep an explicit gizmo pivot (from Shift+G) on the moved bodies. */
   private shiftPivot(rs: TransformResult[]): void {
@@ -12796,7 +12880,7 @@ export class App implements ToolHost {
       ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}),
       // (path ids: only read back with the history, where ids are kept)
       ...(b.fit ? { fit: b.fit } : {}),
-      ...(b.soft ? { soft: b.soft } : {}),
+      ...(b.soft ? { soft: b.soft } : {}), ...(b.inside ? { inside: b.inside } : {}),
       ...(b.faceColors ? { faceColors: b.faceColors } : {}),
     };
   }
@@ -12836,7 +12920,7 @@ export class App implements ToolHost {
     // History: body / shape references — negative: the model's own bodies[-r - 1]; else the history's lists.
     const bodyRef = new Map<Body, number>(cur.map((b, i) => [b, -(i + 1)]));
     const shapeRef = new Map<object, number>(cur.map((b, i) => [b.shape, -(i + 1)]));
-    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors; s: number }[] = [];
+    const pool: { id: number; name: string; kind: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; inside?: Body["inside"]; faceColors?: FaceColors; s: number }[] = [];
     const shapes: string[] = [];
     let size = 0;
     const refBody = (b: Body): number => {
@@ -12850,7 +12934,7 @@ export class App implements ToolHost {
         shapeRef.set(b.shape, sr);
       }
       r = pool.length;
-      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}), s: sr });
+      pool.push({ id: b.id, name: b.name, kind: b.kind, ...(b.group ? { group: b.group } : {}), ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.fit ? { fit: b.fit } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.inside ? { inside: b.inside } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}), s: sr });
       bodyRef.set(b, r);
       return r;
     };
@@ -12932,7 +13016,7 @@ export class App implements ToolHost {
   private loadModel(text: string, filePath: string | null): void {
     const json = JSON.parse(text) as {
       format: string;
-      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; faceColors?: FaceColors }[];
+      bodies: { name: string; kind?: BodyKind; brep?: string; mesh?: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; fit?: Body["fit"]; soft?: readonly number[]; inside?: Body["inside"]; faceColors?: FaceColors }[];
       looks?: GroupLooks;
       images?: Record<string, string>;
       guides?: Guide[];
@@ -12946,9 +13030,9 @@ export class App implements ToolHost {
     this.justLoaded = true; // (cleared by the change it makes — see onDocChange)
     const geom = (kind: string | undefined, text: string): BodyGeom => this.geomOf(kind, text);
     loadImages(json.images);
-    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; faceColors?: FaceColors } => {
+    const bodies = json.bodies.map((b): BodyGeom & { name: string; group?: string; text?: TextRecord; look?: Look; locked?: true; picture?: PictureRecord; gear?: GearRecord; soft?: readonly number[]; inside?: Body["inside"]; faceColors?: FaceColors } => {
       const group = typeof b.group === "string" && b.group ? { group: b.group } : {};
-      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}) };
+      return { name: b.name, ...geom(b.kind, b.kind === "mesh" ? b.mesh! : b.brep!), ...group, ...(b.text ? { text: b.text } : {}), ...(b.look ? { look: b.look } : {}), ...(b.locked ? { locked: true as const } : {}), ...(b.picture ? { picture: b.picture } : {}), ...(b.gear ? { gear: b.gear } : {}), ...(b.soft ? { soft: b.soft } : {}), ...(b.inside ? { inside: b.inside } : {}), ...(b.faceColors ? { faceColors: b.faceColors } : {}) };
     });
     const looks = json.looks ?? {};
     this.endInteractions();
@@ -12959,7 +13043,7 @@ export class App implements ToolHost {
     for (const r of json.kept ?? []) {
       try {
         const g = geom(r.kind, (r.kind === "mesh" ? r.mesh : r.brep) ?? "");
-        this.kept.push({ id: 0, name: r.name, ...g, ...(r.group ? { group: r.group } : {}), ...(r.text ? { text: r.text } : {}), ...(r.look ? { look: r.look } : {}), ...(r.picture ? { picture: r.picture } : {}), ...(r.gear ? { gear: r.gear } : {}), ...(r.soft ? { soft: r.soft } : {}), ...(r.faceColors ? { faceColors: r.faceColors } : {}) } as Body);
+        this.kept.push({ id: 0, name: r.name, ...g, ...(r.group ? { group: r.group } : {}), ...(r.text ? { text: r.text } : {}), ...(r.look ? { look: r.look } : {}), ...(r.picture ? { picture: r.picture } : {}), ...(r.gear ? { gear: r.gear } : {}), ...(r.soft ? { soft: r.soft } : {}), ...(r.inside ? { inside: r.inside } : {}), ...(r.faceColors ? { faceColors: r.faceColors } : {}) } as Body);
       } catch {
         /* (one that can't be read: left out) */
       }
@@ -12977,7 +13061,7 @@ export class App implements ToolHost {
             const p = h.bodies[r];
             let shape = p.s < 0 ? current[-p.s - 1].shape : shapeOf.get(p.s);
             if (!shape) shapeOf.set(p.s, (shape = geom(p.kind, h.shapes[p.s]).shape));
-            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}), ...(p.soft ? { soft: p.soft } : {}), ...(p.faceColors ? { faceColors: p.faceColors } : {}) } as Body;
+            b = { id: p.id, name: p.name, kind: p.kind, shape, ...(p.group ? { group: p.group } : {}), ...(p.text ? { text: p.text } : {}), ...(p.look ? { look: p.look } : {}), ...(p.locked ? { locked: true as const } : {}), ...(p.picture ? { picture: p.picture } : {}), ...(p.gear ? { gear: p.gear } : {}), ...(p.fit ? { fit: p.fit } : {}), ...(p.soft ? { soft: p.soft } : {}), ...(p.inside ? { inside: p.inside } : {}), ...(p.faceColors ? { faceColors: p.faceColors } : {}) } as Body;
             made.set(r, b);
           }
           return b;

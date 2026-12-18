@@ -1026,6 +1026,8 @@ export class Viewport {
     const all: { hashCode: number }[] = nat ? nat.edges : (body.shape as Shape).edges;
     const ids = new Set(nat ? nat.nearSmoothEdgeIds : nearSmoothEdgeIds(body.shape as Shape));
     for (const i of body.soft ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
+    // (Shell2's cavity: thousands of steps' edges — soft, not a dark web inside)
+    for (const i of body.inside?.edges ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
     if (!ids.size) return { drawPos: edgePos, softPos: null };
     const draw: number[] = [], soft: number[] = [];
     for (const g of groups) {
@@ -1945,8 +1947,9 @@ export class Viewport {
       if (!underGhost && this.locked.has(v.body.id)) continue; // (not picked; snapped to, see snapAt)
       if (this.awayFrom(v, px, py, tol)) continue;
       const proj = this.projected(v);
+      const inside = this.insideOf(v).edges;
       for (let e = 0; e < v.edgeIds.length; e++) {
-        if (only && !only(v.body.id, v.edgeIds[e])) continue;
+        if (inside.has(v.edgeIds[e]) || (only && !only(v.body.id, v.edgeIds[e]))) continue;
         const end = v.edgeStarts[e] + v.edgeCounts[e];
         for (let k = v.edgeStarts[e]; k + 1 < end; k += 2) {
           const ax = proj[k * 3], ay = proj[k * 3 + 1], az = proj[k * 3 + 2];
@@ -1994,7 +1997,7 @@ export class Viewport {
           (ox, oy) => ox * e.ox + oy * e.oy < -0.5 * Math.hypot(ox, oy) * e.d)
       : null;
     if (e && !across) return { kind: "edge", body, id: e.edgeId, point: e.point };
-    return hit ? { kind: "face", body, id: hit.faceId, point: hit.point } : null;
+    return hit && !this.insideOf(hit.view).faces.has(hit.faceId) ? { kind: "face", body, id: hit.faceId, point: hit.point } : null;
   }
 
   /** A thread's helix (see coiled): not hovered or picked in Edge mode. */
@@ -2016,6 +2019,8 @@ export class Viewport {
     if (!hit) return null;
     // A mesh with no faces (too big to work them out) is always picked whole.
     if (mode === "body" || (hit.view.body.kind === "mesh" && !meshHasFaces(hit.view.body.shape))) return { kind: "body", body: hit.view.body.id, id: 0, point: hit.point };
+    // (a Shell2 cavity's step: not a face to pick — the solid)
+    if (this.insideOf(hit.view).faces.has(hit.faceId)) return { kind: "body", body: hit.view.body.id, id: 0, point: hit.point };
     return { kind: "face", body: hit.view.body.id, id: hit.faceId, point: hit.point };
   }
 
@@ -2041,6 +2046,28 @@ export class Viewport {
     if (isEdgeRef(ed)) return ed.circle ?? null;
     return circleOf(body.shape as Shape, ed.hashCode);
   }
+
+  /**
+   * A Shell2 cavity's edges and faces (Body.inside, by place) as the ids the views use — not snapped to, hovered or
+   * picked (thousands of steps inside: each pointer move looked at all their edges). Worked out once per body.
+   */
+  private insideOf(v: BodyView): { edges: Set<number>; faces: Set<number> } {
+    const none = Viewport.NO_INSIDE;
+    const ins = v.body.kind === "solid" ? v.body.inside : undefined;
+    if (!ins) return none;
+    const known = this.insideSets.get(v.body);
+    if (known) return known;
+    const ex = this.exactOf(v.body);
+    if (!ex) return none;
+    const got = {
+      edges: new Set<number>(ins.edges.flatMap((i) => (ex.edges[i] ? [ex.edges[i].hashCode] : []))),
+      faces: new Set<number>(ins.faces.flatMap((i) => (ex.faces[i] ? [ex.faces[i].hashCode] : []))),
+    };
+    this.insideSets.set(v.body, got);
+    return got;
+  }
+  private insideSets = new WeakMap<Body, { edges: Set<number>; faces: Set<number> }>();
+  private static readonly NO_INSIDE = { edges: new Set<number>(), faces: new Set<number>() };
 
   /**
    * Snap points of a body: edge end points (vertices), edge midpoints, centres
@@ -2072,7 +2099,11 @@ export class Viewport {
     const ex = (early as unknown as Exact | null) ?? this.exactOf(v.body, true)!;
     const exactEdges = new Map<number, ExactEdge>(ex.edges.map((ed) => [ed.hashCode, ed]));
     const exactFaces = new Map<number, ExactFace>(ex.faces.map((fc) => [fc.hashCode, fc]));
+    // (Shell2's cavity — Body.inside, by place: no snaps on its faces, edges, corners — thousands of steps inside, Move /
+    // Rotate stalled on them, user 2026-12-17)
+    const { edges: quietEdges, faces: quietFaces } = this.insideOf(v);
     for (let e = 0; e < v.edgeIds.length; e++) {
+      if (quietEdges.has(v.edgeIds[e])) continue;
       const s = v.edgeStarts[e], n = v.edgeCounts[e];
       if (n < 2) continue;
       const ed = exactEdges.get(v.edgeIds[e]);
@@ -2152,7 +2183,7 @@ export class Viewport {
     // A cone's tip: a circle of radius 0 (not drawn, so not among the edges above) — a corner.
     const drawn = new Set(v.edgeIds);
     for (const ed of ex.edges) {
-      if (drawn.has(ed.hashCode)) continue;
+      if (drawn.has(ed.hashCode) || quietEdges.has(ed.hashCode)) continue;
       try {
         const a = ed.pointAt(0).toTuple(), b = ed.pointAt(0.5).toTuple();
         if (Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1e-7) add(a[0], a[1], a[2], 0);
@@ -2165,6 +2196,7 @@ export class Viewport {
     const P = g.attributes.position.array as Float32Array, N = g.attributes.normal.array as Float32Array, T = g.index!.array;
     const va = new THREE.Vector3(), vb = new THREE.Vector3(), vc = new THREE.Vector3();
     for (let f = 0; f < v.faceIds.length; f++) {
+      if (quietFaces.has(v.faceIds[f])) continue;
       const [v0, v1] = [v.faceV[f * 2], v.faceV[f * 2 + 1]];
       let planar = true;
       for (let k = v0 + 1; k < v1 && planar; k++) {
