@@ -20,7 +20,7 @@ import { tessellate, circleOf, pointCenter, kindOf, isWire, curvedFaceCenter, cy
 import { imageUrl } from "./picture";
 import { twinView } from "./kernelClient";
 import { isNShape } from "./mainNative";
-import { knownBox } from "./mainNativeOps";
+import { knownBox, movedIdsAny } from "./mainNativeOps";
 import { pictureUVs as kernelPictureUVs } from "./kernelApi.gen";
 import { isEdgeRef, isFaceRef, isShapeRef, type ShapeRef } from "./shapeRef";
 import { MeshBVH, acceleratedRaycast } from "three-mesh-bvh";
@@ -961,7 +961,9 @@ export class Viewport {
     const src = shown.has(body.shape) ? { from: body.shape, R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] as V3 } : rigidSource(body.shape, (s) => shown.has(s));
     const v = src && shown.get(src.from);
     if (!src || !v || v.body.kind === "mesh") return undefined;
-    const ids = movedIds(src.from, body.shape);
+    // (native: by places in the doc kernel's facts — kernel.ts movedIds read their replicad topology, the WASM kernel
+    // loaded for it on Undo of a Shell2 result's move, user 2026-12-18)
+    const ids = isNShape(src.from) || isNShape(body.shape) ? movedIdsAny(src.from as Shape, body.shape as Shape) : movedIds(src.from, body.shape);
     if (!ids) return undefined;
     const { R, t } = src;
     // (a copy that grew too — Macro → Random's: its normals scaled back to length 1)
@@ -1018,7 +1020,7 @@ export class Viewport {
 
   /**
    * A body's edge lines split: the soft ones (Body.soft, by place in its shape's edges — and, on their own, curved faces
-   * meeting at under 2°: nearSmoothEdgeIds) apart from the rest.
+   * meeting at under 2°: nearSmoothEdgeIds) apart from the rest; Shell2's cavity's (Body.inside) not drawn at all.
    */
   private softSplit(body: Body, edgePos: Float32Array, groups: readonly { start: number; count: number; edgeId: number }[]): { drawPos: Float32Array; softPos: Float32Array | null } {
     if (body.kind !== "solid" || isMesh(body.shape)) return { drawPos: edgePos, softPos: null };
@@ -1026,11 +1028,14 @@ export class Viewport {
     const all: { hashCode: number }[] = nat ? nat.edges : (body.shape as Shape).edges;
     const ids = new Set(nat ? nat.nearSmoothEdgeIds : nearSmoothEdgeIds(body.shape as Shape));
     for (const i of body.soft ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
-    // (Shell2's cavity: thousands of steps' edges — soft, not a dark web inside)
-    for (const i of body.inside?.edges ?? []) if (i >= 0 && i < all.length) ids.add(all[i].hashCode);
-    if (!ids.size) return { drawPos: edgePos, softPos: null };
+    // (Shell2's cavity: its steps' edges not drawn — hundreds of hair-thin ledges round a loft, even soft a spider's web
+    // inside: user 2026-12-18)
+    const hidden = new Set<number>();
+    for (const i of body.inside?.edges ?? []) if (i >= 0 && i < all.length) hidden.add(all[i].hashCode);
+    if (!ids.size && !hidden.size) return { drawPos: edgePos, softPos: null };
     const draw: number[] = [], soft: number[] = [];
     for (const g of groups) {
+      if (hidden.has(g.edgeId)) continue;
       const to = ids.has(g.edgeId) ? soft : draw;
       for (let k = g.start * 3; k < (g.start + g.count) * 3; k++) to.push(edgePos[k]);
     }

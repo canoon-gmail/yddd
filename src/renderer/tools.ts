@@ -35,7 +35,7 @@ import {
 } from "./kernel";
 import { circleSize, parseLen, typedUnit } from "./format";
 import { nativeAxisCrossEdge, nativeBounds, nativeIsPlanar, nativeNearestOnEdge, nativeOr, nativePlanarFrame, nativePrimitive, nativeTextFaces, withTexts } from "./toolsNative";
-import { nativeView } from "./mainNative";
+import { isNShape, nativeView } from "./mainNative";
 
 /** The Text tool's letters to make: flat in `frame` at `anchor`, or round a curved face (`curved`). */
 export interface TextJob {
@@ -1638,9 +1638,20 @@ export class GuideTool implements Tool {
    * a big solid (~/test27.yddd, a 700 KB box union) kept the CPU busy while the guide slid.
    */
   private boxes = new WeakMap<object, [number[], number[]]>();
-  private boundsOf(shape: { boundingBox: { bounds: [number[], number[]] } }): [number[], number[]] {
+  private boundsOf(body: { id: number; shape: { boundingBox: { bounds: [number[], number[]] } } }): [number[], number[]] {
+    const shape = body.shape;
     let b = this.boxes.get(shape);
-    if (!b) this.boxes.set(shape, (b = nativeBounds(shape) ?? shape.boundingBox.bounds));
+    if (!b) {
+      // (a native solid whose full facts aren't here yet: its drawn mesh's box — its replicad shape read for the box,
+      // the WASM kernel loaded and a Shell2 result's thousands of faces read in it: the guide stuck for seconds, user
+      // 2026-12-18; not kept, the exact one used once it comes)
+      const exact = nativeBounds(shape);
+      if (!exact && isNShape(shape)) {
+        const m = this.host.viewport.drawnBox(body.id);
+        return m ? [m.min.toArray(), m.max.toArray()] : [[0, 0, 0], [0, 0, 0]];
+      }
+      this.boxes.set(shape, (b = exact ?? shape.boundingBox.bounds));
+    }
     return b;
   }
   /** The reference is a world axis (not an edge): no face, so the guide may go either side. */
@@ -1942,7 +1953,7 @@ export class GuideTool implements Tool {
       inward[slide] = d < 0 ? -1 : 1;
       this.across = null;
       if (hit && hit.body.kind !== "mesh") {
-        const [lo, hi] = this.boundsOf(hit.body.shape);
+        const [lo, hi] = this.boundsOf(hit.body);
         if (hi[slide] - lo[slide] > 1e-6) this.across = { name: hit.body.name, lo: lo[slide], hi: hi[slide] };
       }
       this.ref = { ...r, inward };
