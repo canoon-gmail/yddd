@@ -1202,6 +1202,7 @@ export class App implements ToolHost {
       case "op.shell": return this.opShell();
       case "op.tube": return this.opTube();
       case "op.shell2": return this.opShell2();
+      case "op.tube2": return this.opTube2();
       case "op.curveFace": return this.opCurveFace();
       case "op.project": return this.opProject();
       case "op.close": return this.closeOpenings();
@@ -4251,6 +4252,25 @@ export class App implements ToolHost {
   }
 
   /**
+   * Tube2 ("/" panel, user 2026-12-18): Shell2 open at both ends — one flat end face selected, the flat face at the far
+   * end (facing the other way: tubeOtherEnd) opened with it; the cavity made from the solid's mesh in fine steps (rustocc
+   * shell2::mesh_tube). The doc kernel only (kernel=native).
+   */
+  private opTube2(): void {
+    const faces = this.selection.filter((s) => s.kind === "face");
+    if (faces.length !== 1) return this.toast("Tube2: select one flat end face of a solid (Face mode, key 2) — it and the face at the other end are opened", "error");
+    const b = this.doc.get(faces[0].body);
+    if (b?.kind !== "solid") return this.toast("Tube2 works on solids", "error");
+    if (!mn.goesNative(b.shape)) return this.toast("Tube2 needs the native kernel", "error");
+    const version = this.doc.version, sel = this.selection;
+    void nx.tubeOtherEndAsync(b.shape, faces[0].id).then((other) => {
+      if (this.doc.version !== version || this.selection !== sel || this.op) return;
+      if (other === null) return this.toast("Tube2: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
+      this.shellOp(b.id, new Set([faces[0].id, other]), "Tube2");
+    }, (e) => this.fail(e));
+  }
+
+  /**
    * Shell on a mesh, the slicer's way (see shellLayers): the selected faces opened (none: a sealed hollow), walls
    * Thickness thick (always inward), the inside clean in layers; the preview is the real result.
    */
@@ -4327,7 +4347,7 @@ export class App implements ToolHost {
   }
 
   /** Shell / Tube: the panel (Thickness), the draft preview, the exact one on Apply (see opShell) — `ids` the faces opened. */
-  private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube" | "Shell2"): void {
+  private shellOp(bodyId: number, ids: Set<number>, name: "Shell" | "Tube" | "Shell2" | "Tube2"): void {
     // The preview a quick draft (Viewport.showGhostShell); the exact shell, slow on curved solids (seconds), made only on
     // Apply — in the background kernel, behind the busy dialog (Stop / Esc: nothing changes); kernel=native: in the doc kernel
     const native = mn.goesNative(this.doc.get(bodyId)?.shape);
@@ -4340,8 +4360,9 @@ export class App implements ToolHost {
         if (p.op === "shell2" && p.way) this.busySay(`${name} — ${p.way} (${p.done} of ${p.total})…`);
       });
       try {
-        if (name === "Shell2") {
-          const before = this.doc.get(bodyId), made = await nx.shelled2(this.solidOf(bodyId, name), [...ids][0], t);
+        if (name === "Shell2" || name === "Tube2") {
+          const [face, other] = [...ids], before = this.doc.get(bodyId), solid = this.solidOf(bodyId, name);
+          const made = name === "Tube2" ? await nx.tubed2(solid, face, other, t) : await nx.shelled2(solid, face, t);
           inside = { shape: made.shape, ...made.inside };
           return this.doc.get(bodyId) === before ? made.shape : null;
         }

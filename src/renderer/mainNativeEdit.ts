@@ -185,6 +185,15 @@ export const shelled2 = (shape: Shape, faceId: number, t: number): Promise<{ sha
     return { shape: await nshape(r.shape), inside: r.inside };
   });
 
+/** Tube2 (rustocc shell2::mesh_tube): Shell2 open at both ends — `faceId` and the far end's `otherId`. */
+export const tubed2 = (shape: Shape, faceId: number, otherId: number, t: number): Promise<{ shape: Shape; inside: { faces: number[]; edges: number[] } }> =>
+  timed("tube2", async () => {
+    const src = await refFor(shape);
+    const [f, o] = places(shape, "face", [faceId, otherId]);
+    const r = await call<{ shape: ShapeRef; inside: { faces: number[]; edges: number[] } }>("tube2", [src, f, o, t], bodyWant(src.info.counts.faces * 2));
+    return { shape: await nshape(r.shape), inside: r.inside };
+  });
+
 /** kernel.ts offsetFace / offsetRing: new face(s) from a flat face (`keep`: their texts fetched). */
 export const offsetFaced = (shape: Shape, faceId: number, d: number, round: boolean, ring: boolean, keep: boolean): Promise<Shape[]> =>
   timed(keep ? "offset" : "offset preview", async () => {
