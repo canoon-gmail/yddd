@@ -134,6 +134,11 @@ export interface OpSpec {
    * can't help for these values); the real preview follows once the drag pauses.
    */
   fastDrag?(values: Record<string, number>): boolean;
+  /**
+   * A preview this slow (ms) or slower waits for the drag to pause (default SLOW_PREVIEW_MS) — a quick outline already
+   * (Offset's), a little slower than that, followed as dragged.
+   */
+  slowPreviewMs?(): number;
   /** Shown above the fields (HTML), e.g. what has been picked. */
   note?: string;
   /** Status bar hint instead of the usual one. */

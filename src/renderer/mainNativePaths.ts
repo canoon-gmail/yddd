@@ -251,9 +251,13 @@ export const loopFace = (shape: Shape, edgeIds: number[]): Promise<Shape> =>
     return nshape(await call<ShapeRef>("edgeLoopFace", [await refFor(shape), places], bodyWant(1)));
   });
 
-/** Duplicate / Ctrl+C of a body's face by id (kernel.ts cloneShape(findFace(…))): a face body shape; null: no such face. */
+/**
+ * Duplicate / Ctrl+C of a body's face by id (kernel.ts cloneShape(findFace(…)); rustocc faceDuplicate: a flat one's heavy
+ * B-spline edges fitted again within 0.001 mm — a Subtract's 632-pole hole edge: Offset 1.7 s → 28 ms): a face body
+ * shape; null: no such face.
+ */
 export const faceCopied = (shape: Shape, faceId: number): Promise<Shape | null> =>
   timed("faceCopy", async () => {
     const p = placeOf(shape, "face", faceId);
-    return p < 0 ? null : nshape(await call<ShapeRef>("faceCopy", [await refFor(shape), p], bodyWant(1)));
+    return p < 0 ? null : nshape(await call<ShapeRef>("faceDuplicate", [await refFor(shape), p], bodyWant(1)));
   });

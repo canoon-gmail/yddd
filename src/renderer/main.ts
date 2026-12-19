@@ -294,6 +294,8 @@ const PASTE_BUSY_BYTES = 300_000;
 
 /** Op previews slower than this (ms) are not redone on every drag frame. */
 const SLOW_PREVIEW_MS = 60;
+/** Offset's quick outline (offsetFacesQuick, the doc kernel's — ~90 ms on a heavy face): followed as dragged up to this. */
+const QUICK_OUTLINE_MS = 200;
 /** A Push/Pull's exact preview slower than this (a letter cut into a gear: ~1.2 s): typed values get the instant drag preview, the exact result on Apply. */
 const SLOW_PUSHPULL_MS = 250;
 /** Push/Pull's Apply in the background kernel (behind the busy dialog, Stop / Esc) for a solid this many faces or more — or one slow to preview. */
@@ -2434,7 +2436,7 @@ export class App implements ToolHost {
     this.hud(sp ? `${fmt(v)} ${units} · ${sp.kind}` : `${fmt(v)} ${units}`, drag.at ? new THREE.Vector3(...drag.at(this.opValues().values)) : O.clone().addScaledVector(D, v * unit));
     // (worked out in the background kernel, with an instant preview — Push/Pull on a free-form solid: that one while
     // dragging too, however quick the background is — its answers would come a frame or more behind the arrow)
-    if ((op.previewMs ?? 0) > SLOW_PREVIEW_MS || (!!op.spec.fastDrag && this.asyncOn(op.spec))) {
+    if ((op.previewMs ?? 0) > (op.spec.slowPreviewMs?.() ?? SLOW_PREVIEW_MS) || (!!op.spec.fastDrag && this.asyncOn(op.spec))) {
       // Heavy geometry: recomputing every frame would keep the CPU pegged. Show the instant
       // approximate preview if the op has one, and the real one once the drag pauses.
       if (op.spec.fastDrag?.(this.opValues().values)) op.key = ""; // the real preview must redraw
@@ -2550,6 +2552,8 @@ export class App implements ToolHost {
    * preview at a time, the newest values next.
    */
   private nativeSpecs = new WeakSet<OpSpec>();
+  /** Flat faces (by body shape, face id) whose exact Offset is slow: their preview the quick outline (opOffset). */
+  private slowOffsets = new WeakMap<Shape, Set<number>>();
   /** Native ops whose Apply doesn't use the preview (Push/Pull: the exact solid made then): Apply for these values. */
   private nativeApply = new WeakMap<OpSpec, (values: Record<string, number>) => Promise<{ select: number[]; solidMode?: boolean } | null>>();
   private nativeCommits = new WeakSet<OpOutcome>();
@@ -4809,12 +4813,20 @@ export class App implements ToolHost {
       return;
     }
     const axis = native ? nx.cachedOffsetAxis(body.shape, faceId)! : offsetDragAxis(body.shape, faceId);
+    // (kernel=native: the exact face as the preview — but where that takes long (~/test54.yddd's Face 13, a hole of a
+    // 632-pole curve: 1–3 s each, the CPU busy all the drag) the quick outline, as Offset of several faces, the exact
+    // one made on Apply; the face remembered as slow for the next Offset of it — followed as dragged, ~90 ms each)
+    const slowOn = (this.slowOffsets.get(body.shape) ?? this.slowOffsets.set(body.shape, new Set()).get(body.shape))!;
     this.startOp((native ? (x: OpSpec) => this.nativeSpec(x) : (x: OpSpec) => x)({
       computeAsync: !native ? undefined : async ({ d, round, ring }) => {
-        const faces = await nx.offsetFaced(body.shape, faceId, d, !!round, !!ring, false);
+        const exact = () => nx.offsetFaced(body.shape, faceId, d, !!round, !!ring, false);
+        const quick = slowOn.has(faceId), t0 = performance.now();
+        const shown = quick ? await nx.offsetFacesOf([{ shape: body.shape, faceId }], d, { round: !!round, fill: false, ring: !!ring, join: false }, true) : await exact();
+        if (!quick && performance.now() - t0 > 150) slowOn.add(faceId);
         return this.nativeOutcome({
-          ghost: new Map(faces.map((f, i) => [-1 - i, f] as [number, Shape])),
+          ghost: new Map(shown.map((f, i) => [-1 - i, f] as [number, Shape])),
           commitAsync: async () => {
+            const faces = quick ? await exact() : shown;
             const kept = await Promise.all(faces.map((f) => nx.withText(f)));
             const made = kept.map((f) => this.doc.makeBody(f, ring ? "Ring" : "Face", "face"));
             this.doc.commit([...this.doc.bodies, ...made], ring ? "Offset ring" : "Offset face");
@@ -4822,6 +4834,7 @@ export class App implements ToolHost {
           },
         });
       },
+      slowPreviewMs: () => (slowOn.has(faceId) ? QUICK_OUTLINE_MS : SLOW_PREVIEW_MS),
       title: "Offset face",
       label: "Offset",
       fields: [
@@ -4923,6 +4936,7 @@ export class App implements ToolHost {
         const quick = await nx.offsetFacesOf(nativeItems, v.d, { round: !!v.round, fill: !!v.fill, ring: !!v.ring, join: !!v.join }, true);
         return { ghost: new Map(quick.map((f, i) => [-1 - i, f] as [number, Shape])), commit: () => ({ select: [], then: () => make(v as never) }) };
       },
+      slowPreviewMs: () => (native ? QUICK_OUTLINE_MS : SLOW_PREVIEW_MS),
       title: `Offset ${n} faces`,
       label: "Offset",
       fields: [
