@@ -495,7 +495,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, projectHeight: 0.4, projectCut: false, projectBoth: false, projectJoin: false, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2, tip: 0.5, threadClearance: 0.3, threadProfile: 0, threadRaised: 0 };
+  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, projectHeight: 0.4, projectCut: false, projectBoth: false, projectJoin: false, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2, tip: 0.5, threadClearance: 0.3, threadProfile: 0, threadRaised: 0, threadLeft: 0, threadSizeFrom: 0, threadLength: 0, threadDia: 0 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -4348,16 +4348,20 @@ export class App implements ToolHost {
     const stud = plan.outside ? plan : mplan;
     const both = plan.free[0] && plan.free[1];
     const fmt2 = (x: number) => String(Math.round(x * 100) / 100);
+    // (the pitch always the face's standard one (ISO, from its size — user 2026-12-19); the last Apply's length again on
+    // a round face that size; the other settings always)
+    const dia = (stud ?? plan).diameter, d = this.defaults;
+    const same = d.threadLength > 0 && Math.abs(dia - d.threadDia) < 0.01;
     const fields: OpField[] = [
-      { key: "pitch", label: "Pitch (mm)", value: carry.pitch ?? plan.pitch, step: 0.5, min: 0.1 },
-      { key: "length", label: "Length (mm)", value: Math.min(carry.length ?? plan.length, plan.maxLength), step: 1, min: 0.5, max: plan.maxLength },
+      { key: "pitch", label: "Pitch (mm)", value: carry.pitch ?? (stud ?? plan).pitch, step: 0.5, min: 0.1 },
+      { key: "length", label: "Length (mm)", value: Math.min(carry.length ?? (same ? d.threadLength : plan.length), plan.maxLength), step: 1, min: 0.5, max: plan.maxLength },
     ];
     if (pair) fields.push({ key: "clearance", label: "Clearance (mm)", value: carry.clearance ?? this.defaults.threadClearance, step: 0.05, min: 0 });
     if (stud) fields.push({ key: "raised", label: "Outside thread", type: "select", options: ["Cut into the surface", "Raised on it"], value: carry.raised ?? this.defaults.threadRaised });
     fields.push({ key: "profile", label: "Profile", type: "select", options: ["60° (ISO)", "Bottle (shallow)"], value: bottle ? 1 : 0 });
-    fields.push({ key: "left", label: "Left-hand", type: "checkbox", value: carry.left ?? 0 });
+    fields.push({ key: "left", label: "Left-hand", type: "checkbox", value: carry.left ?? d.threadLeft });
     if (both) fields.push({ key: "other", label: "Start from the other end", type: "checkbox", value: carry.other ?? 0 });
-    if (pair) fields.push({ key: "sizeFrom", label: "Size from", type: "select", options: ["Stud", "Bore"], value: carry.sizeFrom ?? 0 });
+    if (pair) fields.push({ key: "sizeFrom", label: "Size from", type: "select", options: ["Stud", "Bore"], value: carry.sizeFrom ?? d.threadSizeFrom });
     const optsOf = (v: Record<string, number>, len: number, fromHi: boolean | undefined): nx.ThreadOpts => ({
       pitch: v.pitch, length: len, clearance: pair ? v.clearance : 0, raised: !!v.raised, bottle: v.profile === 1, left: !!v.left, ...(fromHi === undefined ? {} : { fromHi }),
     });
@@ -4440,9 +4444,12 @@ export class App implements ToolHost {
         });
       },
       remember: (v) => {
-        if (v.clearance !== undefined) this.defaults.threadClearance = v.clearance;
-        if (v.profile !== undefined) this.defaults.threadProfile = v.profile;
-        if (v.raised !== undefined) this.defaults.threadRaised = v.raised;
+        if (v.clearance !== undefined) d.threadClearance = v.clearance;
+        if (v.profile !== undefined) d.threadProfile = v.profile;
+        if (v.raised !== undefined) d.threadRaised = v.raised;
+        if (v.left !== undefined) d.threadLeft = v.left;
+        if (v.sizeFrom !== undefined) d.threadSizeFrom = v.sizeFrom;
+        if (v.length > 0) Object.assign(d, { threadLength: v.length, threadDia: dia });
       },
       pick: (e) => take(targetAt(e)),
       hover: (e) => {
