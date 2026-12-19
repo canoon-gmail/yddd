@@ -76,6 +76,7 @@ export const COMMANDS: Command[] = [
     ["op.tube", "Tube: like Shell, open at both ends — select one flat end face, the other end opens with it"],
     ["op.shell2", "Shell2: Shell for any solid (gears, lofts, imports) — one flat face opened; the outside exact, the inside in fine steps"],
     ["op.tube2", "Tube2: Shell2 open at both ends — select one flat end face, the other end opens with it; any solid, the inside in fine steps"],
+    ["op.thread", "Thread: a screw thread on a round face — a stud's outside, a bore, a bottle's neck (ISO size and pitch worked out); click a second part's face for a matched pair"],
     ["op.curveFace", "Curve face: flat faces (a scanned logo, text) onto a round side (a cup, a tapered glass) or a flat face, pushed out"],
     ["op.project", "Project: flat faces (a window sketched on a view) pushed straight onto a solid — its outline as seen from there — as panels on the surface, raised or cut in"],
     ["op.close", "Close: fill a face's flat openings into a solid"],

@@ -194,6 +194,49 @@ export const tubed2 = (shape: Shape, faceId: number, otherId: number, t: number)
     return { shape: await nshape(r.shape), inside: r.inside };
   });
 
+/** Close (kernel.ts closeShapes — rustocc loops::close_shapes): face objects that leave openings, closed into a solid. */
+export const closed = (shapes: Shape[]): Promise<Shape> =>
+  timed("close", async () => {
+    const refs = await Promise.all(shapes.map((s) => refFor(s)));
+    return asBody(await call<ShapeRef>("closeShapes", [refs], bodyWant(refs.reduce((n, r) => n + r.info.counts.faces, 0) + 4)), true);
+  });
+
+/** Thread's plan of a round face (rustocc thread::plan): outside (a stud) / inside (a bore), ISO size, pitch, ends. */
+export type ThreadPlan = {
+  outside: boolean; diameter: number; radius: number; faces: number[]; axis: V3; origin: V3; lo: V3; hi: V3; pitch: number;
+  pitches: number[]; depth: number; fromHi: boolean; free: [boolean, boolean]; length: number; maxLength: number; label: string;
+};
+/** Thread's settings (rustocc kernel-host thread_opts). */
+export type ThreadOpts = { pitch: number; length: number; clearance: number; raised: boolean; bottle: boolean; left: boolean; fromHi?: boolean; depth?: number };
+
+/** Thread's plan of round face `faceId` (`near`: where it was clicked — the end the thread starts from, both free). */
+export const threadPlanOf = (shape: Shape, faceId: number, bottle: boolean, near: V3 | null): Promise<ThreadPlan> =>
+  timed("threadPlan", async () => call<ThreadPlan>("threadPlan", [await refFor(shape), places(shape, "face", [faceId])[0], bottle, near]));
+
+/** Thread's preview: a helix where the thread goes (drawn only). */
+export const threadPreviewed = (shape: Shape, faceId: number, o: ThreadOpts, near: V3 | null): Promise<Shape> =>
+  timed("thread preview", async () => {
+    const r = await call<ShapeRef>("threadPreview", [await refFor(shape), places(shape, "face", [faceId])[0], o, near], wantFor(1, false));
+    return asBody(r, false);
+  });
+
+/** Thread on one round face (rustocc thread::thread): the solid with it. */
+export const threaded = (shape: Shape, faceId: number, o: ThreadOpts, near: V3 | null): Promise<Shape> =>
+  timed("thread", async () => {
+    const src = await refFor(shape);
+    const r = await call<ShapeRef>("thread", [src, places(shape, "face", [faceId])[0], o, near], bodyWant(src.info.counts.faces * 4));
+    return asBody(r, true);
+  });
+
+/** A thread pair (rustocc thread::thread_pair): a stud's outside and a bore, either order — both solids back, as given. */
+export const threadedPair = (a: Shape, faceA: number, b: Shape, faceB: number, o: ThreadOpts, near: V3 | null, fromBore: boolean): Promise<[Shape, Shape]> =>
+  timed("thread pair", async () => {
+    const [ra, rb] = await Promise.all([refFor(a), refFor(b)]);
+    const r = await call<ShapeRef[]>("threadPair", [ra, places(a, "face", [faceA])[0], rb, places(b, "face", [faceB])[0], o, near, fromBore], bodyWant((ra.info.counts.faces + rb.info.counts.faces) * 4));
+    const [x, y] = await Promise.all(r.map((s) => asBody(s, true)));
+    return [x, y];
+  });
+
 /** kernel.ts offsetFace / offsetRing: new face(s) from a flat face (`keep`: their texts fetched). */
 export const offsetFaced = (shape: Shape, faceId: number, d: number, round: boolean, ring: boolean, keep: boolean): Promise<Shape[]> =>
   timed(keep ? "offset" : "offset preview", async () => {

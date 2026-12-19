@@ -495,7 +495,7 @@ export class App implements ToolHost {
   gearMateDefaults = { teeth: 12, ratio: 0, around: 0 };
   nutBoltDefaults = { size: 2, length: 30, thread: 20, clearance: 0.3 };
   batteryDefaults = { battery: 0, columns: 4, rows: 2, depth: 60, clearance: 0.6, wall: 1.6, floor: 1.6, diameter: 20, length: 50 };
-  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, projectHeight: 0.4, projectCut: false, projectBoth: false, projectJoin: false, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2, tip: 0.5 };
+  private defaults = { fillet: 1, chamfer: 1, bumpIn: false, bumpLength: 1, shell: 1, offset: 5, offsetRound: false, offsetRing: false, offsetFill: true, offsetJoin: true, edgesWhich: 0, revolveAngle: 360, joinNew: false, sweepRound: 0, sweepTurn: 0, curveFaceLength: 1, curveFaceSink: 0.2, curveFaceRotate: 0, projectHeight: 0.4, projectCut: false, projectBoth: false, projectJoin: false, loftWall: 0, thicken: 2, thickenSide: 0, sand: 3, sandSize: 2, tip: 0.5, threadClearance: 0.3, threadProfile: 0, threadRaised: 0 };
 
   private hudEl = $("hud");
   private hudAnchor: THREE.Vector3 | null = null;
@@ -1205,6 +1205,7 @@ export class App implements ToolHost {
       case "op.tube": return this.opTube();
       case "op.shell2": return this.opShell2();
       case "op.tube2": return this.opTube2();
+      case "op.thread": return this.opThread();
       case "op.curveFace": return this.opCurveFace();
       case "op.project": return this.opProject();
       case "op.close": return this.closeOpenings();
@@ -3274,12 +3275,27 @@ export class App implements ToolHost {
     const bodies = [...new Set(this.selection.map((s) => s.body))].map((id) => this.doc.get(id)!).filter(Boolean);
     if (!bodies.length || bodies.some((b) => b.kind !== "face" || !isBrep(b)))
       return this.toast("Close: select face objects that leave openings (e.g. a cylinder's side copied off it with Shift+D) — a solid is closed already", "error");
+    // (kernel=native: in the doc kernel — loops::close_shapes; the WASM kernel not loaded for it, nor its solid a
+    // replicad one: saving it, undoing round it read through WASM)
+    if (bodies.every((b) => mn.goesNative(b.shape))) {
+      const version = this.doc.version;
+      void nx.closed(bodies.map((b) => b.shape as Shape)).then((solid) => {
+        if (this.doc.version !== version) return;
+        this.closeDone(bodies, solid as Solid);
+      }, (e) => this.toast(errorMessage(e), "error"));
+      return;
+    }
     let solid: Solid;
     try {
       solid = closeShapes(bodies.map((b) => b.shape as Shape));
     } catch (e) {
       return this.toast(errorMessage(e), "error");
     }
+    this.closeDone(bodies, solid);
+  }
+
+  /** Close's solid in place of the face objects it closed. */
+  private closeDone(bodies: Body[], solid: Solid): void {
     const first = bodies[0], used = new Set(bodies.map((b) => b.id));
     const nb = extrudedFrom(this.doc.makeBody(solid, "Solid"), first);
     this.doc.commit(this.doc.bodies.flatMap((b) => (b.id === first.id ? [nb] : used.has(b.id) ? [] : [b])), "Close");
@@ -4272,6 +4288,171 @@ export class App implements ToolHost {
       if (other === null) return this.toast("Tube2: no flat face at the other end, facing the other way — select a flat end face (a loft's or an extrusion's end)", "error");
       this.shellOp(b.id, new Set([faces[0].id, other]), "Tube2");
     }, (e) => this.fail(e));
+  }
+
+  /**
+   * Thread ("/" panel, user 2026-12-19): a screw thread on a round face (rustocc kernel thread) — a stud's outside cut
+   * into (or raised on: a bottle's neck), a bore's wall cut — its ISO size, pitch, depth, the free end it starts at and
+   * its length worked out (threadPlan); the panel then waits for an optional second face, another part's (a stud and
+   * a bore, either order: a matched pair — the stud's size kept unless Size from: bore, the other cut / filled to fit,
+   * the clearance between). The preview is the thread's helix line; Apply cuts it (seconds). The doc kernel only.
+   */
+  private opThread(): void {
+    const faces = this.selection.filter((s) => s.kind === "face");
+    if (!faces.length) return this.toast("Thread: select a round face (Face mode, key 2) — a stud's side, a bore, a bottle's neck; Shift+click another part's round face for a matched pair", "error");
+    const first = { bodyId: faces[0].body, faceId: faces[0].id };
+    const two = faces.find((f) => f.body !== faces[0].body);
+    this.openThread(first, two ? { bodyId: two.body, faceId: two.id } : null, null, {});
+  }
+
+  /** Thread's plans asked for: by body shape, then face and profile ("id:bottle:near"). */
+  private threadPlans = new WeakMap<Shape, Map<string, nx.ThreadPlan | Error>>();
+
+  /** The Thread panel for `first` (and a second part's face `mate`); clicks in the viewport pick / change the faces. */
+  private openThread(first: { bodyId: number; faceId: number }, mate: { bodyId: number; faceId: number } | null, near: V3 | null, carry: Record<string, number>): void {
+    const b = this.doc.get(first.bodyId), mb = mate ? this.doc.get(mate.bodyId) : undefined;
+    if (b?.kind !== "solid" || (mate && mb?.kind !== "solid")) return this.toast("Thread works on solids", "error");
+    if (!mn.goesNative(b.shape) || (mb && !mn.goesNative(mb.shape))) return this.toast("Thread needs the native kernel", "error");
+    const bShape = b.shape as Shape, mbShape = mb ? (mb.shape as Shape) : null;
+    const bName = b.name, mbName = mb?.name ?? "";
+    const bottle = (carry.profile ?? this.defaults.threadProfile) === 1;
+    // (the plans asked for first — the panel opened again when they're in)
+    const key = (faceId: number, p: V3 | null) => `${faceId}:${bottle ? 1 : 0}:${p ? p.map((x) => x.toFixed(3)).join() : ""}`;
+    const cached = (shape: Shape, faceId: number, p: V3 | null) => this.threadPlans.get(shape)?.get(key(faceId, p));
+    const want: [Shape, number, V3 | null][] = [[bShape, first.faceId, near]];
+    if (mate && mbShape) want.push([mbShape, mate.faceId, null]);
+    const missing = want.filter(([s, f, p]) => cached(s, f, p) === undefined);
+    if (missing.length) {
+      const op = this.op, sel = this.selection;
+      void Promise.all(missing.map(([s, f, p]) => nx.threadPlanOf(s, f, bottle, p).then((x) => x, (e) => (e instanceof Error ? e : new Error(String(e)))).then((x) => {
+        const m = this.threadPlans.get(s) ?? this.threadPlans.set(s, new Map()).get(s)!;
+        m.set(key(f, p), x);
+      }))).then(() => {
+        if (this.op !== op || (!op && this.selection !== sel)) return;
+        this.openThread(first, mate, near, carry);
+      }, (e) => this.fail(e));
+      return;
+    }
+    const plan = cached(bShape, first.faceId, near)!;
+    const mplan = mate && mbShape ? cached(mbShape, mate.faceId, null)! : null;
+    if (plan instanceof Error) return this.toast(plan.message, "error");
+    if (mplan instanceof Error) {
+      this.toast(mplan.message, "error");
+      return this.openThread(first, null, near, carry);
+    }
+    if (mplan && mplan.outside === plan.outside) {
+      this.toast(`Thread: two ${plan.outside ? "outside faces" : "bores"} — a pair is a stud's outside and a bore`, "error");
+      return this.openThread(first, null, near, carry);
+    }
+    const pair = !!mplan;
+    const stud = plan.outside ? plan : mplan;
+    const both = plan.free[0] && plan.free[1];
+    const fmt2 = (x: number) => String(Math.round(x * 100) / 100);
+    const fields: OpField[] = [
+      { key: "pitch", label: "Pitch (mm)", value: carry.pitch ?? plan.pitch, step: 0.5, min: 0.1 },
+      { key: "length", label: "Length (mm)", value: Math.min(carry.length ?? plan.length, plan.maxLength), step: 1, min: 0.5, max: plan.maxLength },
+    ];
+    if (pair) fields.push({ key: "clearance", label: "Clearance (mm)", value: carry.clearance ?? this.defaults.threadClearance, step: 0.05, min: 0 });
+    if (stud) fields.push({ key: "raised", label: "Outside thread", type: "select", options: ["Cut into the surface", "Raised on it"], value: carry.raised ?? this.defaults.threadRaised });
+    fields.push({ key: "profile", label: "Profile", type: "select", options: ["60° (ISO)", "Bottle (shallow)"], value: bottle ? 1 : 0 });
+    fields.push({ key: "left", label: "Left-hand", type: "checkbox", value: carry.left ?? 0 });
+    if (both) fields.push({ key: "other", label: "Start from the other end", type: "checkbox", value: carry.other ?? 0 });
+    if (pair) fields.push({ key: "sizeFrom", label: "Size from", type: "select", options: ["Stud", "Bore"], value: carry.sizeFrom ?? 0 });
+    const optsOf = (v: Record<string, number>, len: number, fromHi: boolean | undefined): nx.ThreadOpts => ({
+      pitch: v.pitch, length: len, clearance: pair ? v.clearance : 0, raised: !!v.raised, bottle: v.profile === 1, left: !!v.left, ...(fromHi === undefined ? {} : { fromHi }),
+    });
+    const fromHiOf = (v: Record<string, number>) => (both && v.other ? !plan.fromHi : undefined);
+    // (the size in words: ISO when the pitch is one of its standard ones)
+    const sizeLabel = (p: nx.ThreadPlan, pitch: number) => {
+      const m = /^M(\d+(?:\.\d+)?)/.exec(p.label);
+      if (!m || !p.pitches.some((x) => Math.abs(x - pitch) < 1e-6)) return `Ø${fmt2(p.diameter)} × ${fmt2(pitch)}, non-standard`;
+      const n = Number(m[1]);
+      return n <= 64 && Math.abs(p.pitches[0] - pitch) < 1e-6 ? `M${m[1]}` : `M${m[1]} × ${fmt2(pitch)}`;
+    };
+    const what = (p: nx.ThreadPlan, name: string) => `${p.outside ? "outside" : "bore"} Ø${fmt2(p.diameter)} of ${name}`;
+    const note = (v: Record<string, number>) => {
+      const depth = v.profile === 1 ? 0.4 * v.pitch : 0.6134 * v.pitch;
+      const lines = [`${sizeLabel(stud ?? plan, v.pitch)} · depth ${fmt2(depth)} · ${fmt2(v.length / v.pitch)} turns`, `Face: ${what(plan, bName)}`];
+      if (mplan) {
+        lines.push(`Mate: ${what(mplan, mbName)}`);
+        const s = plan.outside ? plan : mplan, bo = plan.outside ? mplan : plan;
+        const surface = v.raised ? s.radius + depth : s.radius;
+        const minor = surface - depth;
+        if (v.sizeFrom) lines.push(`the stud Ø${fmt2(2 * s.radius)} → ${v.raised ? "root" : "crest"} Ø${fmt2(2 * (v.raised ? bo.radius - v.clearance : bo.radius - v.clearance + depth))}`);
+        else if (Math.abs(bo.radius - (minor + v.clearance)) > 1e-3) lines.push(`the bore Ø${fmt2(bo.diameter)} → ${bo.radius > minor + v.clearance ? "filled" : "opened"} to Ø${fmt2(2 * (minor + v.clearance))}`);
+      } else lines.push("Mate: click another part's round face for a matched pair (optional)");
+      if (!plan.free[0] || !plan.free[1]) lines.push(plan.outside ? "stops at the shoulder (an undercut)" : "stops at the bottom (a relief)");
+      return lines.join("<br>");
+    };
+    // What a click at the cursor picks: a round face of a solid — or something that can't be used.
+    type Target = { bodyId: number; faceId: number; point: V3 } | "bad" | null;
+    const targetAt = (e: PointerEvent): Target => {
+      const hit = this.viewport.pick(e.clientX, e.clientY, "face");
+      const hb = hit && this.doc.get(hit.body);
+      if (!hit || !hb) return null;
+      if (hit.kind !== "face" || hb.kind !== "solid") return "bad";
+      const f = mn.nativeFace(hb.shape, hit.id) ?? findFace(hb.shape, hit.id);
+      if (!f || f.geomType === "PLANE") return "bad";
+      const pt = hit.point as unknown as { x: number; y: number; z: number };
+      return { bodyId: hb.id, faceId: hit.id, point: [pt.x, pt.y, pt.z] };
+    };
+    const take = (t: Target) => {
+      if (!t) return;
+      if (t === "bad") return this.toast("Thread: click a round face — a stud's side, a bore, a bottle's neck", "error");
+      const values = this.opValues().values;
+      spec.remember!(values);
+      // (the first part's face again: it, the end nearest the click; another part's: the mate)
+      if (t.bodyId === first.bodyId) this.openThread({ bodyId: t.bodyId, faceId: t.faceId }, mate, t.point, values);
+      else this.openThread(first, { bodyId: t.bodyId, faceId: t.faceId }, near, values);
+    };
+    const picked: SelItem[] = [{ kind: "face", body: first.bodyId, id: first.faceId }];
+    if (mate) picked.push({ kind: "face", body: mate.bodyId, id: mate.faceId });
+    const spec: OpSpec = this.nativeSpec({
+      title: pair ? "Thread pair" : "Thread",
+      label: "Thread",
+      fields,
+      note: note({ ...Object.fromEntries(fields.map((f) => [f.key, f.value])) }),
+      hint: `Thread: ${pair ? "click another round face to change the mate" : "click another part's round face for a pair"} · Enter apply · Esc cancel`,
+      compute: () => {
+        throw new OpWaiting("Thread: the native kernel works it out");
+      },
+      computeAsync: async (v) => {
+        const fromHi = fromHiOf(v);
+        const len = Math.min(v.length, plan.maxLength);
+        const helices = [await nx.threadPreviewed(bShape, first.faceId, optsOf(v, len, fromHi), near)];
+        if (mate && mbShape && mplan) helices.push(await nx.threadPreviewed(mbShape, mate.faceId, optsOf(v, mplan.maxLength, undefined), null));
+        const noteEl = this.opPanel.querySelector(".op-note");
+        if (noteEl) noteEl.innerHTML = note(v);
+        const before = new Map([[b.id, b], ...(mb ? [[mb.id, mb] as const] : [])]);
+        return this.nativeOutcome({
+          ghost: new Map(helices.map((h, i) => [-1 - i, h] as [number, Shape])),
+          commitAsync: async () => {
+            const o = optsOf(v, len, fromHi);
+            const made = new Map<number, Shape>();
+            if (mate && mb && mbShape) {
+              const [x, y] = await nx.threadedPair(bShape, first.faceId, mbShape, mate.faceId, o, near, !!v.sizeFrom);
+              made.set(b.id, x).set(mb.id, y);
+            } else made.set(b.id, await nx.threaded(bShape, first.faceId, o, near));
+            if ([...before].some(([id, x]) => this.doc.get(id) !== x)) return null;
+            this.doc.replaceShapes(made as Map<number, Geom>, pair ? "Thread pair" : "Thread");
+            return { select: [...made.keys()], solidMode: true };
+          },
+        });
+      },
+      remember: (v) => {
+        if (v.clearance !== undefined) this.defaults.threadClearance = v.clearance;
+        if (v.profile !== undefined) this.defaults.threadProfile = v.profile;
+        if (v.raised !== undefined) this.defaults.threadRaised = v.raised;
+      },
+      pick: (e) => take(targetAt(e)),
+      hover: (e) => {
+        const t = targetAt(e);
+        this.viewport.setHighlight(picked, t && t !== "bad" ? { kind: "face", body: t.bodyId, id: t.faceId } : null);
+        this.viewport.canvas.style.cursor = t === "bad" ? "not-allowed" : t ? "pointer" : "crosshair";
+      },
+    });
+    this.startOp(spec);
+    this.viewport.setHighlight(picked, null);
   }
 
   /**
