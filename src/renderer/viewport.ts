@@ -3476,7 +3476,12 @@ export class Viewport {
           // on one side of the plane, reaching it
           const far = Math.abs(hi - pl.c) < pl.tol ? lo : Math.abs(lo - pl.c) < pl.tol ? hi : NaN;
           if (Number.isNaN(far)) continue;
-          return { pl, share: (k: number) => (Math.abs(pl.c - far) < pl.tol ? 1 : (at(k, pl) - far) / (pl.c - far)) };
+          // Pulled away from the wall: only its points on the plane go with the face, the rest stay (stretched by its
+          // depth, a wall's openings ran off what's under them — user 2026-12-20, a honeycomb top seen through, its
+          // cells drawn twice, the front face pulled); pushed into it: the points it passes flattened onto it (a
+          // free-form wall's inner points left behind folded into spikes)
+          const L = Math.hypot(...pl.d), into = far > pl.c;
+          return { pl, share: (k: number) => (into ? Math.max(0, (pl.c + L - at(k, pl)) / L) : Math.abs(at(k, pl) - pl.c) < pl.tol ? 1 : 0) };
         }
         return null;
       };
