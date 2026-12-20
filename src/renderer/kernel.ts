@@ -3380,6 +3380,12 @@ export function fillHoles(shape: Solid, holes: HoleLoop[]): Solid {
   return defeature(shape, shape.faces.filter((f) => ids.has(f.hashCode)), holes.length === 1 ? "fill the hole" : "fill the holes");
 }
 
+/** Delete on a solid's faces (a fillet / chamfer: the sharp edge back): taken off, the gap closed by the faces around. */
+export function removeFaces(shape: Solid, faceIds: number[]): Solid {
+  const ids = new Set(faceIds);
+  return defeature(shape, shape.faces.filter((f) => ids.has(f.hashCode)), faceIds.length === 1 ? "take off the face" : "take off the faces");
+}
+
 /**
  * Holes of any shape `change` mm wider (narrower if negative) across, all round: each wall moved
  * out by half of it — straight walls along their normals (corners stay sharp), round ones round

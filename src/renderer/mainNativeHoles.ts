@@ -85,6 +85,13 @@ export const filledHoles = (s: Shape, holes: HoleLoop[]): Promise<Shape> =>
     return asBody(await call<ShapeRef>("fillHoles", [src, holePlaces(s, holes)], wantFor(src.info.counts.faces, true)), true);
   });
 
+/** Delete on a solid's faces (kernel edit::remove_faces: a fillet / chamfer taken off, the sharp edge back). */
+export const removedFaces = (s: Shape, faceIds: number[]): Promise<Shape> =>
+  timed("removeFaces", async () => {
+    const src = await refFor(s);
+    return asBody(await call<ShapeRef>("removeFaces", [src, places(s, "face", faceIds)], wantFor(src.info.counts.faces, true)), true);
+  });
+
 // ---------------------------------------------------------------- Cut's plane
 
 /** kernel.ts guidePlaneNormal (shapes: the solids near the guide). */

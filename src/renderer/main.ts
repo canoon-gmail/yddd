@@ -138,6 +138,7 @@ import {
   circleOfEdge,
   lineOfEdge,
   fillHoles,
+  removeFaces,
   resizeHoles,
   type HoleLoop,
   type RoundRim,
@@ -9692,16 +9693,56 @@ export class App implements ToolHost {
     if (rims) return this.deleteRounds(rims);
     const holes = this.selectedHoles();
     if (holes) return this.deleteHoles(holes);
+    // Faces of solids (Face mode): taken off, the gap closed — a fillet / chamfer: the sharp edge back
+    const faces = this.selectedSolidFaces();
+    if (faces) return this.deleteFaces(faces);
     // (a path's line picked in Edge mode: the path — it is only its lines; a face object's face picked in Face mode: the
     // object — it is only that face, part of no solid)
     const whole = (s: SelItem) => s.kind === "body" || (s.kind === "edge" && this.doc.get(s.body)?.kind === "path") || (s.kind === "face" && this.doc.get(s.body)?.kind === "face");
     const ids = new Set(this.selection.filter(whole).map((s) => s.body));
     if (!ids.size) {
-      this.toast("Delete: select objects (Solid mode, key 1) — or the rims of round holes / pins (Edge mode) to fill them", "error");
+      this.toast("Delete: select objects (Solid mode, key 1) — or the rims of round holes / pins (Edge mode) to fill them, or a solid's faces (Face mode: a fillet / chamfer taken off)", "error");
       return;
     }
     this.doc.commit(this.doc.bodies.filter((b) => !ids.has(b.id)), ids.size > 1 ? `Delete ${ids.size} objects` : "Delete");
     this.setSelection([]);
+  }
+
+  /** Only faces of BRep solids selected: their face ids by solid. */
+  private selectedSolidFaces(): Map<number, number[]> | null {
+    if (!this.selection.length || this.selection.some((x) => x.kind !== "face")) return null;
+    const out = new Map<number, number[]>();
+    for (const x of this.selection) {
+      const b = this.doc.get(x.body);
+      if (!b || b.kind !== "solid" || !isBrep(b)) return null;
+      out.set(x.body, [...(out.get(x.body) ?? []), x.id]);
+    }
+    return out;
+  }
+
+  /** Delete with faces of solids selected (user 2026-12-20): taken off, the gap closed by the faces around (a fillet's
+   * face: the whole fillet if need be, the sharp edge back); one undo step; the solids are selected. */
+  private deleteFaces(perBody: Map<number, number[]>): void {
+    const n = [...perBody.values()].reduce((a, fs) => a + fs.length, 0);
+    const label = n === 1 ? "Delete face" : `Delete ${n} faces`;
+    const done = (shapes: Map<number, Shape>) => {
+      this.doc.replaceShapes(shapes, label);
+      this.setMode("body");
+      this.setSelection([...shapes.keys()].map((id) => ({ kind: "body", body: id, id: 0 })));
+      this.toast(`${label}, the gap closed — Ctrl+Z brings ${n === 1 ? "it" : "them"} back`);
+    };
+    // (kernel=native: in the doc kernel — mainNativeHoles removedFaces)
+    if ([...perBody.keys()].every((id) => mn.goesNative(this.doc.get(id)?.shape))) {
+      const version = this.doc.version;
+      return void Promise.all([...perBody].map(async ([id, fs]) => [id, await mh.removedFaces(this.solidOf(id, "Delete"), fs)] as const)).then((l) => {
+        if (this.doc.version === version) done(new Map(l));
+      }, (e) => this.toast(errorMessage(e), "error"));
+    }
+    try {
+      done(new Map([...perBody].map(([id, fs]) => [id, removeFaces(this.solidOf(id, "Delete"), fs)])));
+    } catch (e) {
+      this.toast(errorMessage(e), "error");
+    }
   }
 
   /** Delete with hole / pin rims selected: the holes filled, the pins taken off (one undo step); the solids are selected. */
@@ -12730,7 +12771,7 @@ export class App implements ToolHost {
         if (b) rows.push([b.kind === "face" ? "Flat face" : "Solid", escapeHtml(b.name)]);
         if (f) rows.push(["Surface", f.geomType]);
       }
-      hints = `${job("op.pushpull", "P", "push/pull (flat face → new solid)")} · ${job("op.shell", "H", "shell (opens selected faces)")} · ${job("op.offset", "O", "offset")} · ${job("op.fillet", "F", "round its edges")}<br>Double-click a side face: the whole side wall`;
+      hints = `${job("op.pushpull", "P", "push/pull (flat face → new solid)")} · ${job("op.shell", "H", "shell (opens selected faces)")} · ${job("op.offset", "O", "offset")} · ${job("op.fillet", "F", "round its edges")} · ${job("edit.delete", "Del", "take off (a fillet / chamfer: the sharp edge back)")}<br>Double-click a side face: the whole side wall`;
     } else {
       // (a path's lines — picked whole in Edge mode: it's the path)
       const paths = [...new Set(sel.map((s) => s.body))].map((id) => this.doc.get(id));
