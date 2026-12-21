@@ -147,18 +147,46 @@ class PlaneFrame {
 
 const GROUND = new PlaneFrame(new THREE.Vector3(0, 0, 0), new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1));
 
+/** The three world planes a shape can be drawn on in empty space (↑ ↓ ← → in a draw tool steps through them). */
+type WorldPlane = "xy" | "xz" | "yz";
+const WORLD_PLANES: WorldPlane[] = ["xy", "xz", "yz"];
+
+/** The view's plane (workPlane's choice): the ground, or the wall facing a near-horizontal view. */
+function viewPlane(camera: THREE.Camera): WorldPlane {
+  const d = camera.getWorldDirection(new THREE.Vector3());
+  // Only near-horizontal views (within ~15°, e.g. front/right) switch to a vertical plane.
+  if (Math.abs(d.z) >= 0.26) return "xy";
+  return Math.abs(d.y) >= Math.abs(d.x) ? "xz" : "yz";
+}
+
+/** The world plane a frame lies in (its normal along a world axis), or null (a tilted face's). */
+function frameWorldPlane(f: PlaneFrame): WorldPlane | null {
+  const z = f.z;
+  if (Math.abs(z.z) > 0.999) return "xy";
+  if (Math.abs(z.y) > 0.999) return "xz";
+  if (Math.abs(z.x) > 0.999) return "yz";
+  return null;
+}
+
+/** The camera looking straight along a world axis (Top, Front, Right… views): the plane is the one facing it. */
+function axisView(camera: THREE.Camera): boolean {
+  const d = camera.getWorldDirection(new THREE.Vector3());
+  return Math.max(Math.abs(d.x), Math.abs(d.y), Math.abs(d.z)) > 0.999;
+}
+
 /**
  * Construction plane for empty space, chosen from the view: the ground (XY) unless the
  * camera looks almost horizontally — then XZ (front/back views) or YZ (side views), so shapes
- * are drawn facing the viewer. Passes through `at` (default: origin).
+ * are drawn facing the viewer. Passes through `at` (default: origin). `plane`: that one instead,
+ * still facing the viewer.
  */
-function workPlane(camera: THREE.Camera, at = new THREE.Vector3()): PlaneFrame {
+function workPlane(camera: THREE.Camera, at = new THREE.Vector3(), plane: WorldPlane | null = null): PlaneFrame {
   const d = camera.getWorldDirection(new THREE.Vector3());
   const o = at.clone();
-  // Only near-horizontal views (within ~15°, e.g. front/right) switch to a vertical plane.
-  if (Math.abs(d.z) >= 0.26) return new PlaneFrame(new THREE.Vector3(0, 0, o.z), GROUND.x, GROUND.y, GROUND.z);
+  const k = plane ?? viewPlane(camera);
+  if (k === "xy") return new PlaneFrame(new THREE.Vector3(0, 0, o.z), GROUND.x, GROUND.y, GROUND.z);
   const up = new THREE.Vector3(0, 0, 1);
-  if (Math.abs(d.y) >= Math.abs(d.x)) {
+  if (k === "xz") {
     // XZ plane; normal points back toward the camera.
     const s = d.y > 0 ? 1 : -1;
     return new PlaneFrame(new THREE.Vector3(0, o.y, 0), new THREE.Vector3(s, 0, 0), up, new THREE.Vector3(0, -s, 0));
@@ -210,13 +238,55 @@ export abstract class DrawTool implements Tool {
     return this;
   }
 
+  /** The world plane picked with the arrow keys for empty space (null: the view's). */
+  protected plane: WorldPlane | null = null;
+
+  /** The view a main-axis one when the hint was last written. */
+  private inAxisView: boolean | null = null;
+
+  /** The plane picked with the arrows — none in a main-axis view (the view's plane there: the others edge-on). */
+  private picked(): WorldPlane | null {
+    return axisView(this.host.viewport.camera) ? null : this.plane;
+  }
+
+  /** The plane for empty space: the one picked with the arrows, else the view's. */
+  private emptyPlane(at?: THREE.Vector3): PlaneFrame {
+    return workPlane(this.host.viewport.camera, at, this.picked());
+  }
+
+  /**
+   * The first click's (u, v) on the frame while the shape is drawn on it (stage 1) — the arrows turn the plane about
+   * it; null: the plane stays once the first click is in.
+   */
+  protected anchor(): { u: number; v: number } | null {
+    return null;
+  }
+
+  /** The first click moved to (u, v) of a new frame (the same point in space). */
+  protected setAnchor(_u: number, _v: number): void {}
+
+  /** The arrows change the plane now: before the first click, or while drawing from it. */
+  private arrowsLive(): boolean {
+    return (this.stage === 0 || (this.stage === 1 && this.anchor() !== null)) && !axisView(this.host.viewport.camera);
+  }
+
   protected updateHint(): void {
-    const base = `${this.hints[this.stage] ?? ""} · Tab: properties`;
+    const cam = this.host.viewport.camera, p = this.picked();
+    const now = this.stage === 1 ? frameWorldPlane(this.frame) : null;
+    const shown = this.stage === 1 ? (now ?? "face").toUpperCase() : `${(p ?? viewPlane(cam)).toUpperCase()}${p ? "" : ", from the view"}`;
+    const arrows = this.arrowsLive() ? ` · ↑ ↓ ← →: plane (${shown})` : "";
+    const base = `${this.hints[this.stage] ?? ""}${arrows} · Tab: properties`;
     this.host.hint(this.typed ? `${base}   ⌨ ${this.typed}_ (Enter to apply)` : base);
   }
 
   /** The planar face frame under the cursor, or the ground plane. */
   protected frameUnder(e: PointerEvent): PlaneFrame {
+    const axis = axisView(this.host.viewport.camera);
+    if (axis !== this.inAxisView) {
+      // (the view turned to / off a main axis: the arrows' part of the hint on / off)
+      this.inAxisView = axis;
+      this.updateHint();
+    }
     const frame = this.faceFrameUnder(e);
     const sp = this.host.viewport.snapping(e) ? this.host.viewport.snapPoint(e.clientX, e.clientY) : null;
     // Vertices / edge midpoints sit on several faces at once, so the face under the cursor
@@ -225,24 +295,24 @@ export abstract class DrawTool implements Tool {
       // A path's end: square to the path, facing out of it (a profile to sweep along it — as the sweep's end cap)
       const out = sp.kind === "vertex" ? this.host.pathEndAt?.(sp.point) : null;
       if (out) return pathEndFrame(sp.point, out);
-      return workPlane(this.host.viewport.camera, sp.point);
+      return this.emptyPlane(sp.point);
     }
     return frame;
   }
 
   private faceFrameUnder(e: PointerEvent): PlaneFrame {
     const f = this.host.viewport.faceUnder(e.clientX, e.clientY);
-    if (!f) return workPlane(this.host.viewport.camera);
+    if (!f) return this.emptyPlane();
     const key = `${f.body.id}:${f.faceId}`;
     if (!this.faceCache.has(key)) {
       const body = f.body;
       const n = body.kind === "solid" || body.kind === "face" ? nativePlanarFrame(body.shape, f.faceId) : null;
       // (asked of the doc kernel: the view's plane for now, not kept — the face's on a move after it has come)
-      if (n === "pending") return workPlane(this.host.viewport.camera);
+      if (n === "pending") return this.emptyPlane();
       const k = body.kind === "solid" || body.kind === "face" ? nativeOr(n, () => planarFaceFrame(body.shape, f.faceId)) : null;
       this.faceCache.set(key, k ? PlaneFrame.from(k) : null);
     }
-    return this.faceCache.get(key) ?? workPlane(this.host.viewport.camera);
+    return this.faceCache.get(key) ?? this.emptyPlane();
   }
 
   protected ray(e: PointerEvent): THREE.Ray {
@@ -338,11 +408,36 @@ export abstract class DrawTool implements Tool {
     });
   }
 
+  /**
+   * ↑ / → the next world plane (XY → XZ → YZ), ↓ / ← the one before: before the first click for empty space; while
+   * drawing from the first click (Rectangle, Circle, Polygon… — anchor()) the shape's plane turned about that point.
+   * Not in a main-axis view (the keys left to the app).
+   */
+  protected planeKey(e: KeyboardEvent): boolean {
+    if (!this.arrowsLive() || !/^Arrow(Up|Down|Left|Right)$/.test(e.key) || e.ctrlKey || e.altKey || e.metaKey) return false;
+    const cam = this.host.viewport.camera;
+    const i = WORLD_PLANES.indexOf((this.stage === 1 ? frameWorldPlane(this.frame) : null) ?? this.plane ?? viewPlane(cam));
+    const step = e.key === "ArrowUp" || e.key === "ArrowRight" ? 1 : 2;
+    this.plane = WORLD_PLANES[(i + step) % 3];
+    const a = this.stage === 1 ? this.anchor() : null;
+    if (a) {
+      // (the first click stays where it is in space: the new plane through it)
+      const at = this.frame.point(a.u, a.v);
+      this.frame = workPlane(cam, at, this.plane);
+      const d = at.sub(this.frame.origin);
+      this.setAnchor(d.dot(this.frame.x), d.dot(this.frame.y));
+    }
+    if (this.last) this.move(this.last);
+    this.updateHint();
+    return true;
+  }
+
   key(e: KeyboardEvent): boolean {
     if (e.key === "Tab") {
       this.openProps();
       return true;
     }
+    if (this.planeKey(e)) return true;
     if (this.stage === 0) return false;
     const inch = typedUnit(this.typed, e.key); // 3.34in / 3.34" = 84.836 mm
     if (inch !== null || /^[0-9.,\-]$/.test(e.key) || (/^[xX*]$/.test(e.key) && /\d$/.test(this.typed))) {
@@ -419,6 +514,16 @@ export class BoxTool extends DrawTool {
       return true;
     }
     return super.key(e);
+  }
+
+  protected anchor(): { u: number; v: number } {
+    return { u: this.au, v: this.av };
+  }
+
+  protected setAnchor(u: number, v: number): void {
+    this.au = u;
+    this.av = v;
+    this.corners(u, v);
   }
 
   /** The cursor's corner at (u, v): the other one the first click (from a corner) or across it (from the centre). */
@@ -582,6 +687,16 @@ export class CylinderTool extends DrawTool {
   }
   private cu = 0;
   private cv = 0;
+
+  protected anchor(): { u: number; v: number } {
+    return { u: this.cu, v: this.cv };
+  }
+
+  protected setAnchor(u: number, v: number): void {
+    this.cu = u;
+    this.cv = v;
+  }
+
   private r = 0;
   private h = 0;
 
@@ -714,6 +829,16 @@ export class ConeTool extends DrawTool {
   }
   private cu = 0;
   private cv = 0;
+
+  protected anchor(): { u: number; v: number } {
+    return { u: this.cu, v: this.cv };
+  }
+
+  protected setAnchor(u: number, v: number): void {
+    this.cu = u;
+    this.cv = v;
+  }
+
   private r = 0;
   private top = 0;
   private h = 0;
@@ -910,6 +1035,16 @@ export class PolygonTool extends DrawTool {
   private sides = PolygonTool.lastSides;
   private cu = 0;
   private cv = 0;
+
+  protected anchor(): { u: number; v: number } {
+    return { u: this.cu, v: this.cv };
+  }
+
+  protected setAnchor(u: number, v: number): void {
+    this.cu = u;
+    this.cv = v;
+  }
+
   private r = 0;
   /** Angle of the first corner, radians, measured from frame.x toward frame.y. */
   private a = 0;
@@ -1311,7 +1446,7 @@ export class TextTool extends DrawTool {
       return true;
     }
     if (e.key === "Tab") return true; // (the panel has the settings)
-    return false;
+    return this.planeKey(e);
   }
 
   protected props(): PropField[] {
